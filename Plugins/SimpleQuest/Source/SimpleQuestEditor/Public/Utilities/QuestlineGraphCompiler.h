@@ -161,6 +161,8 @@ protected:
 	TUniquePtr<FQuestlineGraphTraversalPolicy> TraversalPolicy;
 	
 	virtual void RegisterCompiledTags(UQuestlineGraph* InGraph);
+
+	void ResolveEntryPrerequisiteTags(const UQuestlineGraph& Graph);
 	
 private:
 	/**

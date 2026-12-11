@@ -2621,6 +2621,34 @@ FName FQuestlineGraphCompiler::ResolveSourceFilterTag(const FIncomingSignalPinSp
 	return ComputeCompiledTagForContentNode(SourceNode, SourceAsset);
 }
 
+void FQuestlineGraphCompiler::ResolveEntryPrerequisiteTags(const UQuestlineGraph& Graph)
+{
+	const auto BindExpression = [&](FPrerequisiteExpression& Expression)
+	{
+		for (FPrerequisiteExpressionNode& Leaf : Expression.Nodes)
+		{
+			if (Leaf.PendingEntryQuestName.IsNone()) continue;
+			Leaf.LeafQuestTag = FGameplayTag::RequestGameplayTag(Leaf.PendingEntryQuestName, false);
+			if (!Leaf.LeafQuestTag.IsValid())
+			{
+				AddError(FString::Printf(TEXT("Cannot bind the Entry prerequisite to '%s': its quest identity was not registered."),
+					*Leaf.PendingEntryQuestName.ToString()));
+			}
+			Leaf.PendingEntryQuestName = NAME_None;
+		}
+	};
+
+	for (const auto& [Tag, Node] : Graph.GetCompiledNodes())
+	{
+		if (!Node) continue;
+		BindExpression(Node->PrerequisiteExpression);
+		if (auto* Rule = Cast<UQuestPrereqRuleNode>(Node.Get()))
+		{
+			BindExpression(Rule->Expression);
+		}
+	}
+}
+
 int32 FQuestlineGraphCompiler::CompilePrerequisiteFromOutputPin(
 	UEdGraphPin* OutputPin,
 	const FString& TagPrefix,
@@ -2760,7 +2788,9 @@ int32 FQuestlineGraphCompiler::CompilePrerequisiteFromOutputPin(
 					*TagPrefix, *OutputPin->PinName.ToString()), Entry);
 				return INDEX_NONE;
 			}
-			return OutExpression.AddEntryLeaf(QuestTagName, Signal->Outcome, Source);
+			const int32 LeafIndex = OutExpression.AddEntryLeaf(QuestTagName, Signal->Outcome, Source);
+			OutExpression.Nodes[LeafIndex].PendingEntryQuestName = QuestTagName;
+			return LeafIndex;
 		}
 
     	if (UQuestlineNodeBase::GetPinRoleOf(OutputPin) == EQuestPinRole::AnyOutcomeOut)
@@ -3810,6 +3840,7 @@ bool FQuestlineGraphCompiler::MaterializeGraphIdentities(UQuestlineGraph& Pendin
 		return Tag;
 	};
 	RequireTag(Pending.CompiledIdentityTag);
+	ResolveEntryPrerequisiteTags(Pending);
 	for (const auto& [Placement, Identity] : LinkedAssetIdentities)
 	{
 		Placement->LinkedInnerIdentityTag = RequireTag(Identity);

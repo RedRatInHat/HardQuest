@@ -117,6 +117,11 @@ struct SIMPLEQUEST_API FPrerequisiteExpressionNode
 	/** Optional source for an Entry leaf, using the same routing identity recorded with the arrival. */
 	UPROPERTY() FName LeafEntrySource;
 
+#if WITH_EDITORONLY_DATA
+	/** The compiler binds this name with the candidate's registered tags before publication. */
+	UPROPERTY(Transient) FName PendingEntryQuestName;
+#endif
+
 	/**
 	 * Path identity for Type=Leaf_Path. Matches the source content node's output pin name (the pin's PathIdentity).
 	 * Stamped by the compiler from the wired pin. NOT populated for any other leaf type.
