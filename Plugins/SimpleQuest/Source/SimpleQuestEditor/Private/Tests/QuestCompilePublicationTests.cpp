@@ -852,6 +852,60 @@ bool FQuestLegacyPlacementOwner::RunTest(const FString& Scenario)
 	return TestFalse(TEXT("A different asset cannot take the saved placement's ID"), Compiler.Compile(Applicant.Graph));
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestLinkedRewardVersions, "SimpleQuest.Compile.LinkedRewardVersions",
+	QuestCompilePublicationTests::Flags)
+bool FQuestLinkedRewardVersions::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Child(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture First(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture Second(*(TEXT("/Temp/") + UniqueName()));
+	Child.Graph->SetQuestlineID(UniqueName());
+	First.Graph->SetQuestlineID(UniqueName());
+	Second.Graph->SetQuestlineID(UniqueName());
+	const FGameplayTag Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	auto* Exit = AddNode<UQuestlineNode_Exit>(*Child.Graph->QuestlineEdGraph);
+	Exit->OutcomeTag = Solved;
+	if (!TestTrue(TEXT("The child has a reachable Solved exit"), Wire(StartFirst(*Child.Graph), TEXT("Any Outcome"), Exit, TEXT("Outcome")))) return false;
+	const FGuid Reward = AddXP(*Child.Graph, Solved, 5);
+	FQuestlineGraphCompiler Compiler;
+	for (UQuestlineGraph* Parent : {First.Graph, Second.Graph})
+	{
+		auto& Root = *Parent->QuestlineEdGraph;
+		auto* Placement = AddNode<UQuestlineNode_LinkedQuestline>(Root);
+		Placement->NodeLabel = FText::FromString(TEXT("Placement"));
+		Placement->LinkedGraph = Child.Graph;
+		Placement->RebuildOutcomePinsFromLinkedGraph();
+		if (!TestTrue(TEXT("Publish the parent's embedded child with the current reward"),
+			Wire(EntryOf(Root), TEXT("Entered"), Placement, TEXT("Activate")) && Compiler.Compile(Parent))) return false;
+		auto* AuthoredReward = Child.Graph->QuestlineRewards.FindChecked(Solved).Rewards[0].Get();
+		FindFProperty<FIntProperty>(UXPReward::StaticClass(), TEXT("Amount"))->SetPropertyValue_InContainer(AuthoredReward, 10);
+	}
+
+	for (bool bRegisterFirstLast : {false, true})
+	{
+		const FQuestWorld Game;
+		TStrongObjectPtr<UQuestCompileRewardObserver> Observer(NewObject<UQuestCompileRewardObserver>());
+		ObserveXP(Game, *Observer, Reward);
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, bRegisterFirstLast ? Second.Graph : First.Graph);
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, bRegisterFirstLast ? First.Graph : Second.Graph);
+		auto AdvertisedXP = [&](const UQuestlineGraph& Parent)
+		{
+			const auto Previews = USimpleQuestBlueprintLibrary::GetAdvertisedRewards(Game.World, StepTag(Parent, TEXT("Placement")), nullptr);
+			const FQuestRewardPreviewList* List = Previews.Find(Solved);
+			const auto* XP = List && List->Previews.Num() == 1 ? List->Previews[0].PreviewData.GetPtr<FQuestRewardAmount>() : nullptr;
+			return XP ? XP->Amount : INDEX_NONE;
+		};
+		TestEqual(TEXT("First parent advertises the earlier reward"), AdvertisedXP(*First.Graph), 5);
+		TestEqual(TEXT("Second parent advertises the later reward"), AdvertisedXP(*Second.Graph), 10);
+		TestTrue(TEXT("The earlier child completes"), Complete(Game, *First.Graph, TEXT("Placement.First"), Solved));
+		TestTrue(TEXT("The later child completes"), Complete(Game, *Second.Graph, TEXT("Placement.First"), Solved));
+		TestTrue(TEXT("Each completion grants exactly its own version, independent of registration order"),
+			Observer->Grants == 2 && Observer->Amounts == TArray<int32>{5, 10});
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestLinkedEntryDeactivation, "SimpleQuest.Compile.LinkedEntryDeactivation",
 	QuestCompilePublicationTests::Flags)
 bool FQuestLinkedEntryDeactivation::RunTest(const FString&)

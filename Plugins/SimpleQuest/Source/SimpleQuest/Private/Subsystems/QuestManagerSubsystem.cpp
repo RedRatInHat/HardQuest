@@ -378,17 +378,8 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
         LiveGraphsByIdentity.Add(Identity, Graph);
     }
 
-    // Flatten this graph's compiled questline-level rewards (its own + any linked questlines inlined into it) into the
-    // by-identity lookup, so delivery and reward queries resolve an embedded questline's rewards without its source
-    // asset (which is never loaded at runtime). Keyed by the same identity tag name the compiler attributes resolutions to.
-    for (const TPair<FName, FQuestCompiledQuestlineRewards>& Entry : Graph->CompiledQuestlineRewards)
-    {
-        LiveQuestlineRewardsByIdentity.Add(Entry.Key, Entry.Value);
-        UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("RegisterQuestlineGraph: '%s' - compiled questline rewards for identity '%s' (%d outcome set(s))"),
-            *Graph->GetName(),
-            *Entry.Key.ToString(),
-            Entry.Value.RewardsByOutcome.Num());
-    }
+    const FName RootIdentity = Identity.IsValid() ? Identity.GetTagName() : FName(*Graph->GetPathName());
+    RegisteredQuestlineRewards.Add(RootIdentity).ByIdentity = Graph->GetCompiledQuestlineRewards();
 
     // Build a contextual-FName to alias-FNames lookup from the graph's persisted alias pairs, so each instance can
     // resolve its own AssetScopedAliasTags at registration (the class-channel perspectives it publishes on). This
@@ -441,6 +432,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
             }
             RegisterLoadedNodeInstance(Pair.Key, Instance);
             RegisteredQuestlines.FindChecked(Graph).NodeKeys.Add(Pair.Key);
+            RewardRootByNode.Add(Instance, RootIdentity);
             Instance->RegisterWithGameInstance(GetGameInstance());
             Instance->OnRegisteredWithManager();
             Instance->OnNodeCompleted.BindDynamic(this, &UQuestManagerSubsystem::HandleOnNodeCompleted);
@@ -2096,7 +2088,8 @@ void UQuestManagerSubsystem::HandleOnNodeForwardActivated(UQuestNodeBase* Node)
     // record + bus event land before any cascade off the utility's other forward destinations.
     if (!Node->GetResolvedGraphsOnForward().IsEmpty())
     {
-        PublishGraphResolutions(Node->GetResolvedGraphsOnForward(), EQuestResolutionSource::Graph, Node->PendingActivationContext.IncomingParams);
+        PublishGraphResolutions(*Node, Node->GetResolvedGraphsOnForward(), EQuestResolutionSource::Graph,
+            Node->PendingActivationContext.IncomingParams);
     }
     
     // Fire wrapper boundary completions BEFORE chaining downstream. Wrapper Path facts must exist before any
@@ -2967,7 +2960,7 @@ void UQuestManagerSubsystem::ChainToNextNodes(UQuestNodeBase* Node, FGameplayTag
     // direct downstream destinations activate last.
     if (const FQuestPathNodeList* PathList = Node->GetNextNodesByPath().Find(ResolvedPath))
     {
-        PublishGraphResolutions(PathList->ResolvedGraphs, EQuestResolutionSource::Graph, ForwardPayload);
+        PublishGraphResolutions(*Node, PathList->ResolvedGraphs, EQuestResolutionSource::Graph, ForwardPayload);
         for (const FQuestBoundaryCompletion& BC : PathList->BoundaryCompletions)
         {
             FireWrapperBoundaryCompletion(BC, OriginatingEventID, ForwardPayload);
@@ -2979,7 +2972,7 @@ void UQuestManagerSubsystem::ChainToNextNodes(UQuestNodeBase* Node, FGameplayTag
     }
 
     // Any-outcome path: same unconditional PublishGraphResolutions as the named-outcome branch.
-    PublishGraphResolutions(Node->GetResolvedGraphsOnAnyOutcome(), EQuestResolutionSource::Graph, ForwardPayload);
+    PublishGraphResolutions(*Node, Node->GetResolvedGraphsOnAnyOutcome(), EQuestResolutionSource::Graph, ForwardPayload);
     for (const FQuestBoundaryCompletion& BC : Node->GetBoundaryCompletionsOnAnyOutcome())
     {
         FireWrapperBoundaryCompletion(BC, OriginatingEventID, ForwardPayload);
@@ -3008,26 +3001,46 @@ TArray<FQuestRewardPreview> UQuestManagerSubsystem::ResolveAdvertisedRewards(FGa
     return Previews;
 }
 
+const FQuestCompiledQuestlineRewards* UQuestManagerSubsystem::FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const
+{
+    const FQuestRegisteredRewards* Registered = RegisteredQuestlineRewards.Find(RootIdentity);
+    return Registered ? Registered->ByIdentity.Find(RewardIdentity) : nullptr;
+}
+
 TMap<FGameplayTag, FQuestRewardPreviewList> UQuestManagerSubsystem::ResolveQuestlineRewards(FGameplayTag QuestlineTag, AActor* Viewer) const
 {
     TMap<FGameplayTag, FQuestRewardPreviewList> Out;
 
-    // Resolve the query tag to a reward-map identity. A caller may pass either a questline's own IDENTITY tag (standalone
-    // or the harvested inner identity) or a linked placement's CONTEXTUAL tag. For the latter, the wrapper node carries
-    // LinkedInnerIdentityTag - the bridge to the inner asset's identity, under which its rewards were harvested. Resolve
-    // through it so a placement tag isn't a dead end to the identity-keyed reward map.
-    FName IdentityName = QuestlineTag.GetTagName();
     FGameplayTag IdentityTag = QuestlineTag;
-    if (const UQuestNodeBase* Node = LoadedNodeInstances.FindRef(QuestlineTag.GetTagName()))
+    const FQuestCompiledQuestlineRewards* Compiled = nullptr;
+    if (const UQuestNodeBase* Node = LoadedNodeInstances.FindRef(QuestlineTag.GetTagName());
+        Node && Node->LinkedInnerIdentityTag.IsValid())
     {
-        if (Node->LinkedInnerIdentityTag.IsValid())
+        IdentityTag = Node->LinkedInnerIdentityTag;
+        Compiled = FindRegisteredQuestlineRewards(RewardRootByNode.FindRef(Node), IdentityTag.GetTagName());
+    }
+    else if (LiveGraphsByIdentity.Contains(QuestlineTag))
+    {
+        Compiled = FindRegisteredQuestlineRewards(QuestlineTag.GetTagName(), QuestlineTag.GetTagName());
+    }
+    else
+    {
+        // An asset identity without a standalone instance can identify one embedded version only.
+        for (const auto& Root : RegisteredQuestlineRewards)
         {
-            IdentityName = Node->LinkedInnerIdentityTag.GetTagName();
-            IdentityTag  = Node->LinkedInnerIdentityTag;
+            if (const FQuestCompiledQuestlineRewards* Candidate = Root.Value.ByIdentity.Find(QuestlineTag.GetTagName()))
+            {
+                if (Compiled)
+                {
+                    UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("Query rewards by placement for '%s' to choose the registered version."),
+                        *QuestlineTag.ToString());
+                    return Out;
+                }
+                Compiled = Candidate;
+            }
         }
     }
 
-    const FQuestCompiledQuestlineRewards* Compiled = LiveQuestlineRewardsByIdentity.Find(IdentityName);
     if (!Compiled) return Out;
 
     for (const TPair<FGameplayTag, FQuestRewardSet>& Pair : Compiled->RewardsByOutcome)
@@ -4433,13 +4446,15 @@ void UQuestManagerSubsystem::FireWrapperBoundaryCompletion(const FQuestBoundaryC
     }
 }
 
-void UQuestManagerSubsystem::PublishGraphResolutions(const TArray<FQuestGraphResolution>& Resolutions, EQuestResolutionSource Source, const FQuestObjectiveActivationParams& CompleterContext)
+void UQuestManagerSubsystem::PublishGraphResolutions(const UQuestNodeBase& CompletingNode, const TArray<FQuestGraphResolution>& Resolutions,
+    EQuestResolutionSource Source, const FQuestObjectiveActivationParams& CompleterContext)
 {
     if (Resolutions.IsEmpty()) return;
 
     UQuestStateSubsystem* StateSubsystem = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestStateSubsystem>() : nullptr;
     if (!StateSubsystem) return;
 
+    const FName RootIdentity = RewardRootByNode.FindRef(&CompletingNode);
     const double ResolutionTime = QuestNow();
     for (const FQuestGraphResolution& Resolution : Resolutions)
     {
@@ -4469,7 +4484,8 @@ void UQuestManagerSubsystem::PublishGraphResolutions(const TArray<FQuestGraphRes
         // published by a utility node (the Exit), and utility instances never receive the per-node bResettableReplay
         // stamp - asking the node here reads false for every questline in the project. Nor can the graph's authored
         // tri-state be read directly: Inherit is the common value and resolving it is a compile-time job.
-        UQuestlineGraph* ResolvedGraph = LiveGraphsByIdentity.FindRef(Resolution.GraphTag).Get();
+        const bool bStandaloneQuestline = RootIdentity == Resolution.GraphTag.GetTagName();
+        UQuestlineGraph* ResolvedGraph = bStandaloneQuestline ? LiveGraphsByIdentity.FindRef(Resolution.GraphTag).Get() : nullptr;
         const FQuestlineRegistration* Registration = ResolvedGraph ? RegisteredQuestlines.Find(ResolvedGraph) : nullptr;
         if (Registration && Registration->bReplay)
         {
@@ -4492,9 +4508,6 @@ void UQuestManagerSubsystem::PublishGraphResolutions(const TArray<FQuestGraphRes
         // whose publish now carries the inner identity as one of its channels (FQuestPublish::OnAllNodeTags). Firing
         // again here made two publishes of one completion, and the bus cannot dedupe across publishes - so every
         // subscriber bound at a broad ancestor received a chapter's completion twice, one delivery per publish.
-        // LiveGraphsByIdentity holds exactly the graphs activated in their own right, which is exactly the set with
-        // no placement to speak for them.
-        const bool bStandaloneQuestline = LiveGraphsByIdentity.Contains(Resolution.GraphTag);
         if (QuestSignalSubsystem && bStandaloneQuestline)
         {
             FQuestEventPayload Payload;
@@ -4508,10 +4521,8 @@ void UQuestManagerSubsystem::PublishGraphResolutions(const TArray<FQuestGraphRes
         // completion, BOTH the set keyed to the resolved outcome AND the Any-Outcome set (which fires regardless of
         // which outcome resolved - the resolution never carries the Any-Outcome tag itself, so it must be consulted
         // explicitly, mirroring how a Grant Rewards node on the Any-Outcome pin fires on every path). Completer forward
-        // attribution matches a wired reward node's. The map is keyed by identity FName and flattened from every
-        // registered graph's CompiledQuestlineRewards, so a linked questline's rewards resolve here without its source
-        // asset (never loaded at runtime) - the one place a questline's whole-questline rewards fire, standalone or embedded.
-        if (const FQuestCompiledQuestlineRewards* Compiled = LiveQuestlineRewardsByIdentity.Find(Resolution.GraphTag.GetTagName()))
+        // attribution matches a wired reward node's. Use the version owned by this completion's registered root.
+        if (const FQuestCompiledQuestlineRewards* Compiled = FindRegisteredQuestlineRewards(RootIdentity, Resolution.GraphTag.GetTagName()))
         {
             FQuestRewardActivationContext RewardIncoming;
             static_cast<FQuestContextBase&>(RewardIncoming) = CompleterContext;

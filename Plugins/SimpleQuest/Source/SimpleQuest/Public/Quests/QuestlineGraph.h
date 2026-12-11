@@ -175,10 +175,9 @@ private:
     /**
      * Questline-level rewards compiled to a runtime-reachable form, keyed by questline-asset identity tag name.
      * Populated by the compiler: one entry for this graph's own QuestlineRewards, plus one for each linked questline
-     * inlined into it (whose source asset is never loaded at runtime). The manager flattens these into its own
-     * by-identity lookup at registration; delivery and reward queries read that lookup by a resolution's GraphTag
-     * rather than the live asset, so an embedded questline's rewards resolve the same as a standalone one's. Keyed by
-     * FName for the same reason CompiledNodes is: this is built at compile time, where FGameplayTag is unreliable.
+     * inlined into it. The manager keeps this map with the registered root version. Embedded completions use that
+     * version's reward definition for the resolving asset identity. The key is an FName so the compiler can fill
+     * this map before registering the gameplay tags.
      */
     UPROPERTY()
     TMap<FName, FQuestCompiledQuestlineRewards> CompiledQuestlineRewards;

@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Events/QuestRewardGrantedEvent.h"
 #include "Objectives/CountingQuestObjective.h"
+#include "Quests/Types/QuestRewardPayloads.h"
 #include "Rewards/XPReward.h"
 #include "QuestCompileRewardObserver.generated.h"
 
@@ -16,10 +17,13 @@ class UQuestCompileRewardObserver : public UObject
 public:
 	FGuid ExpectedReward;
 	int32 Grants = 0;
+	TArray<int32> Amounts;
 
 	void OnReward(FGameplayTag, const FQuestRewardGrantedEvent& Event)
 	{
-		if (Event.Grant.RewardGuid == ExpectedReward) ++Grants;
+		if (Event.Grant.RewardGuid != ExpectedReward) return;
+		++Grants;
+		if (const auto* Amount = Event.Grant.CustomData.GetPtr<FQuestRewardAmount>()) Amounts.Add(Amount->Amount);
 	}
 };
 

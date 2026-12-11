@@ -64,6 +64,16 @@ class UWorldStateSubsystem;
 template<typename T>
 concept CSoftLoadable = std::derived_from<T, UObject>;
 
+/** Reward definitions from one registered root graph, including its embedded questlines. */
+USTRUCT()
+struct FQuestRegisteredRewards
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TMap<FName, FQuestCompiledQuestlineRewards> ByIdentity;
+};
+
 /**
  * Opaque orchestration subsystem for the SimpleQuest runtime. Owns the activation cascade, the lifecycle state machine,
  * the giver-component registry, and the event-handler graph that ties them together. Friend-only writer to
@@ -292,9 +302,8 @@ protected:
 	 *
 	 * TAKES WHATEVER TAG THE CALLER HAS: a Step, a container, a linked placement, or a questline identity. The node
 	 * channel comes from that tag's own reachability manifest; the questline channel is delegated to
-	 * ResolveQuestlineRewards, which resolves a placement's CONTEXTUAL tag to its inner asset IDENTITY through
-	 * LinkedInnerIdentityTag. Choosing between those channels used to be the CALLER's job, and required knowing
-	 * node-versus-asset and contextual-versus-identity in order to ask a single question.
+	 * ResolveQuestlineRewards. A linked placement identifies its registered version. If an embedded questline is
+	 * present in several root graphs, query the placement tag to select the desired version.
 	 *
 	 * *** SimpleQuest.Outcome.AnyOutcome IS A KEY IN ITS OWN RIGHT, NOT FOLDED INTO THE NAMED OUTCOMES. *** Completing
 	 * with outcome X pays X's list PLUS the Any-Outcome list, which is exactly how delivery grants them -
@@ -521,21 +530,13 @@ private:
 	// The manager owns the registered version for this game instance; an editor compile can replace the asset's objects.
 	TMap<TWeakObjectPtr<UQuestlineGraph>, FQuestlineRegistration> RegisteredQuestlines;
 
-	/**
-	 * Questline-level rewards by questline-asset identity tag name, flattened from every registered graph's
-	 * CompiledQuestlineRewards (a graph contributes its own identity plus each linked questline inlined into it).
-	 * Delivery (PublishGraphResolutions) and the reward queries read this by a resolution's GraphTag, so an embedded
-	 * questline's rewards resolve without its source asset - which is never loaded at runtime. Populated in
-	 * RegisterQuestlineGraph alongside LiveGraphsByIdentity.
-	 *
-	 * A UPROPERTY for the same reason LoadedNodeInstances is one: these are the objects the manager grants from, so it
-	 * must own a reference to them. Recompiling a registered graph while a play session is running moves the previous
-	 * compile's rewards into the transient package and drops them from the asset. The node instances survive that because
-	 * this subsystem references them; the rewards have to survive the same way, or the next questline completion grants
-	 * from freed memory.
-	 */
+	/** Keeps each running root's compiled reward objects alive after an editor recompile. */
 	UPROPERTY()
-	TMap<FName, FQuestCompiledQuestlineRewards> LiveQuestlineRewardsByIdentity;
+	TMap<FName, FQuestRegisteredRewards> RegisteredQuestlineRewards;
+
+	/** Every compiled node belongs to the root that registered it, including tagless utility nodes. */
+	TMap<TWeakObjectPtr<const UQuestNodeBase>, FName> RewardRootByNode;
+	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
 
 	/**
 	 * Resolves a perspective-form FGameplayTag to the canonical (Instance->GetContextualTag()) the runtime uses
@@ -1075,7 +1076,8 @@ private:
 	 * replay flag, read inside. It cannot come from the caller: a questline's resolution is published by a utility
 	 * node, and utility instances never receive the per-node bResettableReplay stamp.
 	 */
-	void PublishGraphResolutions(const TArray<FQuestGraphResolution>& Resolutions, EQuestResolutionSource Source, const FQuestObjectiveActivationParams& CompleterContext);
+	void PublishGraphResolutions(const UQuestNodeBase& CompletingNode, const TArray<FQuestGraphResolution>& Resolutions,
+		EQuestResolutionSource Source, const FQuestObjectiveActivationParams& CompleterContext);
 	
 	void RegisterEnablementWatch(FGameplayTag QuestTag, FName NodeTagName, const FPrerequisiteExpression& Expr, bool bInitialSatisfied);
 	void OnEnablementLeafFactAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event);

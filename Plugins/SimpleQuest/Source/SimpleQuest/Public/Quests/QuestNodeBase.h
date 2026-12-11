@@ -337,9 +337,8 @@ protected:
      * For a LinkedQuestline placement wrapper (bIsLinkedQuestlinePlacement == true), the identity tag of the inner
      * questline asset this wrapper instantiates - SimpleQuest.Questline.<InnerQuestlineID>, with no node-label leaf.
      * Empty for inline placements and for a wrapper whose linked asset failed to resolve. This is the runtime bridge
-     * from a placement's ContextualTag to the inner asset's own identity: the inner asset is never loaded at runtime
-     * (its nodes are inlined here), so its identity-keyed data - e.g. questline-level rewards in
-     * LiveQuestlineRewardsByIdentity - is otherwise unreachable from the placement. Matches the identity the compiler
+     * from a placement's ContextualTag to the inner asset's own identity. The registered root uses this key to look up
+     * the embedded questline's reward data. Matches the identity the compiler
      * harvests the inner questline's rewards under.
      */
     UPROPERTY(VisibleDefaultsOnly, BlueprintReadOnly)
