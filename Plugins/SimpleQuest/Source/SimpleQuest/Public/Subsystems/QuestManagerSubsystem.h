@@ -508,6 +508,19 @@ private:
 	 */
 	TMap<FGameplayTag, TWeakObjectPtr<UQuestlineGraph>> LiveGraphsByIdentity;
 
+	struct FQuestlineRegistration
+	{
+		FGameplayTag Identity;
+		TArray<FName> NodeKeys;
+		TArray<FName> EntryTags;
+		TArray<FName> EntryDeactivatedActivateTags;
+		TArray<FName> EntryDeactivatedDeactivateTags;
+		bool bReplay = false;
+	};
+
+	// The manager owns the registered version for this game instance; an editor compile can replace the asset's objects.
+	TMap<TWeakObjectPtr<UQuestlineGraph>, FQuestlineRegistration> RegisteredQuestlines;
+
 	/**
 	 * Questline-level rewards by questline-asset identity tag name, flattened from every registered graph's
 	 * CompiledQuestlineRewards (a graph contributes its own identity plus each linked questline inlined into it).

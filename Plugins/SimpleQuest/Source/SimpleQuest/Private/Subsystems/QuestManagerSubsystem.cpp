@@ -356,15 +356,26 @@ void UQuestManagerSubsystem::CheckQuestObjectives(FGameplayTag Channel, const FI
 
 void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
 {
-    if (!Graph) return;
+    if (!Graph || RegisteredQuestlines.Contains(Graph)) return;
+
+    const FGameplayTag Identity = Graph->GetIdentityTag();
+    if (!Identity.IsValid() && Graph->GetCompiledNodes().IsEmpty()) return;
+
+    // A running game instance keeps the version it registered, even after the editor replaces the compiled asset.
+    FQuestlineRegistration& Registration = RegisteredQuestlines.Add(Graph);
+    Registration.Identity = Identity;
+    Registration.bReplay = Graph->IsCompiledResettableReplay();
+    Registration.EntryTags = Graph->GetEntryNodeTags();
+    Registration.EntryDeactivatedActivateTags = Graph->GetEntryDeactivatedActivateTags();
+    Registration.EntryDeactivatedDeactivateTags = Graph->GetEntryDeactivatedDeactivateTags();
 
     // Register this graph under its identity tag so questline-level reward delivery (PublishGraphResolutions) can resolve
     // a resolution's GraphTag back to the asset and read its QuestlineRewards. Read the identity the compiler stamped
     // rather than recomposing it: the old composition used the RAW QuestlineID, so a questline relying on the documented
     // empty-ID asset-name fallback composed "SimpleQuest.Questline." and never registered here at all.
-    if (const FGameplayTag IdentityTag = Graph->GetIdentityTag(); IdentityTag.IsValid())
+    if (Identity.IsValid())
     {
-        LiveGraphsByIdentity.Add(IdentityTag, Graph);
+        LiveGraphsByIdentity.Add(Identity, Graph);
     }
 
     // Flatten this graph's compiled questline-level rewards (its own + any linked questlines inlined into it) into the
@@ -429,6 +440,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
                 }
             }
             RegisterLoadedNodeInstance(Pair.Key, Instance);
+            RegisteredQuestlines.FindChecked(Graph).NodeKeys.Add(Pair.Key);
             Instance->RegisterWithGameInstance(GetGameInstance());
             Instance->OnRegisteredWithManager();
             Instance->OnNodeCompleted.BindDynamic(this, &UQuestManagerSubsystem::HandleOnNodeCompleted);
@@ -820,14 +832,13 @@ void UQuestManagerSubsystem::EndQuestlineRun(UQuestlineGraph* Graph)
         return;
     }
 
-    // This graph's REGISTERED instances only. A key registered to a different instance belongs to whichever graph
-    // registered it first (a rule monitor shared across graphs), so it is that graph's to end.
+    const FQuestlineRegistration* Registration = RegisteredQuestlines.Find(Graph);
     TArray<UQuestNodeBase*> Instances;
-    for (const TPair<FName, TObjectPtr<UQuestNodeBase>>& Pair : Graph->GetCompiledNodes())
+    if (Registration)
     {
-        if (Pair.Value && LoadedNodeInstances.FindRef(Pair.Key) == Pair.Value)
+        for (const FName Tag : Registration->NodeKeys)
         {
-            Instances.AddUnique(Pair.Value.Get());
+            if (UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(Tag)) Instances.AddUnique(Instance);
         }
     }
     if (Instances.IsEmpty())
@@ -837,7 +848,8 @@ void UQuestManagerSubsystem::EndQuestlineRun(UQuestlineGraph* Graph)
         return;
     }
 
-    const FGameplayTag IdentityTag = Graph->GetIdentityTag();
+    const FGameplayTag IdentityTag = Registration->Identity;
+    const bool bReplay = Registration->bReplay;
     TArray<FGameplayTag> IdentityTags;
     if (IdentityTag.IsValid()) IdentityTags.Add(IdentityTag);
 
@@ -855,11 +867,11 @@ void UQuestManagerSubsystem::EndQuestlineRun(UQuestlineGraph* Graph)
 
     // The run is over; whether the questline can START again is its own setting, not this call's. Said here, where the
     // designer acted, and not only in the skip line a later Start Questline prints.
-    if (Graph->GetResettableReplay() != EResettableReplay::Enabled && FQuestLifecycleQuery::IsStarted(WorldState, IdentityTag))
+    if (!bReplay && FQuestLifecycleQuery::IsStarted(WorldState, IdentityTag))
     {
         UE_LOG(LogSimpleQuestActivation, Log,
             TEXT("EndQuestlineRun: '%s' has Resettable Replay off, so a later Start Questline will skip it as already started. ")
-            TEXT("Turn Resettable Replay on at the questline level if it is meant to run again."),
+            TEXT("Turn Resettable Replay on and compile the questline if it is meant to run again."),
             *Graph->GetName());
     }
 }
@@ -1172,7 +1184,8 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
     // publish further down. *** THE GATE BELOW FAILS OPEN ON AN INVALID TAG, *** so this has to be the identity the
     // compiler actually stamped: recomposing it dropped the empty-ID fallback, and a questline that composed an invalid
     // tag skipped the Started check entirely and restarted over its own restored save on every BeginPlay.
-    const FGameplayTag QuestlineTag = Graph->GetIdentityTag();
+    const FQuestlineRegistration* Existing = RegisteredQuestlines.Find(Graph);
+    const FGameplayTag QuestlineTag = Existing ? Existing->Identity : Graph->GetIdentityTag();
 
     // Idempotent start - a fresh activation on a questline that has already begun in this session would clobber it,
     // whether it's still running or was restored from a save. The append-only Started anchor is the signal: written on
@@ -1187,13 +1200,13 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
     // fires exactly once per session and then stops, with only this log line to say so.
     const bool bAlreadyStarted = QuestlineTag.IsValid() && FQuestLifecycleQuery::IsStarted(WorldState, QuestlineTag);
     const bool bCurrentlyLive  = QuestlineTag.IsValid() && FQuestLifecycleQuery::IsLive(WorldState, QuestlineTag);
-    const bool bAuthoredReplay = Graph->GetResettableReplay() == EResettableReplay::Enabled;
+    const bool bPublishedReplay = Existing ? Existing->bReplay : Graph->IsCompiledResettableReplay();
 
-    if (bAlreadyStarted && !(bAuthoredReplay && !bCurrentlyLive))
+    if (bAlreadyStarted && !(bPublishedReplay && !bCurrentlyLive))
     {
         UE_LOG(LogSimpleQuestActivation, Log,
             TEXT("ActivateQuestlineGraph: '%s' already started (running or restored from a save) - skipping fresh activation. ")
-            TEXT("Set Resettable Replay to On at the questline level if this graph is meant to run again."),
+            TEXT("Turn Resettable Replay on and compile the questline if it is meant to run again."),
             *Graph->GetName());
         return;
     }
@@ -1226,11 +1239,11 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
         return;
     }
 
-    // Authored replay of a questline that has already run: clear the per-run mirrors on the asset identity before it
+    // Replay of a questline that has already run: clear the per-run mirrors on the asset identity before it
     // runs again so gates wired from it re-gate honestly. Inner nodes need no explicit walk - each resets itself as the
     // inward cascade reaches it, exactly as ActivateNodeByTag does. The append-only Started and Completed anchors are
     // never touched; only the clearable projection. ResetQuestRunState no-ops on a Live quest as a second guard.
-    if (bAlreadyStarted && bAuthoredReplay)
+    if (bAlreadyStarted && bPublishedReplay)
     {
         ResetQuestRunState(QuestlineTag);
         UE_LOG(LogSimpleQuestActivation, Verbose,
@@ -1242,6 +1255,9 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
     ON_SCOPE_EXIT { ActivatingGraphPaths.Remove(GraphPath); };
 
     RegisterQuestlineGraph(Graph);
+    const FQuestlineRegistration* Registration = RegisteredQuestlines.Find(Graph);
+    if (!Registration) return;
+    const TArray<FName> EntryTags = Registration->EntryTags;
 
     // Asset-level activation publish on the questline's own tag channel. Symmetric with PublishGraphResolutions's
     // close-out publish. Payload carries the questline's identity + forwards Instigator / CustomData from the caller's
@@ -1332,11 +1348,11 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
 
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("ActivateQuestlineGraph: '%s' - firing %d entry tag(s) (CustomData %s, Instigator %s)"),
         *Graph->GetName(),
-        Graph->GetEntryNodeTags().Num(),
+        EntryTags.Num(),
         Params.CustomData.IsValid() ? TEXT("populated") : TEXT("empty"),
         Params.Instigator.IsValid() ? *Params.Instigator->GetName() : TEXT("null"));
 
-    for (const FName& EntryTagName : Graph->GetEntryNodeTags())
+    for (const FName& EntryTagName : EntryTags)
     {
         // Mirror of HandleActivationRequest / HandleGiveQuestEvent: stash Params on each entry Step's
         // PendingActivationContext before activation, so ActivateInternal merges them with the Step's authored
@@ -1360,14 +1376,17 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
     if (!Graph) return;
 
     RegisterQuestlineGraph(Graph);
+    const FQuestlineRegistration* Registration = RegisteredQuestlines.Find(Graph);
+    if (!Registration) return;
+    const TArray<FName> NodeKeys = Registration->NodeKeys;
 
     UQuestStateSubsystem* StateSubsystem = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestStateSubsystem>() : nullptr;
 
     int32 RestoredCount = 0;
     int32 RearmedCount = 0;
-    for (const auto& Pair : Graph->GetCompiledNodes())
+    for (FName Key : NodeKeys)
     {
-        UQuestNodeBase* Node = Pair.Value;
+        UQuestNodeBase* Node = LoadedNodeInstances.FindRef(Key);
         if (!Node) continue;
 
         // Re-arm a prereq-deferred activation - keyed by QuestContentGuid so it covers TAG-LESS utility nodes (a Prereq
@@ -3275,23 +3294,25 @@ void UQuestManagerSubsystem::CascadeDeactivation(FGameplayTag QuestTag, EDeactiv
     // asset instead, reachable through the by-identity registry RegisterQuestlineGraph already maintains.
     // BOTH halves run here. The activate half has nowhere else to go either - HandleNodeDeactivatedEvent is
     // subscribed per node, and an identity tag has no subscription to deliver to.
-    const TWeakObjectPtr<UQuestlineGraph>* GraphPtr = LiveGraphsByIdentity.Find(QuestTag);
-    UQuestlineGraph* Graph = GraphPtr ? GraphPtr->Get() : nullptr;
-    if (!Graph) return;
+    UQuestlineGraph* Graph = LiveGraphsByIdentity.FindRef(QuestTag).Get();
+    const FQuestlineRegistration* Registration = Graph ? RegisteredQuestlines.Find(Graph) : nullptr;
+    if (!Registration) return;
 
-    const int32 ActivateCount = Graph->GetEntryDeactivatedActivateTags().Num();
-    const int32 DeactivateCount = Graph->GetEntryDeactivatedDeactivateTags().Num();
+    const TArray<FName> ActivateTags = Registration->EntryDeactivatedActivateTags;
+    const TArray<FName> DeactivateTags = Registration->EntryDeactivatedDeactivateTags;
+    const int32 ActivateCount = ActivateTags.Num();
+    const int32 DeactivateCount = DeactivateTags.Num();
     if (ActivateCount == 0 && DeactivateCount == 0) return;
 
     UE_LOG(LogSimpleQuestActivation, Log,
         TEXT("CascadeDeactivation: questline '%s' - activating %d, cascading deactivation to %d"),
         *QuestTag.ToString(), ActivateCount, DeactivateCount);
 
-    for (const FName& Tag : Graph->GetEntryDeactivatedActivateTags())
+    for (const FName& Tag : ActivateTags)
     {
         ActivateNodeByTag(Tag, EQuestActivationProvenance::DeactivationCascade);
     }
-    DeactivateEach(Graph->GetEntryDeactivatedDeactivateTags());
+    DeactivateEach(DeactivateTags);
 }
 
 void UQuestManagerSubsystem::HandleNodeDeactivatedEvent(FGameplayTag Channel, const FQuestDeactivatedEvent& Event)
@@ -4154,13 +4175,14 @@ void UQuestManagerSubsystem::DeriveGraphLive(const FGameplayTag& IdentityTag)
     // for it and took a direct Live write at activation that nothing else can clear, so it needs this. The lookup
     // failing is also what stops a wrapper path from being answered for - its Live belongs to DeriveContainerLive,
     // and asserting absence here would clear what that just set.
-    const UQuestlineGraph* Graph = LiveGraphsByIdentity.FindRef(IdentityTag).Get();
-    if (!Graph) return;
+    UQuestlineGraph* Graph = LiveGraphsByIdentity.FindRef(IdentityTag).Get();
+    const FQuestlineRegistration* Registration = Graph ? RegisteredQuestlines.Find(Graph) : nullptr;
+    if (!Registration) return;
 
     bool bAnyStepLive = false;
-    for (const TPair<FName, TObjectPtr<UQuestNodeBase>>& Compiled : Graph->GetCompiledNodes())
+    for (FName Key : Registration->NodeKeys)
     {
-        const UQuestNodeBase* Node = Compiled.Value;
+        const UQuestNodeBase* Node = LoadedNodeInstances.FindRef(Key);
         if (!Node || !Node->IsStepNode()) continue;
 
         if (FQuestLifecycleQuery::HasActiveLifecycle(WorldState, ResolveToCanonicalTag(Node->GetContextualTag())))
@@ -4447,8 +4469,9 @@ void UQuestManagerSubsystem::PublishGraphResolutions(const TArray<FQuestGraphRes
         // published by a utility node (the Exit), and utility instances never receive the per-node bResettableReplay
         // stamp - asking the node here reads false for every questline in the project. Nor can the graph's authored
         // tri-state be read directly: Inherit is the common value and resolving it is a compile-time job.
-        const UQuestlineGraph* ResolvedGraph = LiveGraphsByIdentity.FindRef(Resolution.GraphTag).Get();
-        if (ResolvedGraph && ResolvedGraph->IsCompiledResettableReplay())
+        UQuestlineGraph* ResolvedGraph = LiveGraphsByIdentity.FindRef(Resolution.GraphTag).Get();
+        const FQuestlineRegistration* Registration = ResolvedGraph ? RegisteredQuestlines.Find(ResolvedGraph) : nullptr;
+        if (Registration && Registration->bReplay)
         {
             AddPathFactAcrossPerspectives(Resolution.GraphTag, GraphPathIdentity, CompleterContext.OriginatingEventID);
         }

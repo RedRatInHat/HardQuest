@@ -66,6 +66,7 @@ private:
 	void BindGraphCommands();
 	// Compile and save graph data layer
 	void CompileQuestlineGraph();
+	void CompileQuestlineGraphForEdit(bool bDeferTagRenamesUntilSave);
 	void ValidatePrereqTags();
 	virtual void SaveAsset_Execute() override;
 	void ExtendToolbar();

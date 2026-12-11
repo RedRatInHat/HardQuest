@@ -76,6 +76,10 @@ public:
      */
     virtual void RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames) = 0;
 
+    /** Collect ordinary Compile renames, or pass nullptr to hold them until the asset saves. A pending rename stays deferred. */
+    virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames,
+        TMap<FName, FName>* ImmediateRenames) = 0;
+
     /**
      * Collects every UQuestlineGraph asset connected to Primary via LinkedQuestline references - both forward
      * (assets Primary references) and backward (assets that reference Primary), transitively closed with a

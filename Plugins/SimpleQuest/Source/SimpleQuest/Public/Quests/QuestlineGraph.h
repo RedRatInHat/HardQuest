@@ -274,6 +274,8 @@ public:
     const TMap<FName, TObjectPtr<UQuestNodeBase>>& GetCompiledNodes() const { return CompiledNodes; }
     const TArray<FName>& GetCompiledQuestTags() const { return CompiledQuestTags; }
     const FName& GetCompiledIdentityTag() const { return CompiledIdentityTag; }
+    // A legacy duplicate may still carry its source's stamp after clearing the compiled model.
+    bool HasPublishedIdentity() const { return !CompiledIdentityTag.IsNone() && CompiledQuestTags.Contains(CompiledIdentityTag); }
     const TArray<FQuestCompiledNodeAlias>& GetCompiledNodeAliases() const { return CompiledNodeAliases; }
     const FString& GetQuestlineID() const { return QuestlineID; }
     const TArray<FGameplayTag>& GetOutwardSetterGroupTags() const { return OutwardSetterGroupTags; }
@@ -358,12 +360,20 @@ public:
     UPROPERTY()
     TObjectPtr<UEdGraph> QuestlineEdGraph;
 
+    /** Errors from the last failed compile. The saved runtime model and source hash belong to the last successful compile. */
+    UPROPERTY(DuplicateTransient)
+    TArray<FString> LastCompileErrors;
+
     /**
      * Compiled editor nodes, keyed by tag - mirrors CompiledNodes but holds the UEdGraphNode* for navigation.
      * Populated by the compiler alongside CompiledNodes. Serialized so navigation works without recompiling after reload.
      */
     UPROPERTY(Transient)
     TMap<FName, TObjectPtr<UEdGraphNode>> CompiledEditorNodes;
+
+    /** Source assets of the identities embedded by the last successful compile. Used by editor validation only. */
+    UPROPERTY()
+    TMap<FName, FSoftObjectPath> CompiledPlacementOwners;
 #endif
 
 };

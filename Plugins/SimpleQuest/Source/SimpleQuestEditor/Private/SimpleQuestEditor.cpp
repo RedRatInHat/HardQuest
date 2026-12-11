@@ -61,6 +61,7 @@
 #include "Nodes/Slate/SGraphNode_LinkedQuestline.h"
 #include "Nodes/Slate/SGraphNode_QuestlineQuest.h"
 #include "UObject/SavePackage.h"
+#include "UObject/ObjectSaveContext.h"
 #include "Utilities/SimpleQuestEditorUtils.h"
 #include "Widgets/Notifications/SNotificationList.h"
 #include "WorkspaceMenuStructure.h"
@@ -308,6 +309,7 @@ void FSimpleQuestEditor::StartupModule()
 	AR.OnFilesLoaded().AddRaw(this, &FSimpleQuestEditor::RegisterTagsFromAssetRegistry);
 	AR.OnAssetRemoved().AddRaw(this, &FSimpleQuestEditor::OnAssetRemoved);
 	AssetDuplicateHandle = UQuestlineGraph::OnAuthoredGraphDuplicated.AddStatic(&FQuestGraphEditing::RemapDuplicatedAsset);
+	UPackage::PackageSavedWithContextEvent.AddRaw(this, &FSimpleQuestEditor::OnQuestPackageSaved);
 	if (!AR.IsLoadingAssets())
 	{
 		RegisterTagsFromAssetRegistry();
@@ -682,6 +684,8 @@ void FSimpleQuestEditor::OnAssetRemoved(const FAssetData& AssetData)
 void FSimpleQuestEditor::ShutdownModule()
 {
 	UQuestlineGraph::OnAuthoredGraphDuplicated.Remove(AssetDuplicateHandle);
+	UPackage::PackageSavedWithContextEvent.RemoveAll(this);
+	FTSTicker::RemoveTicker(SavedCompilationTicker);
 	FEditorDelegates::MapChange.RemoveAll(this);
 
 	FQuestDataFormatRegistry::Get().Reset();
@@ -832,9 +836,89 @@ void FSimpleQuestEditor::BeginCompileBatch()
 	BatchStaleNames.Reset();
 }
 
+void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames,
+	TMap<FName, FName>* ImmediateRenames)
+{
+	for (auto It = UnsavedTagRenames.CreateIterator(); It; ++It)
+	{
+		if (!It.Key().IsValid()) It.RemoveCurrent();
+	}
+	if (ImmediateRenames && !UnsavedTagRenames.Contains(&Graph))
+	{
+		ImmediateRenames->Append(Renames);
+		return;
+	}
+
+	auto& Pending = UnsavedTagRenames.FindOrAdd(&Graph);
+	for (auto& [Original, Latest] : Pending)
+	{
+		if (const FName* Next = Renames.Find(Latest)) Latest = *Next;
+	}
+	for (const auto& [Old, New] : Renames)
+	{
+		if (!Pending.Contains(Old)) Pending.Add(Old, New);
+	}
+}
+
+void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* Package, FObjectPostSaveContext Context)
+{
+	// Unreal broadcasts only on success. Ignore autosave, cooking and copies written to a different package path.
+	if (UnsavedTagRenames.IsEmpty() || !Context.IsUpdatingLoadedPath() || Context.IsFromAutoSave() || Context.IsProceduralSave()) return;
+	FString SavedPackageName;
+	if (!FPackageName::TryConvertFilenameToLongPackageName(Filename, SavedPackageName) || SavedPackageName != Package->GetName()) return;
+
+	for (auto It = UnsavedTagRenames.CreateIterator(); It; ++It)
+	{
+		UQuestlineGraph* Graph = It.Key().Get();
+		if (!Graph)
+		{
+			It.RemoveCurrent();
+			continue;
+		}
+		if (Graph->GetOutermost() != Package) continue;
+		SavedQuestCompilations.Add(Graph, Graph->GetCompiledQuestTags());
+		for (const auto& [Old, New] : It.Value())
+		{
+			if (Old != New) SavedTagRenames.Add(Old, New);
+		}
+		It.RemoveCurrent();
+	}
+
+	// Tag swaps can dirty referencers. Run them outside the engine's package-save callback.
+	if (!bBatchActive && !SavedQuestCompilations.IsEmpty() && !SavedCompilationTicker.IsValid())
+	{
+		SavedCompilationTicker = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateRaw(this, &FSimpleQuestEditor::FlushSavedCompilations));
+	}
+}
+
+bool FSimpleQuestEditor::FlushSavedCompilations(float)
+{
+	if (bBatchActive) return true;
+	SavedCompilationTicker.Reset();
+	if (!SavedQuestCompilations.IsEmpty())
+	{
+		BeginCompileBatch();
+		EndCompileBatch();
+	}
+	return false;
+}
+
 void FSimpleQuestEditor::EndCompileBatch()
 {
 	if (!bBatchActive) return;
+	for (const auto& [Asset, Tags] : SavedQuestCompilations)
+	{
+		const UQuestlineGraph* Graph = Asset.Get();
+		if (!Graph || Graph->GetCompiledQuestTags() != Tags) continue;
+		const FString PackageName = Graph->GetOutermost()->GetName();
+		const TArray<FName>* RegisteredTags = CompiledTagRegistry.Find(PackageName);
+		if (!RegisteredTags || *RegisteredTags != Tags) RegisterCompiledTags(PackageName, Tags);
+		AccumulateCompiledDisplay(Graph);
+	}
+	SavedQuestCompilations.Reset();
+	const TMap<FName, FName> ConfirmedRenames = MoveTemp(SavedTagRenames);
+	if (!ConfirmedRenames.IsEmpty()) FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(ConfirmedRenames);
 	bBatchActive = false;
 
 	WriteCompiledTagsIni();
@@ -871,11 +955,30 @@ void FSimpleQuestEditor::EndCompileBatch()
 	bBatchHasStaleTags = false;
 	bBatchAddedNewTag = false;
 	BatchStaleNames.Reset();
+
+	if (!ConfirmedRenames.IsEmpty())
+	{
+		const int32 UpdatedActors = FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(ConfirmedRenames);
+		FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(ConfirmedRenames);
+		FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedAssets(ConfirmedRenames);
+		FNotificationInfo Info(FText::Format(NSLOCTEXT("SimpleQuestEditor", "SavedTagRenames",
+			"{0} tag(s) renamed. {1} actor(s) updated in loaded levels."), ConfirmedRenames.Num(), UpdatedActors));
+		Info.ExpireDuration = 5.f;
+		Info.bUseSuccessFailIcons = true;
+		FSlateNotificationManager::Get().AddNotification(Info)->SetCompletionState(SNotificationItem::CS_Success);
+	}
 }
 
 void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 {
     IAssetRegistry& AR = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+    if (AR.IsLoadingAssets())
+    {
+        FMessageLog Log("QuestCompiler");
+        Log.Error(NSLOCTEXT("SimpleQuestEditor", "CompileAll_Scanning", "Wait for the Asset Registry to finish scanning before compiling questlines."));
+        Log.Notify();
+        return;
+    }
 
     FARFilter Filter;
     Filter.ClassPaths.Add(UQuestlineGraph::StaticClass()->GetClassPathName());
@@ -900,13 +1003,7 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 	FMessageLog CompilerLog("QuestCompiler");
 	CompilerLog.NewPage(NSLOCTEXT("SimpleQuestEditor", "CompileAllPageLabel", "Compile All"));
 
-	int32 TotalRenamedActors = 0;
-	TMap<FName, FName> AllRenames;
-
-	// Single batch covers all per-graph compiles + the one coalesced WriteGameplayTagRedirects call. Native-tag registrations
-	// queued by RegisterCompiledTags during each Compile() flush in EndCompileBatch's RebuildNativeTags - fired AFTER the
-	// redirect write below - so rebuilt tags register under the new redirect map, not the pre-rename one. ON_SCOPE_EXIT covers
-	// early-return / SlowTask cancel paths.
+	// Coalesce successful saves and publish their renames together at the end of the batch.
 	{
 		BeginCompileBatch();
 		ON_SCOPE_EXIT { EndCompileBatch(); };
@@ -918,27 +1015,26 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 			SlowTask.EnterProgressFrame(1.f, FText::Format(NSLOCTEXT("SimpleQuestEditor", "CompileAll_Item", "Compiling {0}..."), FText::FromName(AssetData.AssetName)));
 
 			UQuestlineGraph* Graph = Cast<UQuestlineGraph>(AssetData.GetAsset());
-			if (!Graph) { ++FailCount; continue; }
+			if (!Graph)
+			{
+				++FailCount;
+				++TotalErrors;
+				CompilerLog.Error(FText::Format(NSLOCTEXT("SimpleQuestEditor", "CompileAll_LoadFailed", "Could not load '{0}'."),
+					FText::FromName(AssetData.AssetName)));
+				continue;
+			}
 
+			UPackage* Package = Graph->GetOutermost();
+			const FString PackageName = Package->GetName();
+			const TArray<FName> PreviousTags = CompiledTagRegistry.FindRef(PackageName);
 			TUniquePtr<FQuestlineGraphCompiler> Compiler = CreateCompiler();
 			const bool bSuccess = Compiler->Compile(Graph);
-
-			// Capture rename intent regardless of compile success. Renames are detected via the GUID bridge - a
-			// structural property of the graph that's valid whether or not unrelated nodes failed validation in
-			// the same compile. Gating behind success silently drops the rename when ANY error fires elsewhere
-			// in the graph: RegisterCompiledTags still registers the new tag (so the picker updates), but the
-			// OldName → NewName redirect never lands, and loaded actor instances keep their stale tags with
-			// nothing in the redirect map to heal them. Different graphs producing the same (OldName → NewName)
-			// pair (shared LinkedQuestline targets) merge cleanly; TMap::Append's second-wins behavior is a
-			// no-op for identical values.
-			AllRenames.Append(Compiler->GetDetectedRenames());
 
 			if (bSuccess)
 			{
 				++SuccessCount;
-				AccumulateCompiledDisplay(Graph);   // in-memory; coalesced to one ini write in EndCompileBatch
 
-				UPackage* Package = Graph->GetOutermost();
+				RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames(), nullptr);
 				Package->MarkPackageDirty();
 
 				// SAVE_NoError is load-bearing, not defensive dressing. Without it SavePackage calls appError on any
@@ -952,6 +1048,7 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 
 				if (bSaved)
 				{
+					FAssetRegistryModule::AssetsSaved({FAssetData(Graph)});
 					QuestlineCompiledDelegate.Broadcast(Package->GetName(), true);
 				}
 				else
@@ -960,6 +1057,8 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 					// disk no longer matches the graph, which is the thing the caller needs to know.
 					--SuccessCount;
 					++FailCount;
+					++TotalErrors;
+					RegisterCompiledTags(PackageName, PreviousTags);
 					CompilerLog.Error(FText::Format(
 						NSLOCTEXT("SimpleQuestEditor", "CompileAll_SaveFailed",
 							"'{0}' compiled but could not be saved. It may be read-only, checked in to source control, or open in another program."),
@@ -980,22 +1079,6 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 				TotalWarnings += Compiler->GetNumWarnings();
 			}
 		}
-
-		// One coalesced redirect write for the entire batch, inside the scope so EndCompileBatch's RebuildNativeTags fires AFTER
-		// the CDO + manager-redirect-map are current. Native tags then re-register under the new redirects in a single rebuild.
-		if (AllRenames.Num() > 0)
-		{
-			FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(AllRenames);
-		}
-	}
-
-	// Swap helpers run AFTER the batch closes - the tag tree reflects the new redirects and the new canonical names are registered
-	// as themselves, so RequestGameplayTag lookups inside the helpers return valid tags rather than silently clearing adopter data.
-	if (AllRenames.Num() > 0)
-	{
-		TotalRenamedActors = FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(AllRenames);
-		FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(AllRenames);
-		FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedAssets(AllRenames);
 	}
 
     // Summary notification
@@ -1016,15 +1099,6 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
         Info.bUseSuccessFailIcons = true;
         FSlateNotificationManager::Get().AddNotification(Info)->SetCompletionState(SNotificationItem::CS_Success);
     }
-
-	// Tag rename toast
-	if (AllRenames.Num() > 0)
-	{
-		FNotificationInfo RenameInfo(FText::Format(NSLOCTEXT("SimpleQuestEditor", "CompileAll_TagRenames", "{0} tag(s) renamed. {1} actor(s) updated in loaded levels."), AllRenames.Num(), TotalRenamedActors));
-		RenameInfo.ExpireDuration = 5.f;
-		RenameInfo.bUseSuccessFailIcons = true;
-		FSlateNotificationManager::Get().AddNotification(RenameInfo)->SetCompletionState(SNotificationItem::CS_Success);
-	}
 }
 
 namespace
@@ -1161,13 +1235,12 @@ bool FSimpleQuestEditor::CompileQuestlineAndNeighborhood(UQuestlineGraph* Primar
 			TUniquePtr<FQuestlineGraphCompiler> Compiler = CreateCompiler();
 			const bool bSuccess = Compiler->Compile(Graph);
 
-			// Rename intent is captured regardless of success: renames come from the GUID bridge, a structural property
-			// that holds whether or not unrelated nodes failed validation in the same compile. Gating on success would
-			// register the new tag but never write the redirect, stranding loaded actors on stale tags.
-			AllRenames.Append(Compiler->GetDetectedRenames());
-
-			if (bSuccess) { AccumulateCompiledDisplay(Graph); }
-			else          { bAllSucceeded = false; }
+			if (bSuccess)
+			{
+				RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames(), &AllRenames);
+				AccumulateCompiledDisplay(Graph);
+			}
+			else { bAllSucceeded = false; }
 			++OutCompiledCount;
 		};
 

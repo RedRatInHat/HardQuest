@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "Containers/Ticker.h"
 #include "CoreMinimal.h"
 #include "ISimpleQuestEditorModule.h"
 #include "Modules/ModuleInterface.h"
@@ -28,6 +29,8 @@ public:
 	virtual void UnregisterCompilerFactory() override;
 	virtual TUniquePtr<FQuestlineGraphCompiler> CreateCompiler() const override;
 	virtual void RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames) override;
+	virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames,
+		TMap<FName, FName>* ImmediateRenames) override;
 	virtual void BeginCompileBatch() override;
 	virtual void EndCompileBatch() override;
 	TMap<FString, TArray<FName>> CompiledTagRegistry; // keyed by graph package path
@@ -88,6 +91,14 @@ public:
 private:
 	FDelegateHandle AssetDuplicateHandle;
 	TSharedPtr<FQuestlineGraphAssetTypeActions> QuestlineGraphAssetTypeActions;
+
+	/** Renames from an in-memory compile whose package has yet to save successfully. */
+	TMap<TWeakObjectPtr<UQuestlineGraph>, TMap<FName, FName>> UnsavedTagRenames;
+	TMap<TWeakObjectPtr<UQuestlineGraph>, TArray<FName>> SavedQuestCompilations;
+	TMap<FName, FName> SavedTagRenames;
+	FTSTicker::FDelegateHandle SavedCompilationTicker;
+	void OnQuestPackageSaved(const FString& Filename, UPackage* Package, class FObjectPostSaveContext Context);
+	bool FlushSavedCompilations(float DeltaTime);
 
 	/**
 	 * Every other SimpleQuest asset's browser identity, registered together and unregistered together so the two
