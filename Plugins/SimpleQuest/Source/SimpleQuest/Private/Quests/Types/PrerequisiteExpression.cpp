@@ -79,10 +79,18 @@ static void ValidatePrereqNodeAgainstContract(const FPrerequisiteExpressionNode&
 				(int32)Node.Type, Field);
 	};
 	CheckTag(RequiresTag(C.LeafQuestTag),   Node.LeafQuestTag.IsValid(),   TEXT("LeafQuestTag"));
-	CheckTag(RequiresTag(C.LeafOutcomeTag), Node.LeafOutcomeTag.IsValid(), TEXT("LeafOutcomeTag"));
+	CheckTag(RequiresTag(C.LeafOutcomeTag) && Node.LeafEntrySource.IsNone(), Node.LeafOutcomeTag.IsValid(), TEXT("LeafOutcomeTag"));
 	CheckTag(C.LeafTag == EPrereqLeafFieldRole::FactChannel, Node.LeafTag.IsValid(), TEXT("LeafTag (fact channel)"));
 }
 #endif
+
+static bool IsEntrySatisfied(const FPrerequisiteExpressionNode& Node, const UQuestStateSubsystem* StateSubsystem)
+{
+	if (!StateSubsystem || !Node.LeafQuestTag.IsValid()) return false;
+	return Node.LeafEntrySource.IsNone()
+		? StateSubsystem->HasEnteredWith(Node.LeafQuestTag, Node.LeafOutcomeTag)
+		: StateSubsystem->HasEnteredFrom(Node.LeafQuestTag, Node.LeafEntrySource, Node.LeafOutcomeTag);
+}
 
 bool FPrerequisiteExpression::Evaluate(const UWorldStateSubsystem* WorldState, const UQuestStateSubsystem* StateSubsystem) const
 {
@@ -137,10 +145,7 @@ FQuestPrereqStatus FPrerequisiteExpression::EvaluateWithLeafStatus(const UWorldS
 			// "Quest <X> entered with outcome <Y>" without a separate display path.
 			LeafStatus.LeafTag = Node.LeafQuestTag;  // best available identifier; OutcomeTag captured below
 			LeafStatus.SourceQuestTag = Node.LeafQuestTag;
-			LeafStatus.bSatisfied = StateSubsystem
-				&& Node.LeafQuestTag.IsValid()
-				&& Node.LeafOutcomeTag.IsValid()
-				&& StateSubsystem->HasEnteredWith(Node.LeafQuestTag, Node.LeafOutcomeTag);
+			LeafStatus.bSatisfied = IsEntrySatisfied(Node, StateSubsystem);
 			Status.Leaves.Add(LeafStatus);
 		}
 		else if (Node.Type == EPrerequisiteExpressionType::Leaf_Path)
@@ -205,12 +210,9 @@ bool FPrerequisiteExpression::EvaluateNode(int32 NodeIndex, const UWorldStateSub
 
 	case EPrerequisiteExpressionType::Leaf_Entry:
 		{
-			const bool bEntered = StateSubsystem
-				&& Node.LeafQuestTag.IsValid()
-				&& Node.LeafOutcomeTag.IsValid()
-				&& StateSubsystem->HasEnteredWith(Node.LeafQuestTag, Node.LeafOutcomeTag);
-			UE_LOG(LogSimpleQuestActivation, VeryVerbose, TEXT("Prereq leaf [Entry]: quest='%s' outcome='%s' → HasEnteredWith=%d"),
-				*Node.LeafQuestTag.ToString(), *Node.LeafOutcomeTag.ToString(), bEntered);
+			const bool bEntered = IsEntrySatisfied(Node, StateSubsystem);
+			UE_LOG(LogSimpleQuestActivation, VeryVerbose, TEXT("Prereq Entry: quest='%s' source='%s' outcome='%s' satisfied=%d"),
+				*Node.LeafQuestTag.ToString(), *Node.LeafEntrySource.ToString(), *Node.LeafOutcomeTag.ToString(), bEntered);
 			return bEntered;
 		}
 
@@ -543,12 +545,16 @@ int32 FPrerequisiteExpression::AddPathLeaf(FName NodeTagName, FName PathIdentity
 
 int32 FPrerequisiteExpression::AddEntryLeaf(FName NodeTagName, const FGameplayTag& OutcomeTag)
 {
-	// Bridge LeafTag preserved for Prereq Examiner display compat; runtime evaluation reads
-	// LeafQuestTag / LeafOutcomeTag via UQuestStateSubsystem::HasResolvedWith.
+	return AddEntryLeaf(NodeTagName, OutcomeTag, NAME_None);
+}
+
+int32 FPrerequisiteExpression::AddEntryLeaf(FName NodeTagName, const FGameplayTag& OutcomeTag, FName EntrySource)
+{
 	FPrerequisiteExpressionNode Node;
 	Node.Type = EPrerequisiteExpressionType::Leaf_Entry;
 	Node.LeafQuestTag = UGameplayTagsManager::Get().RequestGameplayTag(NodeTagName, false);
 	Node.LeafOutcomeTag = OutcomeTag;
+	Node.LeafEntrySource = EntrySource;
 #if !UE_BUILD_SHIPPING
 	// Same rule AddPathLeaf applies: LeafQuestTag comes from RequestGameplayTag(..., ErrorIfNotFound=false), so an invalid
 	// one means the name isn't registered yet (first-compile transient), not builder drift. Signal that rather than ensure.

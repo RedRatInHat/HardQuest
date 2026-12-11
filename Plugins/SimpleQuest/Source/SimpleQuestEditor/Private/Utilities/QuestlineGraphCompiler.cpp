@@ -2747,10 +2747,22 @@ int32 FQuestlineGraphCompiler::CompilePrerequisiteFromOutputPin(
 	}
     
     // Entry node: outcome pin to leaf checking entry outcome fact; "Any Outcome" → parent quest Live fact
-    if (Cast<UQuestlineNode_Entry>(Node))
+    if (const auto* Entry = Cast<UQuestlineNode_Entry>(Node))
     {
     	const FName QuestTagName = FName(*(FQuestTagComposer::IdentityNamespace + TagPrefix));
-    	
+
+		if (const FIncomingSignalPinSpec* Signal = Entry->FindExposedSignal(*OutputPin))
+		{
+			const FName Source = ResolveSourceFilterTag(*Signal, Entry->GetTypedOuter<UQuestlineGraph>());
+			if (Source.IsNone())
+			{
+				AddError(FString::Printf(TEXT("[%s] Cannot resolve the source of Entry prerequisite '%s'."),
+					*TagPrefix, *OutputPin->PinName.ToString()), Entry);
+				return INDEX_NONE;
+			}
+			return OutExpression.AddEntryLeaf(QuestTagName, Signal->Outcome, Source);
+		}
+
     	if (UQuestlineNodeBase::GetPinRoleOf(OutputPin) == EQuestPinRole::AnyOutcomeOut)
     	{
     		// The parent quest's Live fact is always set when the inner graph is running
@@ -2761,7 +2773,7 @@ int32 FQuestlineGraphCompiler::CompilePrerequisiteFromOutputPin(
         const FGameplayTag OutcomeTag = UGameplayTagsManager::Get().RequestGameplayTag(OutputPin->PinName, false);
         if (!OutcomeTag.IsValid())
         {
-            AddWarning(FString::Printf(TEXT("[%s] Entry outcome pin '%s' does not resolve to a valid gameplay tag - prerequisite skipped."),
+            AddError(FString::Printf(TEXT("[%s] Entry outcome pin '%s' does not resolve to a valid prerequisite."),
                                        *TagPrefix, *OutputPin->PinName.ToString()), Node);
             return INDEX_NONE;
         }

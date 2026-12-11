@@ -1176,7 +1176,7 @@ void FQuestEntryKeepsSourceWire::GetTests(TArray<FString>& Names, TArray<FString
 		TEXT("EnteredRoundTrip"), TEXT("LinkedPlacements"), TEXT("LinkedPlacementsThroughForward"),
 		TEXT("DeactivatedOutput"), TEXT("DeactivatedLegacyJson"), TEXT("DeactivatedLegacyTsv"), TEXT("ExternalSourceMoved"),
 		TEXT("OutcomeToDeactivateJson"), TEXT("OutcomeToDeactivateTsv"), TEXT("UnavailableWireDestination"),
-		TEXT("DeferredEntryRoundTrip"), TEXT("DeferredEntryLegacy") };
+		TEXT("DeferredEntryRoundTrip"), TEXT("DeferredEntryLegacy"), TEXT("QualifiedPrerequisite") };
 }
 
 bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
@@ -1285,6 +1285,24 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 	};
 	auto* TargetInput = Target->FindPinChecked(TEXT("Activate"));
 	auto* OriginalPin = PinFor(*First);
+	if (Scenario == TEXT("QualifiedPrerequisite"))
+	{
+		auto* Guarded = AddNode<UQuestlineNode_Quest>(*Inner);
+		Guarded->NodeLabel = FText::FromString(TEXT("Guarded"));
+		auto* Proof = AddNode<UQuestlineNode_Step>(*Guarded->GetInnerGraph());
+		Proof->NodeLabel = FText::FromString(TEXT("Proof"));
+		Proof->ObjectiveClass = UCountingQuestObjective::StaticClass();
+		if (!TestTrue(TEXT("The nested quest only enters after FirstSource's Solved has been recorded"),
+			OriginalPin && Wire(Entry, TEXT("Entered"), Guarded)
+			&& Inner->GetSchema()->TryCreateConnection(OriginalPin, Guarded->FindPinChecked(TEXT("Prerequisites")))
+			&& Wire(EntryOf(Guarded->GetInnerGraph()), TEXT("Entered"), Proof))) return false;
+		FQuestlineGraphCompiler Compiler;
+		if (!TestTrue(TEXT("Compile the prerequisite with two equal outcomes"), Compiler.Compile(Fixture.Graph))) return false;
+		const TCHAR* GuardedStep = TEXT("Receiver.Guarded.Proof");
+		const bool bSecondCannotSatisfy = PlaysEntryRoute(*this, *Fixture.Graph, Solved, false, false, FString(), nullptr, false, GuardedStep);
+		const bool bFirstSatisfies = PlaysEntryRoute(*this, *Fixture.Graph, Solved, true, true, FString(), nullptr, false, GuardedStep);
+		return bSecondCannotSatisfy && bFirstSatisfies;
+	}
 	if (!TestTrue(TEXT("Wire only the first source's outcome to Target"), OriginalPin &&
 		Inner->GetSchema()->TryCreateConnection(OriginalPin, TargetInput))) return false;
 	const FGuid Original = OriginalPin->PinId;

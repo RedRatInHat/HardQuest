@@ -114,6 +114,9 @@ struct SIMPLEQUEST_API FPrerequisiteExpressionNode
 	 */
 	UPROPERTY() FGameplayTag LeafOutcomeTag;
 
+	/** Optional source for an Entry leaf, using the same routing identity recorded with the arrival. */
+	UPROPERTY() FName LeafEntrySource;
+
 	/**
 	 * Path identity for Type=Leaf_Path. Matches the source content node's output pin name (the pin's PathIdentity).
 	 * Stamped by the compiler from the wired pin. NOT populated for any other leaf type.
@@ -287,6 +290,7 @@ struct SIMPLEQUEST_API FPrerequisiteExpression
 	int32 AddResolutionLeaf(FName NodeTagName, const FGameplayTag& OutcomeTag);
 	int32 AddPathLeaf(FName NodeTagName, FName PathIdentity, bool bResettable = false);
 	int32 AddEntryLeaf(FName NodeTagName, const FGameplayTag& OutcomeTag);
+	int32 AddEntryLeaf(FName NodeTagName, const FGameplayTag& OutcomeTag, FName EntrySource);
 	int32 AddOutcomeLeaf(const FGameplayTag& OutcomeTag);
 	int32 AddCombinator(EPrerequisiteExpressionType Type);  // expects And or Or; child indices wired by caller
 	int32 AddNot();                                         // child index wired by caller via AddCombinatorChild
