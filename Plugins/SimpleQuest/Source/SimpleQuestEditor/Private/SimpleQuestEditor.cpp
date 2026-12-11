@@ -863,7 +863,8 @@ void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const 
 void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* Package, FObjectPostSaveContext Context)
 {
 	// Unreal broadcasts only on success. Ignore autosave, cooking and copies written to a different package path.
-	if (UnsavedTagRenames.IsEmpty() || !Context.IsUpdatingLoadedPath() || Context.IsFromAutoSave() || Context.IsProceduralSave()) return;
+	if (UnsavedTagRenames.IsEmpty() || !Context.IsUpdatingLoadedPath()
+		|| (Context.GetSaveFlags() & SAVE_FromAutosave) != 0 || Context.IsProceduralSave()) return;
 	FString SavedPackageName;
 	if (!FPackageName::TryConvertFilenameToLongPackageName(Filename, SavedPackageName) || SavedPackageName != Package->GetName()) return;
 
