@@ -2379,6 +2379,8 @@ void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FStri
 	Commands = {TEXT("Immediate"), TEXT("LateLoadedPackage"), TEXT("LateLoadedThenSaved"), TEXT("LateOpenedBetweenRenamesThenSaved"),
 		TEXT("ManualEditBeforeRenameThenSaved"), TEXT("UntouchedManualEdit"), TEXT("UntouchedManualEditThenSaved")};
 #if PLATFORM_WINDOWS
+	Commands.Append({TEXT("RetryDirectOwnerJSON"), TEXT("RetryDirectOwnerTSV"),
+		TEXT("RetryExplicitOrderJSON"), TEXT("RetryExplicitOrderTSV")});
 	Commands.Append({TEXT("RetryThenUndo"), TEXT("UndoThenRetry"), TEXT("ReadOnlyDuringUndo"),
 		TEXT("RetryBeforeNextRename"), TEXT("LateLoadedThroughRenameChain"), TEXT("LateOpenedAfterRetryThenSaved"),
 		TEXT("ReadDeniedDuringUndo"), TEXT("ReadDeniedDuringRedo"), TEXT("UndoRedoWhileReadDenied"),
@@ -2392,7 +2394,10 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const FString ID = TEXT("TagRenameUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	const bool bContainerEdit = Scenario == TEXT("RetryPreservesContainerAfterIndependentEdit");
 	const bool bRowMove = Scenario == TEXT("RetryWithIndependentRowRename");
-	const bool bAuthoredBetween = bRowMove || bContainerEdit || Scenario.StartsWith(TEXT("RetryPreservesUndoneAmount"));
+	const bool bDirectOwner = Scenario.StartsWith(TEXT("RetryDirectOwner"));
+	const bool bExplicitOrder = Scenario.StartsWith(TEXT("RetryExplicitOrder"));
+	const bool bCheckReplay = bDirectOwner || bExplicitOrder;
+	const bool bAuthoredBetween = bCheckReplay || bRowMove || bContainerEdit || Scenario.StartsWith(TEXT("RetryPreservesUndoneAmount"));
 	const FString Format = Scenario.EndsWith(TEXT("JSON")) ? TEXT("JSON") : TEXT("TSV");
 	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
 	Fixture.Graph->SetQuestlineID(ID);
@@ -2500,6 +2505,26 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	FQuestTagRenameTestRow Direct = Row;
 	Direct.outcome = DirectDestination;
 	Direct.ReferencedTags.Reset();
+	const FName ControlName(TEXT("UnchangedOwner"));
+	const FName ReverseName(TEXT("ReverseOrder"));
+	if (bCheckReplay)
+	{
+		if (!TestTrue(TEXT("Fixture references are distinct"), Unrelated.IsValid() && DirectDestination.IsValid()
+			&& Unrelated != Old && Unrelated != DirectDestination && Old != DirectDestination)) return false;
+		Direct.ReferencedTags.AddTag(DirectDestination);
+		Table->AddRow(ControlName, Direct);
+		if (bExplicitOrder)
+		{
+			Row.ReferencedTags.AddTag(Old);
+			Row.ReferencedTags.AddTag(Unrelated);
+			Table->AddRow(RowName, Row);
+			auto Reverse = Row;
+			Reverse.ReferencedTags.Reset();
+			Reverse.ReferencedTags.AddTag(Unrelated);
+			Reverse.ReferencedTags.AddTag(Old);
+			Table->AddRow(ReverseName, Reverse);
+		}
+	}
 	Table->AddRow(DirectRowName, Direct);
 	const auto SaveResidentTable = [&]
 	{
@@ -2668,6 +2693,91 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 			int32 Count = 0;
 			return Module.CompileQuestlineAndNeighborhood(Peer.Graph, Count) && Count > 0;
 		};
+		if (bCheckReplay)
+		{
+			if (!TestTrue(TEXT("The authored destination is the new compiled tag"), New == DirectDestination)) return false;
+			const auto Read = [](const UDataTable* Asset, FName Name) -> const FQuestTagRenameTestRow*
+			{
+				return Asset ? Asset->FindRow<FQuestTagRenameTestRow>(Name, TEXT("Retry ownership")) : nullptr;
+			};
+			const auto IsDirect = [&](const FQuestTagRenameTestRow* Value, int32 Amount)
+			{
+				return Value && Value->outcome == New && Value->amount == Amount
+					&& Value->ReferencedTags.Num() == 1 && Value->ReferencedTags.HasTagExact(New);
+			};
+			const auto ExactPair = [](const FQuestTagRenameTestRow* Value, FGameplayTag First, FGameplayTag Second)
+			{
+				if (!Value) return false;
+				const auto& Explicit = Value->ReferencedTags.GetGameplayTagArray();
+				return Explicit.Num() == 2 && Explicit[0] == First && Explicit[1] == Second;
+			};
+			const auto CheckTable = [&](const UDataTable* Asset, FGameplayTag Expected, int32 DirectAmount, const TCHAR* Stage)
+			{
+				const auto* Source = Read(Asset, RowName);
+				const auto* Destination = Read(Asset, DirectRowName);
+				const FString Prefix = FString(Stage) + TEXT(" / ");
+				TestTrue(*(Prefix + TEXT("source tag")), Source && Source->outcome == Expected);
+				TestTrue(*(Prefix + TEXT("untouched B")), IsDirect(Read(Asset, ControlName), 10));
+				TestTrue(*(Prefix + TEXT("direct scalar B and amount")), Destination && Destination->outcome == New
+					&& Destination->amount == DirectAmount);
+				TestTrue(*(Prefix + TEXT("direct container has only B")), Destination && Destination->ReferencedTags.Num() == 1
+					&& Destination->ReferencedTags.HasTagExact(New));
+				if (bExplicitOrder)
+				{
+					TestTrue(*(Prefix + TEXT("source first")), ExactPair(Source, Expected, Unrelated));
+					TestTrue(*(Prefix + TEXT("source last")), ExactPair(Read(Asset, ReverseName), Unrelated, Expected));
+				}
+			};
+			CheckTable(Table, Old, 10, TEXT("Pending"));
+			if (HasAnyErrors()) return false;
+			if (bDirectOwner)
+			{
+				const FScopedTransaction EditDirectReference(INVTEXT("Copy a tag into a direct reference"));
+				FDataTableEditorUtils::BroadcastPreChange(Table, FDataTableEditorUtils::EDataTableChangeInfo::RowData);
+				Table->Modify();
+				auto Edited = *Read(Table, DirectRowName);
+				Edited.amount = 60;
+				Edited.outcome = TableTag();
+				Edited.ReferencedTags.AddTag(Edited.outcome);
+				Table->AddRow(DirectRowName, Edited);
+				FDataTableEditorUtils::BroadcastPostChange(Table, FDataTableEditorUtils::EDataTableChangeInfo::RowData);
+				const auto* Temp = Read(Table, DirectRowName);
+				if (!TestTrue(TEXT("T2 copied A into a genuine B row"), Temp && Temp->amount == 60 && Temp->outcome == Old
+					&& Temp->ReferencedTags.Num() == 2 && Temp->ReferencedTags.HasTagExact(Old)
+					&& Temp->ReferencedTags.HasTagExact(New))) return false;
+			}
+			if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly) || !CompilePeer()) return false;
+			CheckTable(Table, New, bDirectOwner ? 60 : 10, TEXT("Retry"));
+			if (!TestTrue(TEXT("The redirect is active after retry"), ReloadReference() == New && HasCompiledExport(New))
+				|| HasAnyErrors()) return false;
+			if (bDirectOwner && !TestTrue(TEXT("T2 undo restores the original direct B"),
+				GEditor->UndoTransaction() && IsDirect(Read(Table, DirectRowName), 10))) return false;
+			const auto CheckReplay = [&](bool bUndo, const TCHAR* Stage)
+			{
+				if (!TestTrue(Stage, bUndo ? GEditor->UndoTransaction() : GEditor->RedoTransaction())) return false;
+				const FGameplayTag Expected = bUndo ? Old : New;
+				TestTrue(TEXT("Export and published name agree"), HasCompiledExport(Expected) && ReloadReference() == Expected);
+				CheckTable(Table, Expected, 10, Stage);
+				return true;
+			};
+			if (!CheckReplay(true, TEXT("Undo T1")) || !SaveResidentTable()) return false;
+			UPackage* Snapshot = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_CheckUndo")));
+			Snapshot->SetPackageFlags(PKG_ForDiffing);
+			FLinkerInstancingContext Instancing;
+			Instancing.AddPackageMapping(TablePackage->GetFName(), Snapshot->GetFName());
+			Snapshot = LoadPackage(Snapshot, *TableName, LOAD_None, nullptr, &Instancing);
+			if (!TestNotNull(TEXT("Read saved Undo package"), Snapshot)) return false;
+			CheckTable(FindObjectFast<UDataTable>(Snapshot, Table->GetFName()), Old, 10, TEXT("Saved Undo T1"));
+			ResetLoaders(Snapshot);
+			if (!CheckReplay(false, TEXT("Redo T1")) || !CheckReplay(true, TEXT("Undo T1 again"))
+				|| !CheckReplay(false, TEXT("Redo T1 again"))) return false;
+			if (bDirectOwner)
+			{
+				if (!TestTrue(TEXT("Redo T2"), GEditor->RedoTransaction())) return false;
+				CheckTable(Table, New, 60, TEXT("Redo T2"));
+			}
+			return !HasAnyErrors();
+		}
 		if (bRowMove)
 		{
 			const FName NewRow(TEXT("AuthorRenamedRow"));

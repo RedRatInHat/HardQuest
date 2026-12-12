@@ -26,6 +26,7 @@
 #include "Misc/ITransaction.h"
 #include "Misc/OutputDeviceNull.h"
 #include "Misc/PackagePath.h"
+#include "Misc/ScopeExit.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Nodes/QuestlineNode_Knot.h"
 #include "Nodes/Groups/QuestlineNode_ActivationGroupExit.h"
@@ -577,7 +578,7 @@ namespace
 		return UpdatedActors;
 	}
 
-	using FRevertTagReference = TFunction<bool(const FProperty&, void*, TFunctionRef<void()>)>;
+	using FRevertTagReference = TFunction<bool(const FProperty&, void*, const TMap<FName, FName>&, TFunctionRef<void()>)>;
 
 	struct FDeferredTagReferenceChange
 	{
@@ -589,7 +590,19 @@ namespace
 
 		TMap<UE::Transaction::FPersistentObjectRef, TArray<FFieldChange>> Objects;
 		TMap<FName, FName> Renames;
+		TSet<FSoftObjectPath> OriginalConsumers;
+		bool bPlanning = false;
 		bool bApplied = true;
+
+		void KeepOriginalOwnership(const FDeferredTagReferenceChange& Planned)
+		{
+			for (auto It = Objects.CreateIterator(); It; ++It)
+			{
+				if (const UObject* Owner = It.Key().Get(); Owner && Planned.OriginalConsumers.Contains(FSoftObjectPath(Owner)))
+					It.RemoveCurrent();
+			}
+			for (const auto& Entry : Planned.Objects) Objects.Add(Entry.Key, Entry.Value);
+		}
 
 		void AddReferencedObjects(FReferenceCollector& Collector)
 		{
@@ -620,7 +633,7 @@ namespace
 							FDataTableEditorUtils::BroadcastPreChange(Table, FDataTableEditorUtils::EDataTableChangeInfo::RowList);
 						}
 					};
-					bChanged |= Change.Revert(*Property, Address, BeforeWrite);
+					bChanged |= Change.Revert(*Property, Address, Renames, BeforeWrite);
 				}
 				if (!bChanged) continue;
 				Owner->GetPackage()->SetDirtyFlag(true);
@@ -640,10 +653,20 @@ namespace
 		return ApplyTagRenamesToLoadedConsumers(Change.Renames);
 	}
 
+	bool IsPlanningTagRenames()
+	{
+		return CapturingDeferredTagReferences && CapturingDeferredTagReferences->bPlanning;
+	}
+
+	void RememberOriginalTagConsumer(UObject& Owner)
+	{
+		if (IsPlanningTagRenames()) CapturingDeferredTagReferences->OriginalConsumers.Add(FSoftObjectPath(&Owner));
+	}
+
 	void RecordDeferredTagReference(UObject& Owner, const FTagReferenceLocation& Location, FRevertTagReference Revert)
 	{
 		CapturingDeferredTagReferences->Objects.FindOrAdd(UE::Transaction::FPersistentObjectRef(&Owner)).Add({Location, MoveTemp(Revert)});
-		RecordTagReferenceUndo(Owner);
+		if (!IsPlanningTagRenames()) RecordTagReferenceUndo(Owner);
 	}
 
 	template <typename ValueType>
@@ -651,6 +674,65 @@ namespace
 	{
 		const auto* Struct = CastField<FStructProperty>(&Property);
 		return Struct && Struct->Struct == ValueType::StaticStruct() ? static_cast<ValueType*>(Address) : nullptr;
+	}
+
+	struct FTagReplacement
+	{
+		FName Name;
+		FGameplayTag Tag;
+	};
+
+	FRevertTagReference MakeTagContainerUndo(const FGameplayTagContainer& Before, TMap<FGameplayTag, FTagReplacement> Moves)
+	{
+		// The old explicit keys are placement anchors. Undo keeps all current unrelated tags in their current order.
+		return [OriginalOrder = Before.GetGameplayTagArray(), Moves = MoveTemp(Moves)](
+			const FProperty& Field, void* Address, const TMap<FName, FName>& Renames, TFunctionRef<void()> Notify)
+		{
+			auto* Tags = GetTagField<FGameplayTagContainer>(Field, Address);
+			if (!Tags) return false;
+			TSet<FGameplayTag> Affected;
+			FGameplayTagContainer Projected;
+			for (FGameplayTag Tag : OriginalOrder)
+			{
+				const auto* Target = Moves.Find(Tag);
+				if (Target && Renames.FindRef(Tag.GetTagName()) == Target->Name)
+				{
+					Affected.Add(Tag);
+					Tag = Target->Tag;
+					if (Tag.IsValid()) Affected.Add(Tag);
+				}
+				Projected.AddTag(Tag);
+			}
+			if (Projected.GetGameplayTagArray() == OriginalOrder) return false;
+
+			FGameplayTagContainer Removed;
+			for (FGameplayTag Tag : OriginalOrder)
+				if (!Projected.HasTagExact(Tag)) Removed.AddTag(Tag);
+			FGameplayTagContainer Expected;
+			for (FGameplayTag Tag : Projected)
+				if (Affected.Contains(Tag)) Expected.AddTag(Tag);
+			if (!Tags->HasAllExact(Expected) || Tags->HasAnyExact(Removed)) return false;
+			TArray<FGameplayTag> Restored = Tags->GetGameplayTagArray();
+			Restored.RemoveAll([&](FGameplayTag Tag) { return Affected.Contains(Tag); });
+			int32 InsertBefore = Restored.Num();
+			for (int32 Index = OriginalOrder.Num() - 1; Index >= 0; --Index)
+			{
+				const FGameplayTag Tag = OriginalOrder[Index];
+				if (Affected.Contains(Tag))
+				{
+					Restored.Insert(Tag, InsertBefore);
+				}
+				else if (const int32 Current = Restored.Find(Tag); Current != INDEX_NONE)
+				{
+					InsertBefore = Current;
+				}
+			}
+			if (Restored == Tags->GetGameplayTagArray()) return false;
+			Notify();
+			Tags->Reset(Restored.Num());
+			for (FGameplayTag Tag : Restored) Tags->AddTag(Tag);
+			return true;
+		};
 	}
 
 	const FMapProperty* GetTagKeyedMap(const FProperty* Field)
@@ -680,6 +762,8 @@ namespace
 	int32 ApplyObserverTagRenames(USimpleCoreObserverComponent& Observer, const TMap<FName, FName>& Renames)
 	{
 		if (!CapturingDeferredTagReferences) return Observer.ApplyTagRenames(Renames);
+		const bool bPlanning = IsPlanningTagRenames();
+		RememberOriginalTagConsumer(Observer);
 		struct FMapChanges
 		{
 			FName Name;
@@ -706,23 +790,26 @@ namespace
 			if (!Plan.Moves.IsEmpty() && Plan.ExpectedKeys.Num() == Map.Num()) Changes.Add(MoveTemp(Plan));
 		}
 
-		const int32 Swaps = Observer.ApplyTagRenames(Renames);
-		if (Swaps == 0) return 0;
+		const int32 Swaps = bPlanning ? 0 : Observer.ApplyTagRenames(Renames);
+		if (!bPlanning && Swaps == 0) return 0;
 		for (auto& Change : Changes)
 		{
-			const auto* Property = GetTagKeyedMap(FindFProperty<FProperty>(Observer.GetClass(), Change.Name));
-			if (!Property) continue;
-			FScriptMapHelper Updated(Property, Property->ContainerPtrToValuePtr<void>(&Observer));
-			if (Updated.Num() != Change.ExpectedKeys.Num()) continue;
-			const auto UpdatedKeys = IndexTagMap(Updated);
-			bool bMatches = true;
-			for (const FGameplayTag Key : Change.ExpectedKeys) bMatches &= UpdatedKeys.Contains(Key);
-			if (!bMatches) continue;
+			if (!bPlanning)
+			{
+				const auto* Property = GetTagKeyedMap(FindFProperty<FProperty>(Observer.GetClass(), Change.Name));
+				if (!Property) continue;
+				FScriptMapHelper Updated(Property, Property->ContainerPtrToValuePtr<void>(&Observer));
+				if (Updated.Num() != Change.ExpectedKeys.Num()) continue;
+				const auto UpdatedKeys = IndexTagMap(Updated);
+				bool bMatches = true;
+				for (const FGameplayTag Key : Change.ExpectedKeys) bMatches &= UpdatedKeys.Contains(Key);
+				if (!bMatches) continue;
+			}
 
 			FTagReferenceLocation Location;
 			Location.Fields.Add(Change.Name);
 			RecordDeferredTagReference(Observer, Location, [Moves = MoveTemp(Change.Moves)](
-				const FProperty& Field, void* Address, TFunctionRef<void()> BeforeWrite)
+				const FProperty& Field, void* Address, const TMap<FName, FName>& Published, TFunctionRef<void()> BeforeWrite)
 			{
 				const auto* MapProperty = GetTagKeyedMap(&Field);
 				if (!MapProperty) return false;
@@ -731,10 +818,12 @@ namespace
 				TMap<int32, FGameplayTag> NewByIndex;
 				for (const auto& [Old, New] : Moves)
 				{
+					if (Published.FindRef(Old.GetTagName()) != New.GetTagName()) continue;
 					const int32* Index = Existing.Find(New);
 					if (!Index) return false;
 					NewByIndex.Add(*Index, Old);
 				}
+				if (NewByIndex.IsEmpty()) return false;
 				for (const auto& Entry : NewByIndex)
 				{
 					const int32* Occupant = Existing.Find(Entry.Value);
@@ -757,6 +846,7 @@ namespace
 	{
 		if (!Struct || !ContainerPtr) return 0;
 
+		const bool bPlanning = IsPlanningTagRenames();
 		int32 Swaps = 0;
 		for (TFieldIterator<FStructProperty> PropIt(Struct); PropIt; ++PropIt)
 		{
@@ -770,56 +860,49 @@ namespace
 				{
 					const FGameplayTag Old = *TagPtr;
 					const FGameplayTag New = FGameplayTag::RequestGameplayTag(*NewName, false);
-					BeforeWrite();
-					*TagPtr = New;
 					if (Location && Old != New)
 					{
-						RecordDeferredTagReference(Owner, *Location, [Old, New](
-							const FProperty& Field, void* Address, TFunctionRef<void()> Notify)
+						RecordDeferredTagReference(Owner, *Location, [Old, New, Destination = *NewName](
+							const FProperty& Field, void* Address, const TMap<FName, FName>& Published, TFunctionRef<void()> Notify)
 						{
 							auto* Tag = GetTagField<FGameplayTag>(Field, Address);
-							if (!Tag || *Tag != New) return false;
+							if (!Tag || *Tag != New || Published.FindRef(Old.GetTagName()) != Destination) return false;
 							Notify();
 							*Tag = Old;
 							return true;
 						});
 					}
-					++Swaps;
+					if (!bPlanning)
+					{
+						BeforeWrite();
+						*TagPtr = New;
+						++Swaps;
+					}
 				}
 			}
 			else if (StructProp->Struct == FGameplayTagContainer::StaticStruct())
 			{
 				FGameplayTagContainer* ContainerProp = StructProp->ContainerPtrToValuePtr<FGameplayTagContainer>(ContainerPtr);
 				FGameplayTagContainer Rebuilt;
+				TMap<FGameplayTag, FTagReplacement> Moves;
 				bool bAnyChanges = false;
 				for (FGameplayTag Tag : *ContainerProp)
 				{
 					if (const FName* NewName = Renames.Find(Tag.GetTagName()))
 					{
-						Tag = FGameplayTag::RequestGameplayTag(*NewName, false);
+						const FGameplayTag New = FGameplayTag::RequestGameplayTag(*NewName, false);
+						if (Location && New != Tag) Moves.Add(Tag, {*NewName, New});
+						Tag = New;
 						bAnyChanges = true;
 					}
 					Rebuilt.AddTag(Tag);
 				}
-				if (bAnyChanges)
+				if (!Moves.IsEmpty() && (bPlanning || ContainerProp->GetGameplayTagArray() != Rebuilt.GetGameplayTagArray()))
 				{
-					if (Location && *ContainerProp != Rebuilt)
-					{
-						FGameplayTagContainer Removed = *ContainerProp;
-						Removed.RemoveTags(Rebuilt);
-						FGameplayTagContainer Added = Rebuilt;
-						Added.RemoveTags(*ContainerProp);
-						RecordDeferredTagReference(Owner, *Location, [Removed = MoveTemp(Removed), Added = MoveTemp(Added)](
-							const FProperty& Field, void* Address, TFunctionRef<void()> Notify)
-						{
-							auto* Tags = GetTagField<FGameplayTagContainer>(Field, Address);
-							if (!Tags || !Tags->HasAllExact(Added) || Tags->HasAnyExact(Removed)) return false;
-							Notify();
-							Tags->RemoveTags(Added);
-							Tags->AppendTags(Removed);
-							return true;
-						});
-					}
+					RecordDeferredTagReference(Owner, *Location, MakeTagContainerUndo(*ContainerProp, MoveTemp(Moves)));
+				}
+				if (bAnyChanges && !bPlanning)
+				{
 					BeforeWrite();
 					*ContainerProp = Rebuilt;
 					++Swaps;
@@ -843,6 +926,7 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(UObject* Object, cons
 	if (!Object || Renames.Num() == 0) return 0;
 	if (Object->GetPackage()->HasAnyPackageFlags(PKG_ForDiffing | PKG_PlayInEditor)) return 0;
 
+	RememberOriginalTagConsumer(*Object);
 	bool bRecorded = false;
 	const auto RecordObject = [Object, &bRecorded]
 	{
@@ -987,6 +1071,7 @@ struct FQuestTagRedirectTransaction
 	TMap<FName, FName> Before;
 	TMap<FName, FName> After;
 	TArray<TSharedRef<FDeferredTagReferenceChange>> LateEdits;
+	TSharedPtr<FDeferredTagReferenceChange> OriginalPlan;
 	TMap<FName, TSharedPtr<FTagReferencePackageRevision>> PackageRevisions;
 	TSet<TWeakObjectPtr<UObject>> RecordedReferences;
 	TSet<TWeakObjectPtr<UObject>> ResidentAssets;
@@ -1431,6 +1516,7 @@ namespace
 		void AddReferencedObjects(FReferenceCollector& Collector) override
 		{
 			for (const auto& Late : Changes->LateEdits) Late->AddReferencedObjects(Collector);
+			if (Changes->OriginalPlan) Changes->OriginalPlan->AddReferencedObjects(Collector);
 		}
 
 	private:
@@ -1735,6 +1821,19 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 {
 	OutAdded = 0;
 	if (Renames.IsEmpty()) return true;
+	bool bPublished = false;
+	ON_SCOPE_EXIT
+	{
+		// The original command is still open, before any independent editor transaction can change these consumers.
+		if (!bPublished && IsTagRedirectTransactionActive(Transaction) && !Transaction->OriginalPlan)
+		{
+			const auto Plan = MakeShared<FDeferredTagReferenceChange>();
+			Plan->bPlanning = true;
+			Plan->Renames = Renames;
+			ApplyDeferredTagRenames(Plan.Get());
+			Transaction->OriginalPlan = Plan;
+		}
+	};
 	if (!FlushPendingTagRedirectUndo()) return false;
 	FString Conflict;
 	if (FindObserverTagRenameConflict(Renames, Conflict))
@@ -1925,6 +2024,7 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 		}
 	}
 	OutAdded = RedirectsToAdd.Num();
+	bPublished = true;
 	return true;
 }
 
@@ -1932,13 +2032,30 @@ int32 FSimpleQuestEditorUtilities::ApplyPublishedTagRenames(const TMap<FName, FN
 	const TSharedPtr<FQuestTagRedirectTransaction>& Owner, bool bDeferred)
 {
 	const TGuardValue<FQuestTagRedirectTransaction*> CaptureReferences(CapturingTagReferenceUndo, Owner.Get());
-	if (!bDeferred || !Owner) return ApplyTagRenamesToLoadedConsumers(Renames);
-
-	const auto Late = MakeShared<FDeferredTagReferenceChange>();
-	Late->Renames = Renames;
-	// Even an empty first application can have live consumers after an independent native Undo.
-	Owner->LateEdits.Add(Late);
-	return ApplyDeferredTagRenames(Late.Get());
+	int32 UpdatedActors;
+	if (!bDeferred || !Owner)
+	{
+		UpdatedActors = ApplyTagRenamesToLoadedConsumers(Renames);
+	}
+	else
+	{
+		const auto Late = MakeShared<FDeferredTagReferenceChange>();
+		Late->Renames = Renames;
+		// Even an empty first application can have live consumers after an independent native Undo.
+		Owner->LateEdits.Add(Late);
+		UpdatedActors = ApplyDeferredTagRenames(Late.Get());
+		if (Owner->OriginalPlan) Late->KeepOriginalOwnership(*Owner->OriginalPlan);
+	}
+	if (Owner && Owner->OriginalPlan)
+	{
+		// Newer work can supersede part of a pending batch. Keep the original journal for later publications.
+		for (const auto& [Source, Destination] : Renames)
+		{
+			if (Owner->OriginalPlan->Renames.FindRef(Source) == Destination) Owner->OriginalPlan->Renames.Remove(Source);
+		}
+		if (Owner->OriginalPlan->Renames.IsEmpty()) Owner->OriginalPlan.Reset();
+	}
+	return UpdatedActors;
 }
 
 int32 FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects(const TSet<FName>& OldTagNames)
