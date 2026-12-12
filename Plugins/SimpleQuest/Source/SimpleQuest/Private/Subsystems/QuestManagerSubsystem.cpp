@@ -595,16 +595,21 @@ FGameplayTag UQuestManagerSubsystem::ResolveSingleCanonicalForMutation(FGameplay
 void UQuestManagerSubsystem::AddStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf)
 {
     if (!WorldState || !InputTag.IsValid()) return;
-    const uint64 Session = GetSessionGeneration();
 
     const FGameplayTag CanonicalTag = ResolveToCanonicalTag(InputTag);
     if (!CanonicalTag.IsValid()) return;
+    UQuestNodeBase* const Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName());
+    // Started and Completed are history. Other facts belong to the run which is publishing them.
+    const bool bRunScoped = Leaf != EQuestStateLeaf::Started && Leaf != EQuestStateLeaf::Completed;
+    UQuestlineGraph* const Root = bRunScoped
+        ? (Instance ? GetRunRoot(*Instance) : LiveGraphsByIdentity.FindRef(CanonicalTag).Get()) : nullptr;
+    const FQuestRunToken Run = CaptureRun(Root);
 
     const FGameplayTag CanonicalFact = FQuestTagComposer::ResolveStateFactTag(CanonicalTag, Leaf);
     if (CanonicalFact.IsValid()) WorldState->AddFact(CanonicalFact);
-    if (Session != GetSessionGeneration()) return;
+    if (!IsCurrentRun(Run)) return;
 
-    if (UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName()))
+    if (Instance)
     {
         for (const FGameplayTag& AliasTag : Instance->GetAssetScopedAliasTags())
         {
@@ -612,7 +617,7 @@ void UQuestManagerSubsystem::AddStateFactAcrossPerspectives(FGameplayTag InputTa
             {
                 const FGameplayTag AliasFact = FQuestTagComposer::ResolveStateFactTag(AliasTag, Leaf);
                 if (AliasFact.IsValid()) WorldState->AddFact(AliasFact);
-                if (Session != GetSessionGeneration()) return;
+                if (!IsCurrentRun(Run)) return;
             }
         }
 

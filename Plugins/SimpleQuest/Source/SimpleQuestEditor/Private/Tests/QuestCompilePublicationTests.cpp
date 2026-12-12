@@ -2416,6 +2416,52 @@ bool FQuestGroupFirstSignalReachesColdListener::RunTest(const FString& Scenario)
 		&& TestTrue(TEXT("Delivery honors the same session boundaries with a resident listener"), CheckDelivery());
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestEndDuringLiveFact, "SimpleQuest.Runtime.EndDuringLiveFact",
+	QuestCompilePublicationTests::Flags)
+bool FQuestEndDuringLiveFact::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Child(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture Parent(*(TEXT("/Temp/") + UniqueName()));
+	Child.Graph->SetQuestlineID(UniqueName());
+	Parent.Graph->SetQuestlineID(UniqueName());
+	if (!StartFirst(*Child.Graph)) return false;
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Child.Graph)) return false;
+	auto& Root = *Parent.Graph->QuestlineEdGraph;
+	auto* Placement = AddNode<UQuestlineNode_LinkedQuestline>(Root);
+	Placement->NodeLabel = INVTEXT("Placement");
+	Placement->LinkedGraph = Child.Graph;
+	if (!Wire(EntryOf(Root), TEXT("Entered"), Placement, TEXT("Activate")) || !Compiler.Compile(Parent.Graph)) return false;
+	const auto Node = StepTag(*Parent.Graph, TEXT("Placement.First"));
+	const auto Alias = StepTag(*Child.Graph, TEXT("First"));
+	const auto Live = FQuestTagComposer::ResolveStateFactTag(Node, EQuestStateLeaf::Live);
+	const auto AliasLive = FQuestTagComposer::ResolveStateFactTag(Alias, EQuestStateLeaf::Live);
+	if (!TestTrue(TEXT("The placement and its source have distinct registered fact channels"), Live.IsValid() && AliasLive.IsValid() && Live != AliasLive)) return false;
+	for (bool bEndOnFact : {false, true})
+	{
+		const FQuestWorld Game;
+		if (!Game.World) return false;
+		bool bSawFact = false;
+		TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+		Observer->FirstStart = [&]
+		{
+			bSawFact = true;
+			if (bEndOnFact) USimpleQuestBlueprintLibrary::EndQuestlineRun(Game.World, Parent.Graph);
+		};
+		Game.Instance->GetSubsystem<USignalSubsystem>()->SubscribeMessage(Live, Observer.Get(),
+			&UQuestEditingStartObserver::ObserveFact, FSignalRoutingDefaults::ExactOnly);
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Parent.Graph);
+		const auto* Facts = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+		TestTrue(TEXT("The canonical Live transition really reaches the external listener"), bSawFact);
+		const int32 Expected = bEndOnFact ? 0 : 1;
+		TestEqual(TEXT("The canonical perspective reflects the fate of the run"), Facts->GetFactValue(Live), Expected);
+		TestEqual(TEXT("The source perspective reflects the same fate"), Facts->GetFactValue(AliasLive), Expected);
+		TestEqual(TEXT("The objective agrees with both Live facts"), Game.IsActive(*Parent.Graph, TEXT("Placement.First")), !bEndOnFact);
+	}
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestCrossAssetFactFollowsRename, "SimpleQuest.Runtime.CrossAssetFactFollowsRename",
 	QuestCompilePublicationTests::Flags)
 void FQuestCrossAssetFactFollowsRename::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const

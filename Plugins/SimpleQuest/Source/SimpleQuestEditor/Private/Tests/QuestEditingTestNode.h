@@ -9,6 +9,8 @@
 #include "Nodes/QuestlineNode_Step.h"
 #include "QuestEditingTestNode.generated.h"
 
+struct FWorldStateFactAddedEvent;
+
 /** Extension node with no editor/menu registration. Its identity must stay unique across a cut. */
 UCLASS(Transient, NotBlueprintable, Hidden, HideDropdown)
 class UQuestEditingTestNode : public UQuestlineNode_Step
@@ -55,6 +57,11 @@ public:
 	}
 
 	void ObserveResolution(FGameplayTag, const FQuestResolutionRecordedEvent&)
+	{
+		RunOnce();
+	}
+
+	void ObserveFact(FGameplayTag, const FWorldStateFactAddedEvent&)
 	{
 		RunOnce();
 	}
