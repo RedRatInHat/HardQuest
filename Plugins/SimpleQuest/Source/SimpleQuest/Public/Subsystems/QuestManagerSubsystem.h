@@ -64,6 +64,22 @@ class UWorldStateSubsystem;
 template<typename T>
 concept CSoftLoadable = std::derived_from<T, UObject>;
 
+/** One activation request, including the payload when delivery is held. */
+USTRUCT()
+struct FQuestActivationRequest
+{
+	GENERATED_BODY()
+
+	FName NodeTagName;
+
+	UPROPERTY()
+	FQuestObjectiveRuntimeContext Context;
+
+	FName SourceTagName;
+	bool bBypassGiverGate = false;
+	bool bBypassPrerequisites = false;
+};
+
 /** Reward definitions from one registered root graph, including its embedded questlines. */
 USTRUCT()
 struct FQuestRegisteredRewards
@@ -452,20 +468,11 @@ private:
 		bool         bWarned = false;
 	};
 
-	/**
-	 * An activation that arrived while a hold was in force, stored verbatim so releasing can re-enter the same funnel
-	 * with the same arguments. Nothing was written to the destination node when this was captured, so a replayed
-	 * activation is indistinguishable from one that was never held.
-	 */
-	struct FQuestParkedActivation
-	{
-		FName                      NodeTagName;
-		EQuestActivationProvenance Provenance = EQuestActivationProvenance::Unknown;
-		FGameplayTag               IncomingOutcomeTag;
-		FName                      IncomingSourceTag;
-		bool                       bBypassGiverGate = false;
-		bool                       bBypassPrerequisites = false;
-	};
+	// Passed through the existing virtual activation hook, scoped to the matching request.
+	const FQuestActivationRequest* DispatchingActivation = nullptr;
+	void ActivateWithContext(FName NodeTagName, EQuestActivationProvenance Provenance,
+		FQuestObjectiveRuntimeContext Context, FName SourceTagName = NAME_None,
+		bool bBypassGiverGate = false, bool bBypassPrerequisites = false);
 
 	/** Active holds by id. Authority-side mechanism - never replicates; the Held FACT is what clients see. */
 	TMap<int32, FQuestHoldRecord> ActiveHolds;
@@ -486,10 +493,12 @@ private:
 	int32 NextHoldId = 1;
 
 	/** Parked activations in arrival order. Replayed in that order when the last hold clears. */
-	TArray<FQuestParkedActivation> ParkedActivations;
+	UPROPERTY(Transient)
+	TArray<FQuestActivationRequest> ParkedActivations;
 
 	/** True while ReplayParkedActivations is draining, so a re-entrant hold placed mid-replay cannot recurse. */
 	bool bReplayingParkedActivations = false;
+	bool bReplayRequested = false;
 
 	/** Would this activation be held? Cascade provenances only; see the hold API for the matching rules. */
 	bool ShouldHoldActivation(const UQuestNodeBase* Instance, FName NodeTagName, EQuestActivationProvenance Provenance, FName IncomingSourceTag) const;
@@ -522,6 +531,7 @@ private:
 		FGameplayTag Identity;
 		TArray<FName> NodeKeys;
 		TArray<FName> EntryTags;
+		TArray<FName> EntryDeactivateTags;
 		TArray<FName> EntryDeactivatedActivateTags;
 		TArray<FName> EntryDeactivatedDeactivateTags;
 		bool bReplay = false;
@@ -731,7 +741,8 @@ private:
 	 * extension flows in via the WRITE-INTO surfaces (BP-callable Params, request-event payloads); this helper
 	 * reads it back out on the publisher side.
 	 */
-	FQuestEventPayload AssembleEventContext(const UQuestNodeBase* Node, const FQuestObjectiveTriggerContext& InCompletionTrigger) const;
+	FQuestEventPayload AssembleEventContext(const UQuestNodeBase* Node, const FQuestObjectiveTriggerContext& InCompletionTrigger,
+		const FQuestObjectiveActivationParams* AttemptParams = nullptr) const;
 	
 	/**
 	 * Wires the framework trigger→objective bridge for a live Step: subscribes the Step's tag to FQuestTriggerFiredEvent
@@ -790,6 +801,7 @@ private:
 	void HandleOnNodeTriggerSatisfied(UQuestStep* Step, FQuestObjectiveTriggerContext Context);
 	UFUNCTION()
 	void HandleOnNodeStarted(UQuestNodeBase* Node, FGameplayTag InContextualTag);
+	void DeactivateEntryTargets(const TArray<FName>& Targets);
 	UFUNCTION()
 	void HandleOnNodeActivationRefused(UQuestNodeBase* Node, FGameplayTag InContextualTag);
 	

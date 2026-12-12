@@ -230,6 +230,7 @@ void UQuestlineGraph::PostDuplicate(bool bDuplicateForPIE)
 	CompiledQuestTags.Reset();
 	CompiledNodeAliases.Reset();
 	EntryNodeTags.Reset();
+	EntryDeactivateNodeTags.Reset();
 	CompiledNodes.Reset();
 	CompiledQuestlineRewards.Reset();
 	CompiledIdentityTag = NAME_None;

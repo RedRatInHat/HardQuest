@@ -155,6 +155,10 @@ private:
      */
     UPROPERTY()
     TArray<FName> EntryNodeTags;
+
+    /** Compiled targets of ordinary Entered wires leading into a Deactivate input. */
+    UPROPERTY()
+    TArray<FName> EntryDeactivateNodeTags;
     
     /**
      * Checksum of the authoring input this asset's compiled data was built from - this graph plus every questline it
@@ -270,6 +274,7 @@ public:
     virtual void PostLoad() override;
     virtual void PostDuplicate(bool bDuplicateForPIE) override;
     const TArray<FName>& GetEntryNodeTags() const { return EntryNodeTags; }
+    const TArray<FName>& GetEntryDeactivateNodeTags() const { return EntryDeactivateNodeTags; }
     const TMap<FName, TObjectPtr<UQuestNodeBase>>& GetCompiledNodes() const { return CompiledNodes; }
     const TArray<FName>& GetCompiledQuestTags() const { return CompiledQuestTags; }
     const FName& GetCompiledIdentityTag() const { return CompiledIdentityTag; }

@@ -31,15 +31,13 @@ void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
     {
         bBypassPrerequisitesOnce = false;
         CancelDeferredActivation();
-        ActivateInternal(InContextualTag);
+        ExecuteActivation(InContextualTag);
         return;
     }
 
-    UWorldStateSubsystem* WorldState = CachedGameInstance.IsValid() ? CachedGameInstance->GetSubsystem<UWorldStateSubsystem>() : nullptr;
-    UQuestStateSubsystem* StateSubsystem = CachedGameInstance.IsValid() ? CachedGameInstance->GetSubsystem<UQuestStateSubsystem>() : nullptr;
-    if (PrerequisiteExpression.IsAlways() || PrerequisiteExpression.Evaluate(WorldState, StateSubsystem))
+    if (CanActivateWithPrerequisites())
     {
-        ActivateInternal(InContextualTag);
+        ExecuteActivation(InContextualTag);
         return;
     }
     
@@ -51,6 +49,25 @@ void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
     
     OnNodeActivationRefused.ExecuteIfBound(this, InContextualTag);
     DeferActivation(InContextualTag);
+}
+
+void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
+{
+    const FQuestObjectiveRuntimeContext Context = PendingActivationContext;
+    TGuardValue<const FQuestObjectiveRuntimeContext*> ActiveContext(ExecutingActivation, &Context);
+    ActivateInternal(InContextualTag);
+}
+
+bool UQuestNodeBase::CanActivateWithPrerequisites() const
+{
+    if (PrerequisiteExpression.IsAlways()) return true;
+    UGameInstance* Instance = CachedGameInstance.Get();
+    if (!Instance) return false;
+    const auto* State = Instance->GetSubsystem<UQuestStateSubsystem>();
+    const auto* WorldState = Instance->GetSubsystem<UWorldStateSubsystem>();
+    const auto* Manager = Instance->GetSubsystem<UQuestManagerSubsystem>();
+    const auto IsSourceHeld = [Manager](FGameplayTag Source) { return Manager && Manager->IsQuestAdvancementHeld(Source); };
+    return PrerequisiteExpression.EvaluateWithHolds(WorldState, State, IsSourceHeld) == EPrereqTriState::Satisfied;
 }
 
 void UQuestNodeBase::ActivateInternal(FGameplayTag InContextualTag)
@@ -204,16 +221,8 @@ void UQuestNodeBase::OnPrereqEntryRecorded(FGameplayTag Channel, const FQuestEnt
 void UQuestNodeBase::TryActivateDeferred()
 {
     if (!CachedGameInstance.IsValid()) return;
-    UWorldStateSubsystem* WorldState = CachedGameInstance->GetSubsystem<UWorldStateSubsystem>();
-    UQuestStateSubsystem* StateSubsystem = CachedGameInstance->GetSubsystem<UQuestStateSubsystem>();
-    if (!WorldState || !StateSubsystem) return;
 
-    // Hold-aware from here down. A held leaf source reads as Indeterminate, which falls through the same door as
-    // unsatisfied: do not activate, do not unsubscribe, keep waiting. A deferred node already knows how to wait, so a
-    // hold only changes WHEN it stops waiting, never how.
-    const UQuestManagerSubsystem* Manager = CachedGameInstance->GetSubsystem<UQuestManagerSubsystem>();
-    const auto IsSourceHeld = [Manager](FGameplayTag Source) { return Manager && Manager->IsQuestAdvancementHeld(Source); };
-    const bool bSatisfied = PrerequisiteExpression.EvaluateWithHolds(WorldState, StateSubsystem, IsSourceHeld) == EPrereqTriState::Satisfied;
+    const bool bSatisfied = CanActivateWithPrerequisites();
     UE_LOG(LogSimpleQuestActivation, Verbose,
         TEXT("TryActivateDeferred: subscriber='%s' expression %s - handles=%d"),
         DeferredContextualTag.IsValid() ? *DeferredContextualTag.ToString() : TEXT("(utility)"),
@@ -231,7 +240,7 @@ void UQuestNodeBase::TryActivateDeferred()
 
     const FGameplayTag TagToActivate = DeferredContextualTag;
     DeferredContextualTag = FGameplayTag::EmptyTag;
-    ActivateInternal(TagToActivate);
+    ExecuteActivation(TagToActivate);
 }
 
 void UQuestNodeBase::ResolveContextualTag(FName TagName)

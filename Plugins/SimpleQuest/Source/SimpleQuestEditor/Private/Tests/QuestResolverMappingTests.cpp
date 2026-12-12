@@ -10,7 +10,9 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Nodes/QuestlineNode_Entry.h"
 #include "Nodes/QuestlineNode_Exit.h"
+#include "Nodes/QuestlineNode_Knot.h"
 #include "Nodes/QuestlineNode_Quest.h"
 #include "Nodes/QuestlineNode_Step.h"
 #include "Nodes/Utility/QuestlineNode_Reward.h"
@@ -1304,6 +1306,112 @@ bool FQuestResolver_ApplyWiresDeclaredEdges::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Re-planning has no wiring delta"), Replanned.AddedEdges.Num(), 0);
 	TestEqual(TEXT("...in either direction"), Replanned.RemovedEdges.Num(), 0);
 	return true;
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_RejectsUnsafeGraphApply, "SimpleQuest.Resolver.Apply.RejectsUnsafeGraph",
+	TestFlags)
+
+void FQuestResolver_RejectsUnsafeGraphApply::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("MissingContainerOutcome"), TEXT("RerouteRoleConflict"),
+		TEXT("MoveAcrossUndeclaredLevel"), TEXT("ReplaceEntryWithoutDeletion")};
+}
+
+bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
+{
+	auto* Graph = MakeTransientQuestlineGraph();
+	auto* Root = Graph->QuestlineEdGraph.Get();
+	const auto Place = [](UEdGraph* Level, UQuestlineNodeBase* Node)
+	{
+		Level->AddNode(Node);
+		Node->PostPlacedNewNode();
+		Node->AllocateDefaultPins();
+	};
+	const auto EntryOf = [](UEdGraph* Level)
+	{
+		TArray<UQuestlineNode_Entry*> Entries;
+		Level->GetNodesOfClass(Entries);
+		return Entries.Num() == 1 ? Entries[0] : nullptr;
+	};
+	const auto Key = [](const UQuestlineNodeBase* Node)
+	{
+		return Node->QuestGuid.ToString(EGuidFormats::Digits);
+	};
+
+	const bool bReplaceEntry = Scenario == TEXT("ReplaceEntryWithoutDeletion");
+	const bool bMove = Scenario == TEXT("MoveAcrossUndeclaredLevel");
+	const bool bReroute = Scenario == TEXT("RerouteRoleConflict");
+	UQuestlineNode_Quest* Container = nullptr;
+	if (!bReplaceEntry)
+	{
+		Container = NewObject<UQuestlineNode_Quest>(Root, NAME_None, RF_Transactional);
+		Place(Root, Container);
+	}
+	UEdGraph* const StartLevel = bMove ? Container->GetInnerGraph() : Root;
+	auto* Step = NewObject<UQuestlineNode_Step>(StartLevel, NAME_None, RF_Transactional);
+	Place(StartLevel, Step);
+	UEdGraphPin* OldInput = Step->FindPinChecked(TEXT("Activate"));
+	UEdGraphPin* OldOutput = nullptr;
+
+	FQuestDataBundle Bundle;
+	FQuestDataTable& Content = Bundle.TablesByType.Add(TEXT("content"));
+	const auto Declare = [&](const UQuestlineNodeBase* Node, const FString& NewKey)
+	{
+		AddRow(Content, *NewKey, {{TEXT("graph"), TEXT("root")}, {TEXT("class"), *Node->GetClass()->GetName()}});
+	};
+	Declare(Step, Key(Step));
+	if (bReplaceEntry || bMove)
+	{
+		auto* Entry = EntryOf(StartLevel);
+		if (!TestNotNull(TEXT("The schema provides a single Entry for this level"), Entry)) return false;
+		OldOutput = Entry->FindPinChecked(TEXT("Entered"));
+		if (bReplaceEntry)
+		{
+			const FString NewKey = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+			Declare(Entry, NewKey);
+			Bundle.Edges.Add({NewKey, TEXT("activates(Entered)"), Key(Step)});
+		}
+	}
+	else
+	{
+		auto* Inner = Container->GetInnerGraph();
+		auto* Exit = NewObject<UQuestlineNode_Exit>(Inner, NAME_None, RF_Transactional);
+		Place(Inner, Exit);
+		Exit->OutcomeTag = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+		Container->RebuildOutcomePinsFromInnerGraph();
+		OldOutput = Container->FindPinChecked(Exit->OutcomeTag.GetTagName());
+		Declare(Container, Key(Container));
+		if (bReroute)
+		{
+			auto* Knot = NewObject<UQuestlineNode_Knot>(Root, NAME_None, RF_Transactional);
+			Root->AddNode(Knot);
+			Knot->AllocateDefaultPins();
+			if (!TestTrue(TEXT("The schema connects the outcome to the reroute"),
+				Root->GetSchema()->TryCreateConnection(OldOutput, Knot->FindPinChecked(TEXT("KnotIn"))))) return false;
+			OldOutput = Knot->FindPinChecked(TEXT("KnotOut"));
+			Step->EnsureDeactivationPinsForAutowire();
+			Bundle.Edges.Add({Key(Container), TEXT("outcome@QuestDeactivate(Solved)"), Key(Step)});
+		}
+		else
+		{
+			Bundle.Edges.Add({Key(Container), TEXT("outcome(Nonexistent)"), Key(Step)});
+		}
+	}
+	if (!TestTrue(TEXT("The graph editor accepts the existing connection"),
+		StartLevel->GetSchema()->TryCreateConnection(OldOutput, OldInput))) return false;
+
+	TMap<FString, const FQuestDataRow*> Rows;
+	for (const FQuestDataRow& Row : Content.Rows) Rows.Add(Row.Key, &Row);
+	FQuestInPlacePlan Plan;
+	PlanQuestInPlace(*Graph, Bundle, Rows, {}, Plan);
+	FQuestApplyResult Result;
+	ApplyQuestPlan(*Graph, Plan, Bundle, Rows, Result, FQuestApplyOptions{});
+
+	const bool bRefused = TestTrue(TEXT("Apply refuses a change that would invalidate the authored graph"),
+		Result.bRefused && !Result.ChangedAnything());
+	const bool bPreserved = TestTrue(TEXT("The original endpoints and graph still own the wire"),
+		StartLevel->Nodes.Contains(Step) && OldInput->LinkedTo.Num() == 1 && OldInput->LinkedTo.Contains(OldOutput));
+	return bRefused && bPreserved;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyDeletesOrphansOnlyWhenAsked, "SimpleQuest.Resolver.Apply.DeletesOrphans", TestFlags)

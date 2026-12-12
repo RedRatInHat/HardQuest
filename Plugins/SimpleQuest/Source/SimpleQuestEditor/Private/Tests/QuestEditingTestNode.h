@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "Events/QuestProgressEvent.h"
 #include "Nodes/QuestlineNode_Step.h"
 #include "QuestEditingTestNode.generated.h"
 
@@ -11,4 +12,19 @@ class UQuestEditingTestNode : public UQuestlineNode_Step
 	GENERATED_BODY()
 public:
 	virtual bool CanDuplicateNode() const override { return false; }
+};
+
+UCLASS(Transient)
+class UQuestEditingProgressObserver : public UObject
+{
+	GENERATED_BODY()
+public:
+	int32 Reports = 0;
+	FQuestEventPayload Progress;
+
+	void Observe(FGameplayTag, const FQuestProgressEvent& Event)
+	{
+		++Reports;
+		Progress = Event.Payload;
+	}
 };

@@ -3,6 +3,13 @@
 
 #include "Quests/Quest.h"
 
+void UQuest::DeactivateInternal(FGameplayTag InContextualTag)
+{
+	Super::DeactivateInternal(InContextualTag);
+	PendingEntryActivations.Reset();
+	PendingActivationContext = {};
+}
+
 void UQuest::ResetTransientState()
 {
 	Super::ResetTransientState();

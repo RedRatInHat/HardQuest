@@ -3,9 +3,11 @@
 
 #include "Resolver/QuestInPlaceApply.h"
 
+#include "CoreGlobals.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
 #include "EdGraph/EdGraphPin.h"
+#include "EdGraph/EdGraphSchema.h"
 #include "Quests/QuestlineGraph.h"
 #include "Resolver/QuestDataBundle.h"
 #include "Resolver/QuestEdgeVerbs.h"
@@ -15,6 +17,7 @@
 #include "Resolver/QuestRowRestore.h"
 #include "Nodes/QuestlineNode_Quest.h"
 #include "Nodes/QuestlineNode_Entry.h"
+#include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "Utilities/SimpleQuestEditorUtils.h"
 
@@ -264,7 +267,7 @@ static const UEdGraph* FindReadOnlyApplyTarget(UQuestlineGraph& Target, const FQ
 	return nullptr;
 }
 
-void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, const FQuestDataBundle& Bundle, const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestApplyResult& OutResult, const FQuestApplyOptions& Options)
+static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, const FQuestDataBundle& Bundle, const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestApplyResult& OutResult, const FQuestApplyOptions& Options)
 {
 	// A plan carrying refusals or contested keys is untrustworthy in ANY part - those say the planner could not describe
 	// the source, not merely that one row is odd. Acting on the rest would be acting on a description known to be wrong.
@@ -417,10 +420,21 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 		{
 			UEdGraphNode* const* FromNode = NodeByKey.Find(Edge.From);
 			UEdGraphNode* const* ToNode   = NodeByKey.Find(Edge.To);
-			if (!FromNode || !ToNode) { OutResult.Skipped.Add(FString::Printf(TEXT("removed edge %s -> %s: endpoint missing"), *Edge.From, *Edge.To)); continue; }
+			if (!FromNode || !ToNode)
+			{
+				OutResult.bRefused = true;
+				OutResult.Skipped.Add(FString::Printf(TEXT("Cannot remove wire %s -> %s: endpoint missing."), *Edge.From, *Edge.To));
+				return;
+			}
 
 			UEdGraphPin* SourcePin = ResolvePlannedOutput(*FromNode, Edge);
-			if (!SourcePin) { OutResult.Skipped.Add(FString::Printf(TEXT("removed edge %s -> %s: source pin unresolved"), *Edge.From, *Edge.To)); continue; }
+			if (!SourcePin)
+			{
+				OutResult.bRefused = true;
+				OutResult.Skipped.Add(FString::Printf(TEXT("Cannot remove wire %s %s %s: output is unavailable."),
+					*Edge.From, *Edge.Type, *Edge.To));
+				return;
+			}
 
 			// Break it ONLY when a direct link is what is actually there. The plan's edges are knot-collapsed, so this
 			// relationship may run through reroute knots that fan out to other targets as well - breaking the first hop
@@ -433,9 +447,10 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 			});
 			if (!LinkedTarget)
 			{
-				OutResult.Skipped.Add(FString::Printf(TEXT("removed edge %s %s %s is routed through reroute nodes - "
-					"rewire it by hand, or the knots' other targets would go with it"), *Edge.From, *Edge.Type, *Edge.To));
-				continue;
+				OutResult.bRefused = true;
+				OutResult.Skipped.Add(FString::Printf(TEXT("Cannot remove wire %s %s %s through a reroute. Edit the reroute in the graph first."),
+					*Edge.From, *Edge.Type, *Edge.To));
+				return;
 			}
 			(*FromNode)->Modify();
 			(*ToNode)->Modify();
@@ -538,22 +553,67 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 		OutResult.PropertiesWritten += ApplyQuestChangesToObject(Object, Entry.Key, ValueChanges, OutResult.Skipped);
 	}
 
+	// A partial source can move a node that still has neighbours on an undeclared level.
+	for (const FQuestNodePlanEntry& Entry : Plan.Entries)
+	{
+		if (!Entry.bMoved && Entry.Action != EQuestNodePlanAction::Create) continue;
+		const UEdGraphNode* Node = NodeByKey.FindRef(Entry.bMoved ? Entry.Guid : Entry.Key);
+		if (!Node || !Node->GetGraph()) continue;
+		const UEdGraph* Graph = Node->GetGraph();
+		if (Node->IsA<UQuestlineNode_Entry>())
+		{
+			TArray<UQuestlineNode_Entry*> Entries;
+			Graph->GetNodesOfClass(Entries);
+			if (Entries.Num() > 1)
+			{
+				OutResult.bRefused = true;
+				OutResult.Skipped.Add(FString::Printf(TEXT("Entry '%s' would leave two Entry nodes in level '%s'. Reuse the original key or explicitly replace the original Entry."),
+					*Entry.Key, *Entry.GraphLabel));
+				return;
+			}
+		}
+		if (!Entry.bMoved) continue;
+		for (const UEdGraphPin* Pin : Node->Pins)
+		{
+			if (Pin && Pin->LinkedTo.ContainsByPredicate([Graph](const UEdGraphPin* Linked)
+			{
+				return Linked && Linked->GetOwningNode()->GetGraph() != Graph;
+			}))
+			{
+				OutResult.bRefused = true;
+				OutResult.Skipped.Add(FString::Printf(TEXT("Moving '%s' to '%s' would leave a wire across graph levels. Include the connected level and update its wires too."),
+					*Entry.Label, *Entry.GraphLabel));
+				return;
+			}
+		}
+	}
+
 	// Add after property writes, when Entry exposes the pins from the source.
 	{
 		for (const FQuestDataEdge& Edge : Plan.AddedEdges)
 		{
 			UEdGraphNode* const* FromNode = NodeByKey.Find(Edge.From);
 			UEdGraphNode* const* ToNode   = NodeByKey.Find(Edge.To);
-			if (!FromNode || !ToNode) { OutResult.Skipped.Add(FString::Printf(TEXT("added edge %s -> %s: endpoint missing"), *Edge.From, *Edge.To)); continue; }
+			UEdGraphPin* SourcePin = FromNode ? ResolvePlannedOutput(*FromNode, Edge) : nullptr;
+			UEdGraphPin* DestPin = SourcePin && ToNode ? ResolveQuestDestPin(*ToNode, SourcePin->PinType.PinCategory, Edge.Type) : nullptr;
+			if (!SourcePin || !DestPin)
+			{
+				OutResult.bRefused = true;
+				OutResult.Skipped.Add(FString::Printf(TEXT("Cannot connect %s %s %s: an endpoint or pin is unavailable after Apply."),
+					*Edge.From, *Edge.Type, *Edge.To));
+				return;
+			}
+			if (SourcePin->LinkedTo.Contains(DestPin)) continue;
 
-			UEdGraphPin* SourcePin = ResolvePlannedOutput(*FromNode, Edge);
-			UEdGraphPin* DestPin   = SourcePin ? ResolveQuestDestPin(*ToNode, SourcePin->PinType.PinCategory, Edge.Type) : nullptr;
-			if (!SourcePin || !DestPin) { OutResult.Skipped.Add(FString::Printf(TEXT("added edge %s -> %s: pin unresolved"), *Edge.From, *Edge.To)); continue; }
-			if (SourcePin->LinkedTo.Contains(DestPin)) { continue; }   // already there; the comparison saw it through knots
-
-			(*FromNode)->Modify();
-			(*ToNode)->Modify();
-			SourcePin->MakeLinkTo(DestPin);
+			const UEdGraphSchema* Schema = (*FromNode)->GetSchema();
+			const FPinConnectionResponse Response = Schema->CanCreateConnection(SourcePin, DestPin);
+			if (Response.Response != CONNECT_RESPONSE_MAKE || !Schema->TryCreateConnection(SourcePin, DestPin))
+			{
+				OutResult.bRefused = true;
+				OutResult.Skipped.Add(FString::Printf(TEXT("Cannot connect %s %s %s: %s"),
+					*Edge.From, *Edge.Type, *Edge.To, *Response.Message.ToString()));
+				return;
+			}
 			++OutResult.EdgesChanged;
 		}
 	}
@@ -567,4 +627,49 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 	{
 		FSimpleQuestEditorUtilities::NotifyGraphAndDescendants(Target.QuestlineEdGraph);
 	}
+}
+
+void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, const FQuestDataBundle& Bundle,
+	const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestApplyResult& OutResult, const FQuestApplyOptions& Options)
+{
+	const bool bChangesTopology = !Plan.AddedEdges.IsEmpty() || !Plan.RemovedEdges.IsEmpty()
+		|| Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& Entry)
+		{
+			const UClass* Class = Entry.Action == EQuestNodePlanAction::Create ? ResolveQuestBundleClass(Entry.ClassName) : nullptr;
+			return Entry.bMoved || (Class && Class->IsChildOf<UQuestlineNode_Entry>());
+		});
+
+	if (bChangesTopology && Target.QuestlineEdGraph && Plan.Refusals.IsEmpty() && Plan.AmbiguousKeys.IsEmpty())
+	{
+		// Stage the edit on a transient graph using the same duplication pattern as FEdGraphUtilities::CloneGraph.
+		// A copied node normally receives a new QuestGuid. The staging graph must keep the source's keys for the plan.
+		const TStrongObjectPtr<UQuestlineGraph> Preview(NewObject<UQuestlineGraph>(GetTransientPackage(), NAME_None, RF_Transient));
+		FObjectDuplicationParameters Params(Target.QuestlineEdGraph, Preview.Get());
+		Params.ApplyFlags |= RF_Transient;
+		Params.FlagMask &= ~(RF_Transactional | RF_Public | RF_Standalone);
+		TMap<UObject*, UObject*> Copies;
+		Params.CreatedObjects = &Copies;
+		Preview->QuestlineEdGraph = CastChecked<UEdGraph>(StaticDuplicateObjectEx(Params));
+		for (const auto& [Original, Copy] : Copies)
+		{
+			if (const auto* OriginalNode = Cast<UQuestlineNodeBase>(Original))
+			{
+				CastChecked<UQuestlineNodeBase>(Copy)->QuestGuid = OriginalNode->QuestGuid;
+			}
+		}
+
+		FQuestApplyResult Simulated;
+		{
+			TGuardValue<ITransaction*> SuppressTransactions(GUndo, nullptr);
+			ApplyQuestPlanToGraph(*Preview, Plan, Bundle, NodeRowsByKey, Simulated, Options);
+		}
+		if (Simulated.bRefused)
+		{
+			OutResult.bRefused = true;
+			OutResult.Skipped = MoveTemp(Simulated.Skipped);
+			return;
+		}
+	}
+
+	ApplyQuestPlanToGraph(Target, Plan, Bundle, NodeRowsByKey, OutResult, Options);
 }

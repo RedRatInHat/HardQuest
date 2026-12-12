@@ -813,6 +813,7 @@ bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
 	AllCompiledQuestTags.Reset();
 	CompiledAliasFNamesByContextualTag.Empty();
 	GraphExitRoutes.Reset();
+	EntryDeactivationsByScope.Reset();
 	LinkedAssetIdentities.Reset();
 
 	// Compose the root asset's identity tag (SimpleQuest.Questline.<AssetSegment>) so any Exit visited at
@@ -861,6 +862,7 @@ bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
 		RootResettable);
 	
 	Pending->EntryNodeTags = MoveTemp(EntryTags);
+	EntryDeactivationsByScope.RemoveAndCopyValue(TagPrefix, Pending->EntryDeactivateNodeTags);
 
 	// Both of these read the WHOLE compiled set, so they belong here rather than inside CompileGraph - that recurses
 	// once per linked asset, and running them there walked an ever-growing accumulation on every pass.
@@ -1083,6 +1085,7 @@ bool FQuestlineGraphCompiler::PublishCompiledGraph(UQuestlineGraph& Asset, UQues
 	Asset.CompiledQuestlineRewards = MoveTemp(Pending.CompiledQuestlineRewards);
 	Asset.CompiledNodeAliases = MoveTemp(Pending.CompiledNodeAliases);
 	Asset.EntryNodeTags = MoveTemp(Pending.EntryNodeTags);
+	Asset.EntryDeactivateNodeTags = MoveTemp(Pending.EntryDeactivateNodeTags);
 	Asset.EntryDeactivatedActivateTags = MoveTemp(Pending.EntryDeactivatedActivateTags);
 	Asset.EntryDeactivatedDeactivateTags = MoveTemp(Pending.EntryDeactivatedDeactivateTags);
 	Asset.OutwardSetterGroupTags = MoveTemp(Pending.OutwardSetterGroupTags);
@@ -1302,6 +1305,7 @@ void FQuestlineGraphCompiler::CompileNodeRegistration(
     			const FName PreviousContainer = CurrentInnerContainerTag;
     			CurrentInnerContainerTag = TagName;
     			QuestInstance->EntryStepTags = CompileGraph(QuestEdNode->GetInnerGraph(), InnerPrefix, InnerAliasPrefixes, InlineBoundaryCompletionsByPath, VisitedAssetPaths, &InnerEntryByPath, bNodeResettable);
+				EntryDeactivationsByScope.RemoveAndCopyValue(InnerPrefix, QuestInstance->EntryDeactivateTags);
     			CurrentInnerContainerTag = PreviousContainer;
 
     			QuestInstance->EntryStepTagsByPath = MoveTemp(InnerEntryByPath);
@@ -1450,6 +1454,7 @@ void FQuestlineGraphCompiler::CompileNodeRegistration(
 				LinkedAssetIdentities.Add(QuestInstance, LinkedAssetIdentityName);
 
 				QuestInstance->EntryStepTags = CompileGraph(LinkedGraph->QuestlineEdGraph, InnerPrefix, InnerAliasPrefixes, LinkedBoundaryCompletionsByPath, VisitedAssetPaths, &InnerEntryByPath, ResolveResettable(LinkedGraph->GetResettableReplay(), bNodeResettable));
+				EntryDeactivationsByScope.RemoveAndCopyValue(InnerPrefix, QuestInstance->EntryDeactivateTags);
 
 				// Harvest the linked questline's own questline-level rewards onto the root graph under the linked asset's
 				// identity, so they deliver/advertise at runtime even though the linked asset is never loaded then.
@@ -2109,7 +2114,8 @@ TArray<FName> FQuestlineGraphCompiler::ResolveEntryTags(
 			if (Pin->PinType.PinCategory == TEXT("QuestDeactivated")) continue;
 			
 		    TArray<FName> PinDests;
-		    ResolvePinToTags(Pin, TagPrefix, BoundaryCompletionsByPath, VisitedAssetPaths, PinDests, UnusedBoundaryCompletions);
+		    ResolvePinToTags(Pin, TagPrefix, BoundaryCompletionsByPath, VisitedAssetPaths, PinDests, UnusedBoundaryCompletions,
+				nullptr, nullptr, &EntryDeactivationsByScope.FindOrAdd(TagPrefix));
 		    EntryTags.Append(PinDests);
 
 		    
@@ -2196,12 +2202,21 @@ TArray<FName> FQuestlineGraphCompiler::ResolveEntryTags(
 				}
 
 				TArray<FName> DestTags;
-				ResolvePinToTags(SpecPin, TagPrefix, BoundaryCompletionsByPath, VisitedAssetPaths, DestTags, UnusedBoundaryCompletions);
+				TArray<FName> DeactivateTags;
+				ResolvePinToTags(SpecPin, TagPrefix, BoundaryCompletionsByPath, VisitedAssetPaths, DestTags,
+					UnusedBoundaryCompletions, nullptr, nullptr, &DeactivateTags);
 
 				// Bucket key: specific outcome for specific specs, FGameplayTag() (invalid) for any-outcome specs. The runtime looks
 				// up both the specific bucket (for matching IncomingOutcomeTag) and the invalid bucket (for source-only matches)
 				// when activating entry destinations.
 				FQuestEntryRouteList& RouteList = OutEntryTagsByPath->FindOrAdd(Spec.Outcome.GetTagName());
+				for (const FName Target : DeactivateTags)
+				{
+					FQuestEntryDestination& Dest = RouteList.Destinations.AddDefaulted_GetRef();
+					Dest.DestTag = Target;
+					Dest.SourceFilter = SourceFilter;
+					Dest.bDeactivate = true;
+				}
 				for (const FName& DestTag : DestTags)
 				{
 					FQuestEntryDestination Dest;
@@ -2304,12 +2319,13 @@ void FQuestlineGraphCompiler::ResolvePinToTags(
 	
     for (UEdGraphPin* LinkedPin : FromPin->LinkedTo)
     {
+        if (!LinkedPin || LinkedPin->bOrphanedPin) continue;
         UEdGraphNode* Node = LinkedPin->GetOwningNode();
 
         // Knot: pass through to the other side
         if (UQuestlineNode_Knot* Knot = Cast<UQuestlineNode_Knot>(Node))
         {
-            if (UEdGraphPin* KnotOut = Knot->FindPin(TEXT("KnotOut"), EGPD_Output))
+            if (UEdGraphPin* KnotOut = Knot->FindPin(TEXT("KnotOut"), EGPD_Output); KnotOut && !KnotOut->bOrphanedPin)
             {
                 ResolvePinToTags(KnotOut, TagPrefix, BoundaryCompletionsByPath, VisitedAssetPaths, OutTags, OutBoundaryCompletions, OutVisitedExitsByPath, OutResolvedGraphs, OutDeactivateTags);
             }
@@ -2418,12 +2434,14 @@ void FQuestlineGraphCompiler::ResolvePinToTags(
         }
         
         // Utility node: return its GUID-based key so the caller can route into NextNodesOnForward
-        else if (const FName UtilKey = FindCompiledUtilityKey(*Node, TagPrefix); !UtilKey.IsNone())
+        else if (LinkedPin->PinType.PinCategory == TEXT("QuestActivation"))
         {
-            OutTags.AddUnique(UtilKey);
+            const FName UtilKey = FindCompiledUtilityKey(*Node, TagPrefix);
+            if (!UtilKey.IsNone()) OutTags.AddUnique(UtilKey);
         }
     }
 }
+
 
 
 // -------------------------------------------------------------------------------------------------
@@ -2627,14 +2645,15 @@ void FQuestlineGraphCompiler::ResolveEntryPrerequisiteTags(const UQuestlineGraph
 	{
 		for (FPrerequisiteExpressionNode& Leaf : Expression.Nodes)
 		{
-			if (Leaf.PendingEntryQuestName.IsNone()) continue;
-			Leaf.LeafQuestTag = FGameplayTag::RequestGameplayTag(Leaf.PendingEntryQuestName, false);
-			if (!Leaf.LeafQuestTag.IsValid())
+			if (Leaf.PendingEntryTagName.IsNone()) continue;
+			FGameplayTag& Tag = Leaf.Type == EPrerequisiteExpressionType::Leaf ? Leaf.LeafTag : Leaf.LeafQuestTag;
+			Tag = FGameplayTag::RequestGameplayTag(Leaf.PendingEntryTagName, false);
+			if (!Tag.IsValid())
 			{
-				AddError(FString::Printf(TEXT("Cannot bind the Entry prerequisite to '%s': its quest identity was not registered."),
-					*Leaf.PendingEntryQuestName.ToString()));
+				AddError(FString::Printf(TEXT("Cannot bind the Entry prerequisite: tag '%s' was not registered."),
+					*Leaf.PendingEntryTagName.ToString()));
 			}
-			Leaf.PendingEntryQuestName = NAME_None;
+			Leaf.PendingEntryTagName = NAME_None;
 		}
 	};
 
@@ -2789,15 +2808,16 @@ int32 FQuestlineGraphCompiler::CompilePrerequisiteFromOutputPin(
 				return INDEX_NONE;
 			}
 			const int32 LeafIndex = OutExpression.AddEntryLeaf(QuestTagName, Signal->Outcome, Source);
-			OutExpression.Nodes[LeafIndex].PendingEntryQuestName = QuestTagName;
+			OutExpression.Nodes[LeafIndex].PendingEntryTagName = QuestTagName;
 			return LeafIndex;
 		}
 
     	if (UQuestlineNodeBase::GetPinRoleOf(OutputPin) == EQuestPinRole::AnyOutcomeOut)
     	{
     		// The parent quest's Live fact is always set when the inner graph is running
-    		const FGameplayTag LiveFactTag = UGameplayTagsManager::Get().RequestGameplayTag(FQuestTagComposer::MakeStateFact(QuestTagName, EQuestStateLeaf::Live), false);
-    		return OutExpression.AddFactLeaf(LiveFactTag);
+			const int32 LeafIndex = OutExpression.AddFactLeaf(FGameplayTag());
+			OutExpression.Nodes[LeafIndex].PendingEntryTagName = FQuestTagComposer::MakeStateFact(QuestTagName, EQuestStateLeaf::Live);
+			return LeafIndex;
     	}
 
         const FGameplayTag OutcomeTag = UGameplayTagsManager::Get().RequestGameplayTag(OutputPin->PinName, false);
@@ -2819,7 +2839,9 @@ int32 FQuestlineGraphCompiler::CompilePrerequisiteFromOutputPin(
     	// Entry pin prereq: stamps a Leaf_Entry leaf carrying (ContextualTag, OutcomeTag). Runtime evaluation reads the
     	// QuestStateSubsystem entry registry via HasEnteredWith; subscription routes through FQuestEntryRecorded-
     	// Event on the parent quest's tag channel.
-    	return OutExpression.AddEntryLeaf(QuestTagName, OutcomeTag);
+		const int32 LeafIndex = OutExpression.AddEntryLeaf(QuestTagName, OutcomeTag);
+		OutExpression.Nodes[LeafIndex].PendingEntryTagName = QuestTagName;
+		return LeafIndex;
     }
 
     
@@ -3018,12 +3040,13 @@ void FQuestlineGraphCompiler::ResolveDeactivatedPinToTags(
 {
     for (UEdGraphPin* LinkedPin : FromPin->LinkedTo)
     {
+        if (!LinkedPin || LinkedPin->bOrphanedPin) continue;
         UEdGraphNode* Node = LinkedPin->GetOwningNode();
 
         // Knot: pass through; the output side carries the category context to each destination
         if (UQuestlineNode_Knot* Knot = Cast<UQuestlineNode_Knot>(Node))
         {
-            if (UEdGraphPin* KnotOut = Knot->FindPin(TEXT("KnotOut"), EGPD_Output))
+            if (UEdGraphPin* KnotOut = Knot->FindPin(TEXT("KnotOut"), EGPD_Output); KnotOut && !KnotOut->bOrphanedPin)
             {
                 ResolveDeactivatedPinToTags(KnotOut, TagPrefix, VisitedAssetPaths, OutActivateTags, OutDeactivateTags);
             }
@@ -3052,7 +3075,8 @@ void FQuestlineGraphCompiler::ResolveDeactivatedPinToTags(
         }
 
         // Utility node: can only receive Activate, so always goes to OutActivateTags
-        if (const FName UtilKey = FindCompiledUtilityKey(*Node, TagPrefix); !UtilKey.IsNone())
+        if (const FName UtilKey = FindCompiledUtilityKey(*Node, TagPrefix);
+            LinkedPin->PinType.PinCategory == TEXT("QuestActivation") && !UtilKey.IsNone())
         {
             OutActivateTags.AddUnique(UtilKey);
         }
@@ -3684,7 +3708,7 @@ void FQuestlineGraphCompiler::ComputeContainerReachability(UQuestlineGraph* InGr
             PathDests.Reserve(EntryPair.Value.Destinations.Num());
             for (const FQuestEntryDestination& Dest : EntryPair.Value.Destinations)
             {
-                PathDests.Add(Dest.DestTag);
+                if (!Dest.bDeactivate) PathDests.Add(Dest.DestTag);
             }
             FQuestReachableSteps PathSteps;
             PathSteps.StepTags = WalkEntryReachable(Container, PathDests);

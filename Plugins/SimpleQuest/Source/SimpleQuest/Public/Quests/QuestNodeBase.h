@@ -23,7 +23,7 @@ class UQuestDisplayData;
 
 
 /**
- * A single source-filtered entry destination. DestTag is the tag of a step or sub-node to activate when the parent quest
+ * A single source-filtered entry destination. DestTag is the step or sub-node to activate or deactivate when the parent quest
  * enters via a matching outcome from a matching source. SourceFilter is the compiled ContextualTag (as FName) of the specific
  * source node required to fire this entry; a mismatch skips the entry. No "any source" sentinel, every compiled entry
  * must carry a concrete SourceFilter.
@@ -38,6 +38,9 @@ struct FQuestEntryDestination
 
     UPROPERTY(VisibleDefaultsOnly)
     FName SourceFilter;
+
+    UPROPERTY(VisibleDefaultsOnly)
+    bool bDeactivate = false;
 };
 
 /**
@@ -383,6 +386,12 @@ protected:
      */
     UPROPERTY(Transient)
     FQuestObjectiveRuntimeContext PendingActivationContext;
+
+    /** Snapshot for a synchronous activation. Nested signal delivery can replace the pending request. */
+    const FQuestObjectiveRuntimeContext* ExecutingActivation = nullptr;
+    void ExecuteActivation(FGameplayTag InContextualTag);
+    bool CanActivateWithPrerequisites() const;
+
 
     /**
      * Routing table keyed by completion path identity. For static K2 placements PathIdentity equals the outcome

@@ -29,6 +29,10 @@ protected:
 	UPROPERTY(VisibleDefaultsOnly, BlueprintReadOnly)
 	TArray<FName> EntryStepTags;
 
+	/** Targets to deactivate when the ordinary Entered output fires. */
+	UPROPERTY(VisibleDefaultsOnly, BlueprintReadOnly)
+	TArray<FName> EntryDeactivateTags;
+
 	/**
 	 * Per-path, source-filtered entry routing. When this quest is entered via a specific completion path identity from a
 	 * specific source, each FQuestEntryDestination in the matching list fires only if its SourceFilter matches the
@@ -94,9 +98,11 @@ protected:
 	 * old run's entry routes.
 	 */
 	virtual void EndRun() override;
+	virtual void DeactivateInternal(FGameplayTag InContextualTag) override;
 
 public:
 	FORCEINLINE const TArray<FName>& GetEntryStepTags() const { return EntryStepTags; }
+	const TArray<FName>& GetEntryDeactivateTags() const { return EntryDeactivateTags; }
 	FORCEINLINE const TMap<FName, FQuestEntryRouteList>& GetEntryStepTagsByPath() const { return EntryStepTagsByPath; }
 	FORCEINLINE const TArray<FGameplayTag>& GetInnerStepTags() const { return InnerStepTags; }
 	FORCEINLINE const TMap<FName, FQuestReachableSteps>& GetReachableStepsByActivatePin() const { return ReachableStepsByActivatePin; }

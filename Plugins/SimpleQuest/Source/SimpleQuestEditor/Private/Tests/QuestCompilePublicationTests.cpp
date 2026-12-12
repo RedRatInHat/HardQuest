@@ -23,14 +23,18 @@
 #include "Nodes/QuestlineNode_LinkedQuestline.h"
 #include "Nodes/QuestlineNode_Quest.h"
 #include "Nodes/Utility/QuestlineNode_AddFact.h"
+#include "Nodes/Utility/QuestlineNode_PrereqGate.h"
+#include "Nodes/Prerequisites/QuestlineNode_PrerequisiteFactTag.h"
 #include "PackageTools.h"
 #include "Quests/QuestNodeBase.h"
+#include "Quests/Types/QuestAdvancementHold.h"
 #include "Quests/Types/QuestResolutionRecord.h"
 #include "Rewards/XPReward.h"
 #include "Rewards/RewardSetDataAsset.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
 #include "Subsystems/SignalSubsystem.h"
+#include "Subsystems/WorldStateSubsystem.h"
 #include "Tests/QuestCompileRewardObserver.h"
 #include "Tests/QuestGraphFixture.h"
 #include "Toolkit/QuestlineGraphEditor.h"
@@ -1025,6 +1029,54 @@ bool FQuestCompileOverlappingForwardExit::RunTest(const FString&)
 		TestEqual(TEXT("One reward for one completion"), Observer->Grants, 1);
 	}
 	return true;
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestCompileCompletionHold, "SimpleQuest.Compile.ReplaysHeldCompletion",
+	QuestCompilePublicationTests::Flags)
+
+void FQuestCompileCompletionHold::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("PrerequisiteFirst"), TEXT("CompletionFirst")};
+}
+
+bool FQuestCompileCompletionHold::RunTest(const FString& Scenario)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + UniqueName()));
+	Fixture.Graph->SetQuestlineID(UniqueName());
+	auto* Root = Fixture.Graph->QuestlineEdGraph.Get();
+	auto* First = StartFirst(*Fixture.Graph);
+	TArray<UQuestlineNode_Step*> Steps;
+	Root->GetNodesOfClass(Steps);
+	if (!First || Steps.Num() != 2) return false;
+	auto* Second = Steps[0] == First ? Steps[1] : Steps[0];
+	Second->PrerequisiteGateMode = EPrerequisiteGateMode::GatesCompletion;
+	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	First->ObjectiveClass = Second->ObjectiveClass = UQuestCompileSolvedObjective::StaticClass();
+	First->RefreshOutcomePins();
+	Second->RefreshOutcomePins();
+	auto* Exit = AddNode<UQuestlineNode_Exit>(*Root);
+	Exit->OutcomeTag = Solved;
+	if (!TestTrue(TEXT("Both Steps start, and the Second waits for the First's outcome when completing"),
+		Wire(EntryOf(*Root), TEXT("Entered"), Second, TEXT("Activate")) &&
+		Wire(First, Solved.GetTagName(), Second, TEXT("Prerequisites")) &&
+		Wire(Second, Solved.GetTagName(), Exit, TEXT("Outcome")))) return false;
+	FQuestlineGraphCompiler Compiler;
+	if (!TestTrue(TEXT("Compile the completion gate"), Compiler.Compile(Fixture.Graph))) return false;
+	const FQuestWorld Game;
+	auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	const FGameplayTag RootTag = Fixture.Graph->GetIdentityTag();
+	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Fixture.Graph);
+	const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(Game.World, StepTag(*Fixture.Graph, TEXT("First")), TEXT("Cutscene"), true);
+	if (!Hold.IsValid() || !State) return false;
+	const bool bFirst = Scenario == TEXT("PrerequisiteFirst");
+	if (!TestTrue(TEXT("Both objectives complete successfully under the hold"),
+		Complete(Game, *Fixture.Graph, bFirst ? TEXT("First") : TEXT("Second"), Solved)
+		&& Complete(Game, *Fixture.Graph, bFirst ? TEXT("Second") : TEXT("First"), Solved))) return false;
+	const bool bWaited = TestEqual(TEXT("The questline is unresolved while the source's advancement is held"),
+		State->GetResolutionCount(RootTag), 0);
+	USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(Game.World, Hold);
+	return TestEqual(TEXT("Release finishes the questline without another fact event"), State->GetResolutionCount(RootTag), 1) && bWaited;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestEndAfterRecompile, "SimpleQuest.Compile.EndRunAfterRecompile",

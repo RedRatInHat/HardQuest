@@ -219,6 +219,7 @@ private:
 	};
 
 	TMap<FName, FGraphExitRoutes> GraphExitRoutes;
+	TMap<FString, TArray<FName>> EntryDeactivationsByScope;
 	TMap<UQuest*, FName> LinkedAssetIdentities;
 	TMap<FName, FSoftObjectPath> CompileIdentityOwners;
 	bool ValidateIdentityOwner(const UQuestlineGraph& Source, const FString& Prefix, const UEdGraphNode* Placement = nullptr);

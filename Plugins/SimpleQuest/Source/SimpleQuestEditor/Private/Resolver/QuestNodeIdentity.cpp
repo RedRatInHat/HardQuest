@@ -247,7 +247,7 @@ void CollectQuestWireEdges(const UQuestlineNodeBase* Node, const FQuestlineGraph
 	const auto* Entry = Cast<UQuestlineNode_Entry>(Node);
 	for (const UEdGraphPin* Pin : Node->Pins)
 	{
-		if (!Pin || Pin->Direction != EGPD_Output || (Entry && Pin->bOrphanedPin))
+		if (!Pin || Pin->Direction != EGPD_Output || Pin->bOrphanedPin)
 		{
 			continue;
 		}
@@ -258,6 +258,7 @@ void CollectQuestWireEdges(const UQuestlineNodeBase* Node, const FQuestlineGraph
 		Policy.CollectDownstreamTerminalInputs(Pin, Terminals, Visited);
 		for (const UEdGraphPin* Terminal : Terminals)
 		{
+			if (!Terminal || Terminal->bOrphanedPin) continue;
 			const UQuestlineNodeBase* ToNode = Cast<UQuestlineNodeBase>(Terminal->GetOwningNode());
 			if (!ToNode)
 			{
