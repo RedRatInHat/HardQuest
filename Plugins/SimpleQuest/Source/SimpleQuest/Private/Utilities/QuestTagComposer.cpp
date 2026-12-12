@@ -98,6 +98,26 @@ FGameplayTag FQuestTagComposer::ResolveStateFactTag(FGameplayTag IdentityTag, EQ
 	return UGameplayTagsManager::Get().RequestGameplayTag(FactName, false);
 }
 
+FGameplayTag FQuestTagComposer::ResolveSavedStateFact(FGameplayTag SavedFact)
+{
+	if (!IsStateTag(SavedFact.GetTagName())) return SavedFact;
+
+	const FString SavedName = SavedFact.ToString();
+	int32 OwnerEnd = SavedName.Find(TEXT(".") + PathSubSuffix + TEXT("."));
+	if (OwnerEnd == INDEX_NONE && !SavedName.FindLastChar(TEXT('.'), OwnerEnd)) return SavedFact;
+	if (OwnerEnd <= StateNamespace.Len()) return SavedFact;
+
+	const FName OldOwner(*(IdentityNamespace + SavedName.Mid(StateNamespace.Len(), OwnerEnd - StateNamespace.Len())));
+	UGameplayTagsManager& Tags = UGameplayTagsManager::Get();
+	FGameplayTag NewOwner;
+	if (!Tags.ImportSingleGameplayTag(NewOwner, OldOwner) || NewOwner.GetTagName() == OldOwner
+		|| !IsIdentityTag(NewOwner.GetTagName())) return SavedFact;
+
+	const FName NewStateOwner = SwapNamespacePrefix(NewOwner.GetTagName(), IdentityNamespace, StateNamespace);
+	const FGameplayTag Current = Tags.RequestGameplayTag(FName(*(NewStateOwner.ToString() + SavedName.Mid(OwnerEnd))), false);
+	return Current.IsValid() ? Current : SavedFact;
+}
+
 FGameplayTag FQuestTagComposer::ResolvePathFactTag(FGameplayTag IdentityTag, FName PathIdentity)
 {
 	const FName FactName = MakeNodePathFact(IdentityTag.GetTagName(), PathIdentity);

@@ -29,6 +29,7 @@ enum class EQuestPropertyChangeKind : uint8
 	ChildAdded,    // the source declares an instanced child the asset does not have
 	ChildRemoved,  // the asset holds an instanced child the source does not mention
 	ChildReplaced, // an addressed child changes its declared type
+	ChildReordered, // the source changes the order of an instanced array
 };
 
 struct FQuestPropertyChange

@@ -431,7 +431,12 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 	{
 		RefreshQuestNodePins(Bundle, NodeRowsByKey, PinRefreshTargets, SpawnWarnings);
 	}
-	OutResult.Skipped.Append(SpawnWarnings);
+	if (!SpawnWarnings.IsEmpty())
+	{
+		OutResult.bRefused = true;
+		OutResult.Skipped.Append(SpawnWarnings);
+		return;
+	}
 
 	// Remove old wires while their Entry pins still describe the original graph.
 	{
@@ -555,7 +560,12 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			TSet<FString> Consumed;
 			TArray<FString> ChildWarnings;
 			ReattachQuestInstancedChildren(Object, Entry.Key, Bundle, Consumed, ChildWarnings, EQuestChildImportMode::Reconcile);
-			OutResult.Skipped.Append(ChildWarnings);
+			if (!ChildWarnings.IsEmpty())
+			{
+				OutResult.bRefused = true;
+				OutResult.Skipped.Append(ChildWarnings);
+				return;
+			}
 			++OutResult.PropertiesWritten;   // the rebuild IS a write; counting zero would report a no-op run
 		}
 
@@ -652,8 +662,8 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 	const bool bChangesGraph = !Plan.AddedEdges.IsEmpty() || !Plan.RemovedEdges.IsEmpty()
 		|| Plan.Entries.ContainsByPredicate([&Options](const FQuestNodePlanEntry& Entry)
 		{
-			return !Entry.bIsQuestlineSelf && (Entry.bMoved || !Entry.Changes.IsEmpty() || Entry.Action == EQuestNodePlanAction::Create
-				|| (Entry.Action == EQuestNodePlanAction::Orphan && Options.bDeleteOrphanedNodes));
+			return Entry.bMoved || !Entry.Changes.IsEmpty() || Entry.Action == EQuestNodePlanAction::Create
+				|| (Entry.Action == EQuestNodePlanAction::Orphan && Options.bDeleteOrphanedNodes);
 		});
 
 	if (bChangesGraph && Target.QuestlineEdGraph && Plan.Refusals.IsEmpty() && Plan.AmbiguousKeys.IsEmpty())

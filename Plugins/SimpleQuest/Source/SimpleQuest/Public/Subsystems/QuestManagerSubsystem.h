@@ -365,10 +365,8 @@ protected:
 	virtual void StashPendingRestore(const TArray<FSoftObjectPath>& Graphs, const TMap<FGuid, FQuestObjectiveRuntimeContext>& Deferred,
 		const TMap<FGuid, FSimpleQuestObjectiveSaveState>& ObjectiveStates)
 	{
-		++RestoreGeneration;
 		bRestoreBatchInFlight = false;
 		bRestoreFailed = false;
-		ManualRestoresInFlight = 0;
 		PendingRestoreGraphs = Graphs;
 		RestoreSaveRoots = Graphs;
 		bLegacySaveOwnersIndexed = false;
@@ -554,6 +552,7 @@ private:
 		TArray<FName> EntryDeactivateTags;
 		TArray<FName> EntryDeactivatedActivateTags;
 		TArray<FName> EntryDeactivatedDeactivateTags;
+		uint64 RunGeneration = 1;
 		bool bReplay = false;
 	};
 
@@ -568,10 +567,13 @@ private:
 	{
 		FName RewardRoot;
 		FSoftObjectPath SaveRoot;
+		TWeakObjectPtr<UQuestlineGraph> RunRoot;
 	};
 
 	TMap<TWeakObjectPtr<const UQuestNodeBase>, FRegisteredNodeOwner> RegisteredNodeOwners;
 	FGuid GetNodeSaveKey(const UQuestNodeBase& Node) const;
+	UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
+	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
 	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
 
 	/**
@@ -827,7 +829,7 @@ private:
 	void HandleOnNodeTriggerSatisfied(UQuestStep* Step, FQuestObjectiveTriggerContext Context);
 	UFUNCTION()
 	void HandleOnNodeStarted(UQuestNodeBase* Node, FGameplayTag InContextualTag);
-	void DeactivateEntryTargets(const TArray<FName>& Targets);
+	bool DeactivateEntryTargets(const TArray<FName>& Targets, TFunctionRef<bool()> IsCurrentRun);
 	UFUNCTION()
 	void HandleOnNodeActivationRefused(UQuestNodeBase* Node, FGameplayTag InContextualTag);
 	
@@ -986,10 +988,17 @@ private:
 	 */
 	TArray<FSoftObjectPath> PendingRestoreGraphs;
 	TArray<FSoftObjectPath> RestoreSaveRoots;
-	uint32 RestoreGeneration = 0;
 	bool bRestoreBatchInFlight = false;
 	bool bRestoreFailed = false;
 	int32 ManualRestoresInFlight = 0;
+	struct FPendingQuestlineStart
+	{
+		uint64 Generation = 0;
+		int32 Outstanding = 0;
+	};
+	TMap<FSoftObjectPath, FPendingQuestlineStart> PendingQuestlineStarts;
+	uint64 NextStartGeneration = 0;
+	uint64 GetSessionGeneration() const;
 	const FSoftObjectPath* RestoringSaveRoot = nullptr;
 	bool bLegacySaveOwnersIndexed = false;
 	TMap<FGuid, FSoftObjectPath> LegacySaveOwners;

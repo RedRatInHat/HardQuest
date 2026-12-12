@@ -18,6 +18,10 @@ enum class EQuestChildImportMode { Construct, Reconcile };
  */
 const FQuestDataRow* FindQuestChildRow(const FQuestDataBundle& Bundle, const FString& ChildKey, FString& OutClass);
 
+/** Keys in source array order. Legacy map children may use the dotted spelling. */
+bool GetQuestChildArrayOrder(const FQuestDataBundle& Bundle, const FString& OwnerKey, const FString& PropertyName,
+	TArray<FString>& OutKeys);
+
 /**
  * The one reattach primitive, used by both the self row (QuestlineRewards) and per-node rows (Rewards).
  * Walk the layout's instanced-bearing properties. Reconcile keeps children with matching identity and type;

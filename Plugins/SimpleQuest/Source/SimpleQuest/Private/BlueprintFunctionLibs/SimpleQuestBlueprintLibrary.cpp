@@ -238,8 +238,15 @@ void USimpleQuestBlueprintLibrary::EndQuestlineRun(const UObject* WorldContext, 
         return;
     }
 
-    // Synchronous and never loads, unlike Start Questline: the teardown has to finish while the caller's level still exists,
-    // and a questline that isn't loaded has no run to end.
+    UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext);
+    if (!Manager)
+    {
+        UE_LOG(LogSimpleQuest, Warning, TEXT("EndQuestlineRun: no QuestManagerSubsystem for the given world context; nothing ended."));
+        return;
+    }
+    Manager->PendingQuestlineStarts.Remove(QuestlineGraph.ToSoftObjectPath());
+
+    // Ending a run never loads the asset. Cancel a queued start even if streaming has not finished.
     UQuestlineGraph* Graph = QuestlineGraph.Get();
     if (!Graph)
     {
@@ -248,14 +255,7 @@ void USimpleQuestBlueprintLibrary::EndQuestlineRun(const UObject* WorldContext, 
         return;
     }
 
-    if (UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext))
-    {
-        Manager->EndQuestlineRun(Graph);
-    }
-    else
-    {
-        UE_LOG(LogSimpleQuest, Warning, TEXT("EndQuestlineRun: no QuestManagerSubsystem for the given world context; nothing ended."));
-    }
+    Manager->EndQuestlineRun(Graph);
 }
 
 void USimpleQuestBlueprintLibrary::RestoreQuestline(const UObject* WorldContext, TSoftObjectPtr<UQuestlineGraph> QuestlineGraph)
@@ -361,7 +361,8 @@ EQuestSnapshotCaptureResult USimpleQuestBlueprintLibrary::TryCaptureQuestState(c
     if (QSS->bApplyingSnapshot || QSS->bCapturingSnapshot || (Manager &&
         (Manager->bAdvancingQuestState || Manager->bReplayingParkedActivations || Manager->DeactivationCascadeDepth > 0
             || !Manager->ChainRecursionTags.IsEmpty()
-            || !Manager->PendingRestoreGraphs.IsEmpty() || Manager->bRestoreBatchInFlight || Manager->ManualRestoresInFlight > 0)))
+            || !Manager->PendingRestoreGraphs.IsEmpty() || Manager->bRestoreBatchInFlight || Manager->ManualRestoresInFlight > 0
+            || !Manager->PendingQuestlineStarts.IsEmpty())))
     {
         return EQuestSnapshotCaptureResult::Busy;
     }
@@ -383,6 +384,8 @@ EQuestSnapshotCaptureResult USimpleQuestBlueprintLibrary::TryCaptureQuestState(c
             UE_LOG(LogSimpleQuest, Log,
                 TEXT("CaptureQuestState: released %d advancement hold(s) before capture - pacing does not survive a save."), Drained);
         }
+        // A released transition can itself start another questline through a soft reference.
+        if (!Manager->PendingQuestlineStarts.IsEmpty()) return EQuestSnapshotCaptureResult::Busy;
     }
 
     OutSnapshot = QSS->CaptureSnapshot();

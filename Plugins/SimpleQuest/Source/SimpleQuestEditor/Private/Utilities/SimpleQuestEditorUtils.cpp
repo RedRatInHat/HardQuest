@@ -20,6 +20,8 @@
 #include "Engine/SCS_Node.h"
 #include "K2Nodes/K2Node_CompleteObjectiveWithOutcome.h"
 #include "Misc/FileHelper.h"
+#include "Misc/ITransaction.h"
+#include "Misc/OutputDeviceNull.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Nodes/QuestlineNode_Knot.h"
 #include "Nodes/Groups/QuestlineNode_ActivationGroupExit.h"
@@ -704,63 +706,201 @@ int32 FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(const TMap<FName, F
 	return Added;
 }
 
-bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded)
+struct FQuestTagRedirectTransaction
+{
+	TMap<FName, FName> Before;
+	TMap<FName, FName> After;
+	TMap<FName, FName> LateRenames;
+};
+
+namespace
+{
+	TMap<FName, FName> RestoredTagReferences;
+	const FString TagConfigSection = TEXT("[/Script/GameplayTags.GameplayTagsSettings]");
+	const FString TagRedirectPrefix = TEXT("+GameplayTagRedirects=");
+
+	bool ParseTagRedirect(const FString& Line, FGameplayTagRedirect& Redirect)
+	{
+		const FString Trimmed = Line.TrimStartAndEnd();
+		if (!Trimmed.StartsWith(TagRedirectPrefix)) return false;
+		FOutputDeviceNull Errors;
+		const auto* Type = FGameplayTagRedirect::StaticStruct();
+		return Type->ImportText(*Trimmed + TagRedirectPrefix.Len(), &Redirect, nullptr, PPF_None, &Errors, Type->GetName())
+			&& !Redirect.OldTagName.IsNone() && !Redirect.NewTagName.IsNone();
+	}
+
+	struct FTagRedirectConfig
+	{
+		const FString Path = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+		FString Contents;
+		int32 HeaderEnd = INDEX_NONE;
+		int32 SectionEnd = INDEX_NONE;
+		TArray<FString> SectionLines;
+		TMap<FName, FName> Redirects;
+
+		bool Read()
+		{
+			if (FPaths::FileExists(Path) && !FFileHelper::LoadFileToString(Contents, *Path))
+			{
+				UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("WriteGameplayTagRedirects: failed to read '%s'"), *Path);
+				return false;
+			}
+			const int32 HeaderStart = Contents.Find(TagConfigSection);
+			if (HeaderStart == INDEX_NONE) return true;
+			HeaderEnd = HeaderStart + TagConfigSection.Len();
+			const int32 NextSection = Contents.Find(TEXT("\n["), ESearchCase::CaseSensitive, ESearchDir::FromStart, HeaderEnd);
+			SectionEnd = NextSection == INDEX_NONE ? Contents.Len() : NextSection + 1;
+			Contents.Mid(HeaderEnd, SectionEnd - HeaderEnd).ParseIntoArrayLines(SectionLines, false);
+			for (const FString& Line : SectionLines)
+			{
+				FGameplayTagRedirect Redirect;
+				if (ParseTagRedirect(Line, Redirect)) Redirects.Add(Redirect.OldTagName, Redirect.NewTagName);
+			}
+			return true;
+		}
+
+		bool Write(const TMap<FName, FName>& Changes) const
+		{
+			if (Changes.IsEmpty()) return true;
+			TArray<FString> Lines;
+			for (const FString& Line : SectionLines)
+			{
+				FGameplayTagRedirect Redirect;
+				if (!ParseTagRedirect(Line, Redirect) || !Changes.Contains(Redirect.OldTagName)) Lines.Add(Line);
+			}
+			TArray<FName> Keys;
+			Changes.GetKeys(Keys);
+			Keys.Sort(FNameLexicalLess());
+			for (FName Old : Keys)
+			{
+				const FName New = Changes.FindRef(Old);
+				if (!New.IsNone())
+				{
+					Lines.Add(FString::Printf(TEXT("+GameplayTagRedirects=(OldTagName=\"%s\",NewTagName=\"%s\")"),
+						*Old.ToString(), *New.ToString()));
+				}
+			}
+			const FString Body = FString::Join(Lines, LINE_TERMINATOR).TrimEnd();
+			FString Updated;
+			if (HeaderEnd == INDEX_NONE)
+			{
+				Updated = Contents;
+				if (!Updated.IsEmpty() && !Updated.EndsWith(TEXT("\n"))) Updated += LINE_TERMINATOR;
+				Updated += TagConfigSection;
+			}
+			else
+			{
+				Updated = Contents.Left(HeaderEnd);
+			}
+			if (!Body.IsEmpty())
+			{
+				if (!Body.StartsWith(TEXT("\n")) && !Body.StartsWith(TEXT("\r"))) Updated += LINE_TERMINATOR;
+				Updated += Body;
+			}
+			Updated += LINE_TERMINATOR;
+			if (SectionEnd != INDEX_NONE) Updated += Contents.Mid(SectionEnd);
+
+			if (!FFileHelper::SaveStringToFile(Updated, *Path))
+			{
+				UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("WriteGameplayTagRedirects: failed to write '%s'"), *Path);
+				return false;
+			}
+
+			// Reloading the array would append +config entries again. Change only the committed keys in memory.
+			auto& RedirectsInMemory = GetMutableDefault<UGameplayTagsSettings>()->GameplayTagRedirects;
+			RedirectsInMemory.RemoveAll([&Changes](const FGameplayTagRedirect& Redirect) { return Changes.Contains(Redirect.OldTagName); });
+			for (FName Old : Keys)
+			{
+				const FName New = Changes.FindRef(Old);
+				if (New.IsNone()) continue;
+				FGameplayTagRedirect& Redirect = RedirectsInMemory.AddDefaulted_GetRef();
+				Redirect.OldTagName = Old;
+				Redirect.NewTagName = New;
+			}
+			UGameplayTagsManager::Get().EditorRefreshGameplayTagTree();
+			return true;
+		}
+	};
+
+	class FTagRedirectChange final : public FCommandChange
+	{
+	public:
+		explicit FTagRedirectChange(TSharedRef<FQuestTagRedirectTransaction> InChanges)
+			: Changes(MoveTemp(InChanges)) {}
+
+		void Apply(UObject*) override { Restore(Changes->Before, Changes->After, true); }
+		void Revert(UObject*) override { Restore(Changes->After, Changes->Before, false); }
+		FString ToString() const override { return TEXT("Update SimpleQuest GameplayTag redirects"); }
+
+	private:
+		void Restore(const TMap<FName, FName>& Expected, const TMap<FName, FName>& Desired, bool bRedo)
+		{
+			if (Desired.IsEmpty()) return;
+			FTagRedirectConfig Config;
+			if (!Config.Read()) return;
+			TMap<FName, FName> Updates;
+			for (const auto& [Old, New] : Desired)
+			{
+				const FName Current = Config.Redirects.FindRef(Old);
+				if (Current == New) continue;
+				if (Current == Expected.FindRef(Old))
+				{
+					Updates.Add(Old, New);
+				}
+				else
+				{
+					UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("Cannot restore redirect '%s': it changed outside this transaction."),
+						*Old.ToString());
+				}
+			}
+			if (!Config.Write(Updates)) return;
+			for (const auto& [Old, New] : Changes->LateRenames)
+			{
+				// The original Modify records already own immediate changes. A retry moved references after that
+				// transaction, so redo or undo those when the restored graph has registered the destination.
+				const FName Current = Config.Redirects.FindRef(Old);
+				if (Current != Expected.FindRef(Old) && Current != Desired.FindRef(Old)) continue;
+				RestoredTagReferences.Add(bRedo ? Old : New, bRedo ? New : Old);
+			}
+		}
+
+		TSharedRef<FQuestTagRedirectTransaction> Changes;
+	};
+}
+
+TSharedPtr<FQuestTagRedirectTransaction> FSimpleQuestEditorUtilities::RecordTagRedirectTransaction(UObject& Owner)
+{
+	if (!GUndo) return nullptr;
+	const auto Changes = MakeShared<FQuestTagRedirectTransaction>();
+	GUndo->StoreUndo(&Owner, MakeUnique<FTagRedirectChange>(Changes));
+	return Changes;
+}
+
+void FSimpleQuestEditorUtilities::ApplyRestoredTagReferences()
+{
+	TMap<FName, FName> Ready;
+	for (auto It = RestoredTagReferences.CreateIterator(); It; ++It)
+	{
+		if (!FGameplayTag::RequestGameplayTag(It.Value(), false).IsValid()) continue;
+		Ready.Add(It.Key(), It.Value());
+		It.RemoveCurrent();
+	}
+	if (Ready.IsEmpty()) return;
+	const TGuardValue<ITransaction*> OutsideCurrentTransaction(GUndo, nullptr);
+	ApplyTagRenamesToLoadedWorlds(Ready);
+	ApplyTagRenamesToLoadedBlueprintCDOs(Ready);
+	ApplyTagRenamesToLoadedAssets(Ready);
+}
+
+bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded,
+	const TSharedPtr<FQuestTagRedirectTransaction>& Transaction, bool bLate)
 {
 	OutAdded = 0;
 	if (Renames.IsEmpty()) return true;
 
-	const FString ConfigFile = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
-	static const FString SectionHeader = TEXT("[/Script/GameplayTags.GameplayTagsSettings]");
-	static const FString RedirectLinePrefix = TEXT("+GameplayTagRedirects=");
-	static const FString OldNameMarker = TEXT("OldTagName=\"");
-	static const FString NewNameMarker = TEXT("NewTagName=\"");
-
-	auto ExtractQuotedAfter = [](const FString& Text, const FString& Marker) -> FName
-	{
-		const int32 Pos = Text.Find(Marker);
-		if (Pos == INDEX_NONE) return NAME_None;
-		const int32 Start = Pos + Marker.Len();
-		const int32 End = Text.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, Start);
-		if (End == INDEX_NONE) return NAME_None;
-		return FName(*Text.Mid(Start, End - Start));
-	};
-
-	FString FileContents;
-	if (FPaths::FileExists(ConfigFile) && !FFileHelper::LoadFileToString(FileContents, *ConfigFile))
-	{
-		UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("WriteGameplayTagRedirects: failed to read '%s'"), *ConfigFile);
-		return false;
-	}
-
-	// Locate the section bounds. Section spans from its header to the next section header (or EOF).
-	const int32 SectionStart = FileContents.Find(SectionHeader);
-	int32 SectionEnd = INDEX_NONE;
-	FString SectionContent;
-	if (SectionStart != INDEX_NONE)
-	{
-		const int32 AfterHeader = SectionStart + SectionHeader.Len();
-		const int32 NextSectionPos = FileContents.Find(TEXT("\n["), ESearchCase::CaseSensitive, ESearchDir::FromStart, AfterHeader);
-		SectionEnd = (NextSectionPos != INDEX_NONE) ? NextSectionPos + 1 : FileContents.Len();
-		SectionContent = FileContents.Mid(AfterHeader, SectionEnd - AfterHeader);
-	}
-
-	// Parse existing redirect lines into a map for dedupe + cycle detection. Non-redirect lines (comments, blank
-	// lines, other keys in the section) are ignored here and preserved verbatim by the rebuild loop below.
-	TMap<FName, FName> ExistingRedirects;
-	if (!SectionContent.IsEmpty())
-	{
-		TArray<FString> Lines;
-		SectionContent.ParseIntoArrayLines(Lines, /*bCullEmpty*/ false);
-		for (const FString& Line : Lines)
-		{
-			const FString Trimmed = Line.TrimStartAndEnd();
-			if (!Trimmed.StartsWith(RedirectLinePrefix)) continue;
-			const FName OldName = ExtractQuotedAfter(Trimmed, OldNameMarker);
-			const FName NewName = ExtractQuotedAfter(Trimmed, NewNameMarker);
-			if (OldName.IsNone() || NewName.IsNone()) continue;
-			ExistingRedirects.Add(OldName, NewName);
-		}
-	}
+	FTagRedirectConfig Config;
+	if (!Config.Read()) return false;
+	const TMap<FName, FName>& ExistingRedirects = Config.Redirects;
 
 	// Classify each incoming rename. Skip if OldName already maps to something - UE's resolver walks the map
 	// transitively at lookup time, so a stale reference is already covered by the existing entry.
@@ -804,7 +944,27 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 		const FName NewNew = NewPair.Value;
 
 		if (NewOld == NewNew) continue;  // identity rename - should be pruned upstream, guard defensively
-		if (ExistingRedirects.Contains(NewOld)) continue;
+
+		if (const FName* Existing = ExistingRedirects.Find(NewOld))
+		{
+			// A failed publication may be retried after another rename. Accept an existing
+			// chain only if this batch still leads to the intended canonical name.
+			FName Target = *Existing;
+			TSet<FName> Visited {NewOld};
+			while (Target != NewNew && !Visited.Contains(Target))
+			{
+				Visited.Add(Target);
+				const FName* Next = Renames.Find(Target);
+				if (!Next) Next = ExistingRedirects.Find(Target);
+				if (!Next) break;
+				Target = *Next;
+			}
+			if (Target == NewNew) continue;
+			UE_LOG(LogSimpleQuestCompiler, Warning,
+				TEXT("WriteGameplayTagRedirects: '%s' already redirects to '%s'; cannot publish '%s'."),
+				*NewOld.ToString(), *Existing->ToString(), *NewNew.ToString());
+			return false;
+		}
 
 		// Case 3: in-batch collision. OldName is also the new canonical of another rename in this compile.
 		// Drop this rename so the other rename's canonical claim isn't overridden by this rename's redirect.
@@ -871,118 +1031,25 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 			Predecessors.Num());
 	}
 
-	if (RedirectsToRemove.IsEmpty() && RedirectsToAdd.IsEmpty()) return true;
-
-	// Rebuild the section line-by-line. Drop redirect lines whose OldName is in the removal set; preserve every
-	// other line (comments, blanks, non-redirect keys) byte-for-byte so authored documentation survives.
-	FString NewSectionContent;
-	if (!SectionContent.IsEmpty())
+	TMap<FName, FName> Changes;
+	for (FName Old : RedirectsToRemove) Changes.Add(Old, NAME_None);
+	for (const auto& [Old, New] : RedirectsToAdd) Changes.Add(Old, New);
+	for (auto It = Changes.CreateIterator(); It; ++It)
 	{
-		TArray<FString> Lines;
-		SectionContent.ParseIntoArrayLines(Lines, false);
-		for (const FString& Line : Lines)
+		if (ExistingRedirects.FindRef(It.Key()) == It.Value()) It.RemoveCurrent();
+	}
+	if (!Config.Write(Changes)) return false;
+
+	if (Transaction)
+	{
+		for (const auto& [Old, New] : Changes)
 		{
-			if (!RedirectsToRemove.IsEmpty())
-			{
-				const FString Trimmed = Line.TrimStartAndEnd();
-				if (Trimmed.StartsWith(RedirectLinePrefix))
-				{
-					const FName OldName = ExtractQuotedAfter(Trimmed, OldNameMarker);
-					if (RedirectsToRemove.Contains(OldName))
-					{
-						UE_LOG(LogSimpleQuestCompiler, Verbose, TEXT("WriteGameplayTagRedirects: removing %s (per surgery above)"), *OldName.ToString());
-						continue;
-					}
-				}
-			}
-			NewSectionContent += Line;
-			NewSectionContent += LINE_TERMINATOR;
+			Transaction->Before.FindOrAdd(Old, ExistingRedirects.FindRef(Old));
+			Transaction->After.Add(Old, New);
 		}
+		if (bLate) Transaction->LateRenames.Append(Renames);
 	}
-
-	// Trim trailing whitespace before appending so the new entries don't pile up after a growing tail of blanks.
-	NewSectionContent = NewSectionContent.TrimEnd();
-
-	int32 Added = 0;
-	for (const TPair<FName, FName>& Pair : RedirectsToAdd)
-	{
-		NewSectionContent += LINE_TERMINATOR;
-		NewSectionContent += FString::Printf(TEXT("+GameplayTagRedirects=(OldTagName=\"%s\",NewTagName=\"%s\")"),
-			*Pair.Key.ToString(), *Pair.Value.ToString());
-		++Added;
-		UE_LOG(LogSimpleQuestCompiler, Verbose, TEXT("WriteGameplayTagRedirects: %s to %s"), *Pair.Key.ToString(), *Pair.Value.ToString());
-	}
-	NewSectionContent += LINE_TERMINATOR;
-
-	// Reassemble the file. If the section didn't exist before (uncommon - UE projects ship with this section),
-	// append a fresh one at the end.
-	if (SectionStart == INDEX_NONE)
-	{
-		if (!FileContents.IsEmpty() && !FileContents.EndsWith(LINE_TERMINATOR))
-		{
-			FileContents += LINE_TERMINATOR;
-		}
-		if (!FileContents.IsEmpty()) FileContents += LINE_TERMINATOR;
-		FileContents += SectionHeader + NewSectionContent;
-	}
-	else
-	{
-		const int32 AfterHeader = SectionStart + SectionHeader.Len();
-		const FString HeaderAndBefore = FileContents.Left(AfterHeader);
-		const FString TailAfterSection = FileContents.Mid(SectionEnd);
-		FileContents = HeaderAndBefore + NewSectionContent;
-		if (!TailAfterSection.IsEmpty())
-		{
-			FileContents += LINE_TERMINATOR;
-			FileContents += TailAfterSection;
-		}
-	}
-
-	if (!FFileHelper::SaveStringToFile(FileContents, *ConfigFile))
-	{
-		UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("WriteGameplayTagRedirects: failed to write '%s'"), *ConfigFile);
-		return false;
-	}
-
-	// Mirror the file write into the in-memory CDO array directly. UE's LoadConfig path appends to TArray-typed
-	// config properties on the `+` INI syntax rather than replacing, so a reload would duplicate every existing
-	// entry. Direct CDO manipulation keeps memory aligned with disk and avoids dirty-marking the CDO (which
-	// could trigger UE's settings auto-save over our comment-preserving file write).
-	if (UGameplayTagsSettings* Settings = GetMutableDefault<UGameplayTagsSettings>())
-	{
-		if (!RedirectsToRemove.IsEmpty())
-		{
-			Settings->GameplayTagRedirects.RemoveAll([&RedirectsToRemove](const FGameplayTagRedirect& R) {
-				return RedirectsToRemove.Contains(R.OldTagName);
-			});
-		}
-		for (const TPair<FName, FName>& Pair : RedirectsToAdd)
-		{
-			FGameplayTagRedirect NewRedirect;
-			NewRedirect.OldTagName = Pair.Key;
-			NewRedirect.NewTagName = Pair.Value;
-			Settings->GameplayTagRedirects.Add(NewRedirect);
-		}
-	}
-
-	if (Added > 0 || !RedirectsToRemove.IsEmpty())
-	{
-		// Push the redirect-map update into UGameplayTagsManager immediately so subsequent FGameplayTag operations
-		// (RequestGameplayTag, deserialization, the swap helpers downstream of this call) see the new state. Critical
-		// when this compilation cycle changes a tag's redirect-chain membership: compilation's own RebuildNativeTags ran
-		// BEFORE this write, registering native tags under the prior redirect map. Without this refresh, the new
-		// canonical name can stay unregistered (or registered under its previous redirect target) until the next
-		// compile reaches it again - and any in-session swap that queries it would get an invalid FGameplayTag back
-		// and silently clear adopter data.
-		UGameplayTagsManager::Get().EditorRefreshGameplayTagTree();
-
-		UE_LOG(LogSimpleQuestCompiler, Log, TEXT("WriteGameplayTagRedirects: +%d added, -%d removed in %s; tag tree refreshed"),
-			Added,
-			RedirectsToRemove.Num(),
-			*ConfigFile);
-	}
-
-	OutAdded = Added;
+	OutAdded = RedirectsToAdd.Num();
 	return true;
 }
 

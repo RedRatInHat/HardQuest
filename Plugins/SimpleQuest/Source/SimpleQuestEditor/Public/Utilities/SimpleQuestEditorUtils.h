@@ -37,6 +37,7 @@
 
 class UQuestObjective;
 class UQuestlineGraph;
+struct FQuestTagRedirectTransaction;
 class UQuestlineNode_Step;
 class UQuestlineNode_ContentBase;
 class UK2Node_CompleteObjectiveWithOutcome; 
@@ -323,7 +324,10 @@ public:
 	static int32 WriteGameplayTagRedirects(const TMap<FName, FName>& Renames);
 
 	/** True when the redirects are available on disk, including when they were already present. */
-	static bool TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded);
+	static TSharedPtr<FQuestTagRedirectTransaction> RecordTagRedirectTransaction(UObject& Owner);
+	static bool TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded,
+		const TSharedPtr<FQuestTagRedirectTransaction>& Transaction = nullptr, bool bLate = false);
+	static void ApplyRestoredTagReferences();
 	
 	/**
 	 * Remove redirect entries by OldTagName, preserving every other line in the file verbatim. The inverse of

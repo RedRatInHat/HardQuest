@@ -1007,13 +1007,22 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 	
 	// Applying a snapshot REPLACES the session rather than merging into it. The manager ends every live run here, while the
 	// facts those runs were built from are still in place, so nothing armed against the old state outlives it.
+	++SessionGeneration;
 	OnSnapshotApplying.Broadcast();
 
 	if (UGameInstance* GI = GetGameInstance())
 	{
 		if (UWorldStateSubsystem* WorldState = GI->GetSubsystem<UWorldStateSubsystem>())
 		{
-			WorldState->RestoreFacts(Snapshot.WorldFacts);   // Layer 1 - fires OnAnyFactChanged
+			// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
+			TMap<FGameplayTag, int32> Facts;
+			Facts.Reserve(Snapshot.WorldFacts.Num());
+			for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
+			{
+				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveSavedStateFact(SavedTag));
+				RestoredCount = FMath::Max(RestoredCount, Count);
+			}
+			WorldState->RestoreFacts(Facts);   // Layer 1 - fires OnAnyFactChanged
 		}
 	}
 

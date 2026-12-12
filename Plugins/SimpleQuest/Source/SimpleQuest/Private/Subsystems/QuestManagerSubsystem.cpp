@@ -453,7 +453,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
             }
             RegisterLoadedNodeInstance(Pair.Key, Instance);
             RegisteredQuestlines.FindChecked(Graph).NodeKeys.Add(Pair.Key);
-            RegisteredNodeOwners.Add(Instance, {RootIdentity, RootPath});
+            RegisteredNodeOwners.Add(Instance, {RootIdentity, RootPath, Graph});
             Instance->RegisterWithGameInstance(GetGameInstance());
             Instance->OnRegisteredWithManager();
             Instance->OnNodeCompleted.BindDynamic(this, &UQuestManagerSubsystem::HandleOnNodeCompleted);
@@ -817,6 +817,7 @@ void UQuestManagerSubsystem::ResetQuestRunState(FGameplayTag QuestTag)
         return;
     }
 
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     // Clear the clearable projection for every distinct path this quest has resolved through. The append-only
     // resolution registry and the Completed anchor are never touched - only the mirror that resettable gates read.
     TSet<FName> ClearedPaths;
@@ -838,6 +839,7 @@ void UQuestManagerSubsystem::EndQuestlineRun(UQuestlineGraph* Graph)
     // level's EndPlay AFTER the snapshot was applied, so the state here is the save's, not this level's run - and ending it
     // would undo the load the player just asked for.
     const FSoftObjectPath GraphPath(Graph);
+    PendingQuestlineStarts.Remove(GraphPath);
     if (PendingRestoreGraphs.Contains(GraphPath) || (bRestoreBatchInFlight && RestoreSaveRoots.Contains(GraphPath)))
     {
         UE_LOG(LogSimpleQuestActivation, Log,
@@ -846,10 +848,11 @@ void UQuestManagerSubsystem::EndQuestlineRun(UQuestlineGraph* Graph)
         return;
     }
 
-    const FQuestlineRegistration* Registration = RegisteredQuestlines.Find(Graph);
+    FQuestlineRegistration* Registration = RegisteredQuestlines.Find(Graph);
     TArray<UQuestNodeBase*> Instances;
     if (Registration)
     {
+        ++Registration->RunGeneration;
         for (const FName Tag : Registration->NodeKeys)
         {
             if (UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(Tag)) Instances.AddUnique(Instance);
@@ -892,6 +895,7 @@ void UQuestManagerSubsystem::EndQuestlineRun(UQuestlineGraph* Graph)
 
 void UQuestManagerSubsystem::EndAllQuestlineRuns()
 {
+    for (auto& [Root, Registration] : RegisteredQuestlines) ++Registration.RunGeneration;
     // Every registered instance, once each - alias keys share an instance.
     TSet<UQuestNodeBase*> Unique;
     for (const TPair<FName, TObjectPtr<UQuestNodeBase>>& Pair : LoadedNodeInstances)
@@ -944,9 +948,16 @@ void UQuestManagerSubsystem::ResetQuestState()
 
 void UQuestManagerSubsystem::HandleSnapshotApplying()
 {
+    PendingQuestlineStarts.Reset();
+    ManualRestoresInFlight = 0;
     // A snapshot REPLACES the session. Every live objective, armed node, parked activation, and hold was built from the
     // state about to be swapped out, so end them first; the restore rebuilds whatever the snapshot says is live.
     EndAllQuestlineRuns();
+}
+
+uint64 UQuestManagerSubsystem::GetSessionGeneration() const
+{
+    return QuestStateSubsystem ? QuestStateSubsystem->GetSessionGeneration() : 0;
 }
 
 void UQuestManagerSubsystem::HandleSnapshotApplied()
@@ -1266,7 +1277,9 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
     // never touched; only the clearable projection. ResetQuestRunState no-ops on a Live quest as a second guard.
     if (bAlreadyStarted && bPublishedReplay)
     {
+        const uint64 Generation = GetRunGeneration(Graph);
         ResetQuestRunState(QuestlineTag);
+        if (Generation != GetRunGeneration(Graph)) return;
         UE_LOG(LogSimpleQuestActivation, Verbose,
             TEXT("[Resettable] ActivateQuestlineGraph: '%s' replaying - cleared run-state mirrors on the asset identity."),
             *Graph->GetName());
@@ -1280,6 +1293,10 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
     if (!Registration) return;
     const TArray<FName> EntryTags = Registration->EntryTags;
     const TArray<FName> EntryDeactivateTags = Registration->EntryDeactivateTags;
+    const auto IsCurrentRun = [this, Graph, Generation = Registration->RunGeneration]
+    {
+        return Generation == GetRunGeneration(Graph);
+    };
 
     // Asset-level activation publish on the questline's own tag channel. Symmetric with PublishGraphResolutions's
     // close-out publish. Payload carries the questline's identity + forwards Instigator / CustomData from the caller's
@@ -1296,6 +1313,7 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
             QuestSignalSubsystem->PublishMessage<FQuestActivatedEvent>(
                 QuestlineTag,
                 FQuestActivatedEvent(QuestlineTag, Payload, FQuestPrereqStatus{}));
+            if (!IsCurrentRun()) return;
 
             // Asset-level Started publish - parallel to the Activated above. For asset-level, scope entry IS the
             // Live transition (assets don't go through a giver gate), so Activated and Started fire together
@@ -1304,6 +1322,7 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
             QuestSignalSubsystem->PublishMessage<FQuestStartedEvent>(
                 QuestlineTag,
                 FQuestStartedEvent(QuestlineTag, Payload, nullptr));
+            if (!IsCurrentRun()) return;
 
             // Clear a stale Deactivated before writing Live, mirroring what ActivateNodeByTag does for nodes: a
             // questline that was torn down and is being started again is re-entering, not resuming. Without this the
@@ -1315,6 +1334,7 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
             if (WorldState)
             {
                 RemoveStateFactAcrossPerspectives(QuestlineTag, EQuestStateLeaf::Deactivated);
+                if (!IsCurrentRun()) return;
             }
 
             // Asset-level Live fact write - symmetric with PublishGraphResolutions's Completed fact write at
@@ -1323,7 +1343,9 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
             // (matching the close-out pattern) to handle alias forms; for top-level asset tags this is
             // effectively a single-tag write.
             AddStateFactAcrossPerspectives(QuestlineTag, EQuestStateLeaf::Live);
+            if (!IsCurrentRun()) return;
             MarkQuestStarted(QuestlineTag);
+            if (!IsCurrentRun()) return;
 
             // Asset-level ENTRY record - the registry twin of the Started anchor written just above. A questline
             // started on its own is entered exactly as a node is, at a time and by somebody, and until this existed
@@ -1374,13 +1396,26 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
         Params.CustomData.IsValid() ? TEXT("populated") : TEXT("empty"),
         Params.Instigator.IsValid() ? *Params.Instigator->GetName() : TEXT("null"));
 
-    DeactivateEntryTargets(EntryDeactivateTags);
+    if (!DeactivateEntryTargets(EntryDeactivateTags, IsCurrentRun)) return;
     for (const FName& EntryTagName : EntryTags)
     {
+        if (!IsCurrentRun()) return;
         FQuestObjectiveRuntimeContext Context;
         Context.IncomingParams = Params;
         ActivateWithContext(EntryTagName, EQuestActivationProvenance::InitialEntry, MoveTemp(Context));
     }
+}
+
+UQuestlineGraph* UQuestManagerSubsystem::GetRunRoot(const UQuestNodeBase& Node) const
+{
+    const FRegisteredNodeOwner* Owner = RegisteredNodeOwners.Find(&Node);
+    return Owner ? Owner->RunRoot.Get() : nullptr;
+}
+
+uint64 UQuestManagerSubsystem::GetRunGeneration(UQuestlineGraph* Root) const
+{
+    const FQuestlineRegistration* Registered = Root ? RegisteredQuestlines.Find(Root) : nullptr;
+    return Registered ? Registered->RunGeneration : 0;
 }
 
 FGuid UQuestManagerSubsystem::GetNodeSaveKey(const UQuestNodeBase& Node) const
@@ -1427,12 +1462,12 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
     {
         // Manual restore also knows the full snapshot. Resolve legacy claims before handing any of them to the first graph.
         TMap<FGuid, FSoftObjectPath> Owners;
-        const uint32 Generation = RestoreGeneration;
+        const uint64 Generation = GetSessionGeneration();
         const TArray<FSoftObjectPath> RootPaths = RestoreSaveRoots;
         for (const FSoftObjectPath& RootPath : RootPaths)
         {
             const auto* Root = RootPath == SavedPath ? Graph : TSoftObjectPtr<UQuestlineGraph>(RootPath).LoadSynchronous();
-            if (Generation != RestoreGeneration) return;
+            if (Generation != GetSessionGeneration()) return;
             if (!Root)
             {
                 UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Cannot confirm legacy save ownership while '%s' is unavailable."), *RootPath.ToString());
@@ -1574,14 +1609,14 @@ void UQuestManagerSubsystem::RestorePendingGraphs()
     };
     const auto Batch = MakeShared<FRestoreBatch>();
     Batch->Remaining = Paths.Num();
-    const uint32 Generation = RestoreGeneration;
+    const uint64 Generation = GetSessionGeneration();
 
     for (const FSoftObjectPath& Path : Paths)
     {
         AsyncLoadAndActivate<UQuestlineGraph>(this, TSoftObjectPtr<UQuestlineGraph>(Path),
             [this, Path, Batch, Generation](UQuestlineGraph* Graph)
             {
-                if (Generation != RestoreGeneration) return;
+                if (Generation != GetSessionGeneration()) return;
                 if (Graph) Batch->Assets.Emplace(Path, TStrongObjectPtr<UQuestlineGraph>(Graph));
                 else
                 {
@@ -1600,11 +1635,11 @@ void UQuestManagerSubsystem::RestorePendingGraphs()
 
                 for (const auto& Asset : Batch->Assets)
                 {
-                    if (Generation != RestoreGeneration) return;
+                    if (Generation != GetSessionGeneration()) return;
                     RestoreQuestlineFromSavePath(Asset.Value.Get(), Asset.Key);
                     Batch->bAllLoaded &= RegisteredQuestlines.Contains(Asset.Value.Get());
                 }
-                if (Generation == RestoreGeneration)
+                if (Generation == GetSessionGeneration())
                 {
                     bRestoreFailed = !Batch->bAllLoaded;
                     bRestoreBatchInFlight = false;
@@ -1969,11 +2004,17 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
     UQuest* QuestNode = Cast<UQuest>(Node);
     UQuestStep* Step = Cast<UQuestStep>(Node);
     const uint64 StepRun = Step ? Step->ObjectiveRunSerial : 0;
+    UQuestlineGraph* Root = GetRunRoot(*Node);
+    const auto IsCurrentRun = [this, Root, Generation = GetRunGeneration(Root), Step, StepRun]
+    {
+        return Generation == GetRunGeneration(Root) && (!Step || Step->ObjectiveRunSerial == StepRun);
+    };
     TArray<FQuestObjectiveRuntimeContext> DrainedCascades;
     if (QuestNode)
     {
         // Detach accepted arrivals before any observer can deliver a new, possibly deferred activation.
         DrainedCascades = QuestNode->DrainPendingActivations();
+        if (DrainedCascades.IsEmpty()) return;
     }
 
     if (Node->GetContextualTag().IsValid() && Step)
@@ -1983,7 +2024,7 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
         // FQuestStartedEvent below so subscribers see the activation, just without an accompanying intrinsic Live
         // fact write. The Live fact arrives later when an inner Step activates and walks up.
         SetQuestLive(Node->GetContextualTag());
-        if (Step->ObjectiveRunSerial != StepRun) return;
+        if (!IsCurrentRun()) return;
     }
     if (QuestSignalSubsystem)
     {
@@ -2023,15 +2064,16 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
                 // PrereqStatus carries the satisfied = true semantics. Adopters can still call
                 // QuestStateSubsystem::QueryQuestActivationBlockers if they want the live snapshot.
                 FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, FQuestActivatedEvent(Node->GetContextualTag(), Context, FQuestPrereqStatus{}));
-                if (Step && Step->ObjectiveRunSerial != StepRun) return;
+                if (!IsCurrentRun()) return;
             }
             FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, FQuestStartedEvent(Node->GetContextualTag(), Context, GiverActor));
-            if (Step && Step->ObjectiveRunSerial != StepRun) return;
+            if (!IsCurrentRun()) return;
             
             // Durable Started anchor on scope entry. Writing the anchor here - where the Started event already fires -
             // lets catch-up (which keys Activated/Started replay on Started) reconstruct an entered-but-never-Live
             // container. Idempotent: SetQuestLive's later call no-ops on it.
             MarkQuestStarted(Node->GetContextualTag());
+            if (!IsCurrentRun()) return;
         }
         else
         {
@@ -2042,7 +2084,7 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
         
         if (Step)
         {
-            if (Step->ObjectiveRunSerial != StepRun) return;
+            if (!IsCurrentRun()) return;
             // Wire the trigger→objective bridge (step-tag + class-filtered target subscriptions). Factored so save
             // restore re-establishes the identical wiring for a rebuilt objective (see WireStepTriggerSubscriptions).
             WireStepTriggerSubscriptions(Step);
@@ -2102,9 +2144,10 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
         };
 
         // Always-activate Any-Outcome entries. Fire ONCE per OnNodeStarted, not per cascade.
-        DeactivateEntryTargets(QuestNode->GetEntryDeactivateTags());
+        if (!DeactivateEntryTargets(QuestNode->GetEntryDeactivateTags(), IsCurrentRun)) return;
         for (const FName& StepTag : QuestNode->GetEntryStepTags())
         {
+            if (!IsCurrentRun()) return;
             ActivateInner(StepTag, FirstCascade, AnyOutcomeChain);
         }
 
@@ -2113,6 +2156,7 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
         // inner steps when the Quest's prereq finally satisfies).
         for (const FQuestObjectiveRuntimeContext& CascadeContext : DrainedCascades)
         {
+            if (!IsCurrentRun()) return;
             const bool bDeactivation = CascadeContext.Provenance == EQuestActivationProvenance::DeactivationCascade;
             const FGameplayTag IncomingOutcomeTag = bDeactivation ? FGameplayTag() : CascadeContext.IncomingOutcomeTag;
             const FGameplayTag Source = CascadeContext.Provenance == EQuestActivationProvenance::ChainCascade
@@ -2164,22 +2208,25 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
             TArray<FName> DeactivateTargets;
             QuestNode->CollectEntryTargets(IncomingOutcomeTag, IncomingSourceTag, ActivateTargets, DeactivateTargets);
 
-            DeactivateEntryTargets(DeactivateTargets);
+            if (!DeactivateEntryTargets(DeactivateTargets, IsCurrentRun)) return;
             for (FName Target : ActivateTargets)
             {
+                if (!IsCurrentRun()) return;
                 ActivateInner(Target, CascadeContext, InnerForwardChain);
             }
         }
     }
 }
 
-void UQuestManagerSubsystem::DeactivateEntryTargets(const TArray<FName>& Targets)
+bool UQuestManagerSubsystem::DeactivateEntryTargets(const TArray<FName>& Targets, TFunctionRef<bool()> IsCurrentRun)
 {
     for (const FName Target : Targets)
     {
+        if (!IsCurrentRun()) return false;
         const FGameplayTag CanonicalTarget = ResolveToCanonicalTag(FGameplayTag::RequestGameplayTag(Target, false));
         if (CanonicalTarget.IsValid()) SetQuestDeactivated(CanonicalTarget, EDeactivationSource::Internal);
     }
+    return IsCurrentRun();
 }
 
 void UQuestManagerSubsystem::HandleOnNodeActivationRefused(UQuestNodeBase* Node, FGameplayTag InContextualTag)
@@ -2314,6 +2361,7 @@ FQuestAdvancementHold UQuestManagerSubsystem::HoldQuestAdvancement(FGameplayTag 
         return Handle;
     }
 
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     const bool bFirstHoldForTag = !HasDirectAdvancementHold(QuestTag);
     Handle.Id = NextHoldId++;
     FQuestHoldRecord& Record = ActiveHolds.Add(Handle.Id);
@@ -3586,6 +3634,7 @@ void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQ
     const FGameplayTag QuestTag = Event.GetQuestTag();
     if (!QuestTag.IsValid()) return;
 
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     // Blocker gate - quest-level identity check, evaluated against the input tag (the standalone-perspective form
     // the giver actor authored against). State subsystem owns blocker computation; we read its result. Refused
     // gives don't disrupt the quest's PendingGiver state.
@@ -3697,6 +3746,7 @@ void UQuestManagerSubsystem::HandleActivationRequest(FGameplayTag Channel, const
     const FGameplayTag QuestTag = Event.GetQuestTag();
     if (!QuestTag.IsValid()) return;
 
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     // Resolve canonical tags so a request authored against the standalone-perspective form (the natural BP-side
     // authoring tag) reaches every active placement - standalone + every aliased contextual. Without this, an
     // external RequestActivation against an alias-form tag only targets the standalone placement and leaves
@@ -3759,6 +3809,7 @@ void UQuestManagerSubsystem::HandleBlockRequest(FGameplayTag Channel, const FQue
     const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag());
     if (!QuestTag.IsValid() || !WorldState) return;
 
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     // Block-side: idempotency guard at canonical perspective. Symmetric with the already-deactivated guard in
     // SetQuestDeactivated. Spamming a block request on an already-blocked quest would otherwise bump the
     // WorldState ref-count without reflecting a genuine state transition. Also gates FQuestBlockedEvent
@@ -3804,6 +3855,7 @@ void UQuestManagerSubsystem::HandleClearBlockRequest(FGameplayTag Channel, const
         return;
     }
 
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     RemoveStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Blocked);
     // Deactivated intentionally not cleared: the target's Activate input clears it on re-entry.
 
@@ -3834,6 +3886,7 @@ void UQuestManagerSubsystem::HandleResolveRequest(FGameplayTag Channel, const FQ
         return;
     }
     
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     SetQuestResolved(QuestTag, Event.OutcomeTag, NAME_None, EQuestResolutionSource::External);
 
     // Live-step bookkeeping cleanup mirroring ChainToNextNodes - defensive against the non-Live cases (Find returns null).
@@ -3880,20 +3933,42 @@ void UQuestManagerSubsystem::HandleQuestlineStartRequest(FGameplayTag Channel, c
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("HandleQuestlineStartRequest: '%s' - load and %s"),
         *Event.Graph.ToString(), Event.bRestoreFromSave ? TEXT("restore") : TEXT("activate"));
 
-    const uint32 Generation = RestoreGeneration;
-    if (Event.bRestoreFromSave) ++ManualRestoresInFlight;
+    const uint64 Generation = GetSessionGeneration();
+    const FSoftObjectPath Path = Event.Graph.ToSoftObjectPath();
+    uint64 StartGeneration = 0;
+    if (Event.bRestoreFromSave)
+    {
+        ++ManualRestoresInFlight;
+    }
+    else
+    {
+        FPendingQuestlineStart& Start = PendingQuestlineStarts.FindOrAdd(Path);
+        if (Start.Outstanding++ == 0) Start.Generation = ++NextStartGeneration;
+        StartGeneration = Start.Generation;
+    }
     AsyncLoadAndActivate<UQuestlineGraph>(this, Event.Graph,
-        [this, Params = Event.Params, bRestore = Event.bRestoreFromSave, Path = Event.Graph.ToSoftObjectPath(), Generation](UQuestlineGraph* Graph)
+        [this, Params = Event.Params, bRestore = Event.bRestoreFromSave, Path, Generation, StartGeneration](UQuestlineGraph* Graph)
         {
-            if (bRestore && Generation != RestoreGeneration) return;
+            if (Generation != GetSessionGeneration()) return;
+            if (!bRestore)
+            {
+                const FPendingQuestlineStart* Start = PendingQuestlineStarts.Find(Path);
+                if (!Start || Start->Generation != StartGeneration) return;
+            }
             ON_SCOPE_EXIT
             {
-                if (bRestore && Generation == RestoreGeneration)
+                if (Generation == GetSessionGeneration() && bRestore)
                 {
                     --ManualRestoresInFlight;
                     PendingRestoreGraphs.Remove(Path);
                     bRestoreFailed |= !Graph || !RegisteredQuestlines.Contains(Graph);
                     TryFireAllDeferredCompletions();
+                }
+                else if (!bRestore)
+                {
+                    FPendingQuestlineStart* Start = PendingQuestlineStarts.Find(Path);
+                    if (Start && Start->Generation == StartGeneration && --Start->Outstanding == 0)
+                        PendingQuestlineStarts.Remove(Path);
                 }
             };
             if (!Graph)

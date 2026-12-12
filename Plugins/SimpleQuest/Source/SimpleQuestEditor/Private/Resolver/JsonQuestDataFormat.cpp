@@ -354,6 +354,11 @@ bool FJsonQuestDataFormat::ReadBundle(const TMap<FString, FString>& Files, FQues
 							Row.Cells.Add(CellPair.Key, ParseValueFromJson(CellPair.Value));
 						}
 					}
+					// The exporter omits default cells. A declared column still carries an empty cell, as in TSV.
+					for (const FString& Column : Table.Columns)
+					{
+						if (Column != Table.KeyColumn) Row.Cells.FindOrAdd(Column);
+					}
 					Table.Rows.Add(MoveTemp(Row));
 				}
 			}

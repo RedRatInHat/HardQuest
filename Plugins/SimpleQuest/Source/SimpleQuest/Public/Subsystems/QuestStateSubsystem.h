@@ -514,6 +514,9 @@ public:
 	 */
 	bool ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapshot);
 
+	/** Changes when a loaded or empty snapshot replaces the session. Ordinary level travel does not change it. */
+	uint64 GetSessionGeneration() const { return SessionGeneration; }
+
 private:
 	friend class UQuestManagerSubsystem;
 	friend class USimpleQuestBlueprintLibrary;
@@ -527,6 +530,7 @@ private:
 	FSimpleMulticastDelegate OnSnapshotApplying;
 	FSimpleMulticastDelegate OnSnapshotApplied;
 	bool bApplyingSnapshot = false;
+	uint64 SessionGeneration = 0;
 	bool bCapturingSnapshot = false;
 	
 	/**

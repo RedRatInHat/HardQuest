@@ -24,11 +24,13 @@ class UQuestEditingProgressObserver : public UObject
 public:
 	int32 Reports = 0;
 	FQuestEventPayload Progress;
+	TFunction<void()> OnProgress;
 
 	void Observe(FGameplayTag, const FQuestProgressEvent& Event)
 	{
 		++Reports;
 		Progress = Event.Payload;
+		if (OnProgress) OnProgress();
 	}
 };
 
@@ -63,6 +65,7 @@ class UQuestEditingObjectiveProbe : public UCountingQuestObjective
 	GENERATED_BODY()
 public:
 	static inline int32 Activations = 0;
+	bool CompleteByAddingProgress(FGameplayTag Outcome) { return AddProgress({}, Outcome, 1); }
 
 	virtual void OnObjectiveActivated_Implementation(const FQuestObjectiveAuthoredConfig& Authored,
 		const FQuestObjectiveRuntimeContext& Runtime) override

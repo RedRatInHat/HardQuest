@@ -39,7 +39,7 @@ static bool SplitLeafSegment(const FString& ChildKey, FString& OutBracketToken)
 
 // Rebuild one instanced child object from its row: NewObject<class> under Owner, restore its cells, recurse
 // its own instanced properties. Returns the constructed object (or null if the row/class is missing).
-static UObject* BuildChildObject(UObject* Owner, const FString& ChildKey, const FQuestDataBundle& Bundle,
+static UObject* BuildChildObject(UObject* Owner, const FObjectProperty& Property, const FString& ChildKey, const FQuestDataBundle& Bundle,
 	TSet<FString>& OutConsumed, TArray<FString>& OutWarnings, UObject* Existing = nullptr)
 {
 	FString ClassName;
@@ -50,6 +50,11 @@ static UObject* BuildChildObject(UObject* Owner, const FString& ChildKey, const 
 	if (!Class || Class->HasAnyClassFlags(CLASS_Abstract))
 	{
 		OutWarnings.Add(FString::Printf(TEXT("could not resolve child class '%s' for key '%s'"), *ClassName, *ChildKey));
+		return nullptr;
+	}
+	if (!Class->IsChildOf(Property.PropertyClass))
+	{
+		OutWarnings.Add(FString::Printf(TEXT("child '%s' does not fit property '%s'"), *ChildKey, *Property.GetName()));
 		return nullptr;
 	}
 
@@ -136,7 +141,26 @@ static void GatherIndexedChildKeys(const FQuestDataBundle& Bundle, const FString
 			}
 		}
 	}
-	Out.Sort([](const TPair<int32, FString>& A, const TPair<int32, FString>& B){ return A.Key < B.Key; });
+	Out.Sort([](const TPair<int32, FString>& A, const TPair<int32, FString>& B)
+	{
+		return A.Key == B.Key ? A.Value < B.Value : A.Key < B.Key;
+	});
+}
+
+bool GetQuestChildArrayOrder(const FQuestDataBundle& Bundle, const FString& OwnerKey, const FString& PropertyName,
+	TArray<FString>& OutKeys)
+{
+	TArray<TPair<int32, FString>> Indexed;
+	GatherIndexedChildKeys(Bundle, OwnerKey + TEXT("/") + PropertyName, Indexed);
+	bool bLegacyMapKeys = false;
+	if (Indexed.IsEmpty() && OwnerKey.EndsWith(TEXT("]")))
+	{
+		GatherIndexedChildKeys(Bundle, OwnerKey + TEXT(".") + PropertyName, Indexed);
+		bLegacyMapKeys = !Indexed.IsEmpty();
+	}
+	OutKeys.Reset(Indexed.Num());
+	for (auto& Pair : Indexed) OutKeys.Add(MoveTemp(Pair.Value));
+	return bLegacyMapKeys;
 }
 
 void ReattachQuestInstancedChildren(const UStruct* Layout, void* Container, UObject* Outer, const FString& OwnerKey,
@@ -194,23 +218,17 @@ void ReattachQuestInstancedChildren(const UStruct* Layout, void* Container, UObj
 			FObjectProperty* InnerObj = CastField<FObjectProperty>(Arr->Inner);
 			if (!InnerObj || !Arr->Inner->HasAnyPropertyFlags(CPF_InstancedReference)) continue;
 
-			TArray<TPair<int32, FString>> Indexed;
-			GatherIndexedChildKeys(Bundle, PropPrefix, Indexed);
-			bool bLegacyMapKeys = false;
+			TArray<FString> ChildKeys;
 
 			// A corpus written before a reward set had a row of its own keyed the set's rewards straight off the map
 			// segment, with a '.' where the set's own key now ends: "<owner>/QuestlineRewards[<key>].Rewards[i]". Read
 			// that spelling too, so an older export still restores its inline questline rewards.
-			if (Indexed.IsEmpty() && OwnerKey.EndsWith(TEXT("]")))
-			{
-				GatherIndexedChildKeys(Bundle, FString::Printf(TEXT("%s.%s"), *OwnerKey, *Prop->GetName()), Indexed);
-				bLegacyMapKeys = !Indexed.IsEmpty();
-			}
+			const bool bLegacyMapKeys = GetQuestChildArrayOrder(Bundle, OwnerKey, Prop->GetName(), ChildKeys);
 
 			// SILENCE IS NOT AN ASSERTION OF EMPTINESS. A source that declares no children for this property has said
 			// nothing about it - the same contract a missing scalar cell carries, where RestoreQuestCell's Empty arm leaves the
 			// constructed value alone. Declared rows set the membership and ordering of the array.
-			if (Indexed.IsEmpty()) continue;
+			if (ChildKeys.IsEmpty()) continue;
 
 			FScriptArrayHelper Helper(Arr, ValuePtr);
 			TMap<FString, UObject*> Existing;
@@ -231,14 +249,10 @@ void ReattachQuestInstancedChildren(const UStruct* Layout, void* Container, UObj
 				if (OutWarnings.Num() != InitialWarnings) return;
 			}
 			TArray<UObject*> Children;
-			for (const TPair<int32, FString>& Pair : Indexed)
+			for (const FString& Key : ChildKeys)
 			{
-				UObject* Child = BuildChildObject(Outer, Pair.Value, Bundle, OutConsumed, OutWarnings, Existing.FindRef(Pair.Value));
-				if (Child && !Child->IsA(InnerObj->PropertyClass))
-				{
-					OutWarnings.Add(FString::Printf(TEXT("child '%s' does not fit property '%s'"), *Pair.Value, *Prop->GetName()));
-					Child = nullptr;
-				}
+				UObject* Child = BuildChildObject(Outer, *InnerObj, Key, Bundle, OutConsumed, OutWarnings, Existing.FindRef(Key));
+				if (!Child) return;
 				Children.Add(Child);
 			}
 			bool bSameOrder = Children.Num() == Helper.Num();

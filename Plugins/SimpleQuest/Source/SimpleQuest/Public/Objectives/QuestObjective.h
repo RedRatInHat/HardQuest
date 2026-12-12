@@ -212,6 +212,9 @@ public:
 	void RestoreObjectiveState(const FSimpleQuestObjectiveSaveState& State);
 	
 protected:
+	/** Keep synchronous observers from capturing the quest midway through an objective state change. */
+	[[nodiscard]] TOptional<TGuardValue<bool>> GuardQuestStateChange() const;
+
 	/**
 	 * Set the initial conditions for the quest step. This event may be overridden to provide a convenient place
 	 * to bind additional delegates. (see: UGoToQuestObjective)

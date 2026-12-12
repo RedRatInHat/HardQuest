@@ -3,6 +3,7 @@
 
 #include "Resolver/QuestBundleDiff.h"
 
+#include "Algo/AllOf.h"
 #include "Resolver/QuestDataBundle.h"
 #include "Resolver/QuestDataValueBuilder.h"
 #include "Resolver/QuestInstancedChildren.h"
@@ -172,16 +173,23 @@ void DiffQuestInstancedChildren(const UStruct* Layout, const void* Container, co
 		if (!IsQuestInstancedBearing(Prop)) continue;
 
 		const FString PropPrefix = FString::Printf(TEXT("%s/%s"), *OwnerKey, *Prop->GetName());
-		if (!BundleDeclaresChildrenUnder(Bundle, PropPrefix)) continue;   // silence is not emptiness
+		TArray<FString> SourceOrder;
+		const auto* Array = CastField<FArrayProperty>(Prop);
+		const bool bLegacyArrayKeys = Array && CastField<FObjectProperty>(Array->Inner)
+			&& GetQuestChildArrayOrder(Bundle, OwnerKey, Prop->GetName(), SourceOrder);
+		if (SourceOrder.IsEmpty() && !BundleDeclaresChildrenUnder(Bundle, PropPrefix)) continue;
 
 		TSet<FString> LiveKeys;
+		TArray<FString> LiveOrder;
 		ForEachQuestInstancedChild(Prop, Prop->ContainerPtrToValuePtr<void>(Container), OwnerKey, Prop->GetName(),
 		[&](const FString& ChildKey, const FString& Path, const FQuestInstancedChild& Child, int32 ArrayOrdinal)
 		{
-			LiveKeys.Add(ChildKey);
+			const FString RowKey = bLegacyArrayKeys ? OwnerKey + TEXT(".") + Path : ChildKey;
+			LiveKeys.Add(RowKey);
+			if (!SourceOrder.IsEmpty()) LiveOrder.Add(RowKey);
 			const FString FullPath = PathUnderOwner(Path);
 			FString ChildClass;
-			const FQuestDataRow* ChildRow = FindQuestChildRow(Bundle, ChildKey, ChildClass);
+			const FQuestDataRow* ChildRow = FindQuestChildRow(Bundle, RowKey, ChildClass);
 			if (!ChildRow)
 			{
 				// The source DOES describe this property's contents, and this child is not among them.
@@ -210,8 +218,17 @@ void DiffQuestInstancedChildren(const UStruct* Layout, const void* Container, co
 			// than against a UObject, so a struct child needs no special case here - only its own layout and memory.
 			const void* ChildContainer = Child.IsStruct() ? Child.Memory : static_cast<const void*>(Child.Object);
 			DiffQuestContainerAgainstRow(Child.Layout(), ChildContainer, *ChildRow, FullPath, Entry, OutPlan, Policies);
-			DiffQuestInstancedChildren(Child.Layout(), ChildContainer, ChildKey, FullPath, Bundle, Entry, OutPlan, Policies);   // a child can itself nest
+			DiffQuestInstancedChildren(Child.Layout(), ChildContainer, RowKey, FullPath, Bundle, Entry, OutPlan, Policies);
 		});
+		if (!SourceOrder.IsEmpty() && LiveOrder.Num() == SourceOrder.Num() && LiveOrder != SourceOrder
+			&& Algo::AllOf(SourceOrder, [&LiveKeys](const FString& Key) { return LiveKeys.Contains(Key); }))
+		{
+			FQuestPropertyChange& Change = Entry.Changes.AddDefaulted_GetRef();
+			Change.Property = PathUnderOwner(Prop->GetName());
+			Change.Kind = EQuestPropertyChangeKind::ChildReordered;
+			Change.CurrentText = FString::Join(LiveOrder, TEXT(", "));
+			Change.IncomingText = FString::Join(SourceOrder, TEXT(", "));
+		}
 
 		// Rows under this property with no live counterpart are additions.
 		const FString Indexed = PropPrefix + TEXT("[");

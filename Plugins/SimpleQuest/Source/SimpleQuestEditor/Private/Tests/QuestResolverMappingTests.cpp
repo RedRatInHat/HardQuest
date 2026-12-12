@@ -42,6 +42,10 @@
 #include "Resolver/TsvQuestDataFormat.h"
 #include "Rewards/XPReward.h"
 #include "ScopedTransaction.h"
+#include "HAL/PlatformFileManager.h"
+#include "Serialization/MemoryReader.h"
+#include "Serialization/MemoryWriter.h"
+#include "Serialization/ObjectAndNameAsStringProxyArchive.h"
 #include "Kismet2/StructureEditorUtils.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
@@ -1473,8 +1477,13 @@ bool FQuestResolver_ApplyImplicitRoot::RunTest(const FString&)
 		&& TestTrue(TEXT("An implicit root never claims an unrelated row for deletion"), Root->Nodes.Contains(Unmentioned));
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_PreserveRewardMembership, "SimpleQuest.Resolver.Apply.PreserveRewardMembership", TestFlags)
-bool FQuestResolver_PreserveRewardMembership::RunTest(const FString&)
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_PreserveRewardMembership, "SimpleQuest.Resolver.Apply.PreserveRewardMembership", TestFlags)
+void FQuestResolver_PreserveRewardMembership::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("TSV"), TEXT("JSON")};
+}
+
+bool FQuestResolver_PreserveRewardMembership::RunTest(const FString& Format)
 {
 	const FString ID = TEXT("RewardMembership_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
@@ -1501,21 +1510,21 @@ bool FQuestResolver_PreserveRewardMembership::RunTest(const FString&)
 	FString Error;
 	TArray<FString> Warnings;
 	auto& Module = ISimpleQuestEditorModule::Get();
-	if (!TestTrue(TEXT("Export the two rewards using the stock TSV exporter"),
-		Module.ExportQuestline(Fixture.Graph, TEXT("TSV"), nullptr, Files, Warnings, Error))) return false;
+	if (!TestTrue(TEXT("Export the two rewards using the selected Source Data format"),
+		Module.ExportQuestline(Fixture.Graph, Format, nullptr, Files, Warnings, Error))) return false;
 	Owner->Rewards.RemoveAt(1);
 	Amount->SetPropertyValue_InContainer(Existing, 10);
 
 	const auto Apply = [&](bool bReset)
 	{
 		FQuestInPlacePlan Reviewed, Applied;
-		if (!Module.PlanInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, bReset, Reviewed, Error))
+		if (!Module.PlanInPlaceImport(Files, Format, Fixture.Graph, nullptr, bReset, Reviewed, Error))
 		{
 			AddError(Error);
 			return false;
 		}
 		const FScopedTransaction Transaction(NSLOCTEXT("QuestResolverTests", "ApplyRewardMembership", "Apply reward membership"));
-		if (!Module.ApplyInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, bReset, false, Reviewed, Applied, Error))
+		if (!Module.ApplyInPlaceImport(Files, Format, Fixture.Graph, nullptr, bReset, false, Reviewed, Applied, Error))
 		{
 			AddError(Error);
 			return false;
@@ -1534,7 +1543,7 @@ bool FQuestResolver_PreserveRewardMembership::RunTest(const FString&)
 	TestTrue(TEXT("Preserve retains the edited reward object and value"), Matches(2, 10));
 	TestTrue(TEXT("Undo retains A10 and removes B20"), GEditor->UndoTransaction() && Matches(1, 10));
 	TestTrue(TEXT("Redo retains A10 and restores B20"), GEditor->RedoTransaction() && Matches(2, 10));
-	if (!GEditor->UndoTransaction() || !TestTrue(TEXT("Apply the same TSV with Reset"), Apply(true))) return false;
+	if (!GEditor->UndoTransaction() || !TestTrue(TEXT("Apply the same export with Reset"), Apply(true))) return false;
 	TestTrue(TEXT("Reset returns A to zero and restores B20"), Matches(2, 0));
 	TestTrue(TEXT("Undo of Reset restores A10"), GEditor->UndoTransaction() && Matches(1, 10));
 
@@ -1573,8 +1582,13 @@ bool FQuestResolver_PreserveRewardMembership::RunTest(const FString&)
 	return TestTrue(TEXT("Native Redo and SimpleQuest Redo have the same result"), GEditor->RedoTransaction() && NativeMatches(2));
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_TagRenameUndo, "SimpleQuest.Resolver.Apply.TagRenameUndo", TestFlags)
-bool FQuestResolver_TagRenameUndo::RunTest(const FString&)
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_TagRenameUndo, "SimpleQuest.Resolver.Apply.TagRenameUndo", TestFlags)
+void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("Immediate"), TEXT("RetryThenUndo"), TEXT("UndoThenRetry")};
+}
+
+bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 {
 	const FString ID = TEXT("TagRenameUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
@@ -1589,6 +1603,21 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString&)
 	const FGameplayTag Old = FSimpleQuestEditorUtilities::FindCompiledTagForNode(Step);
 	if (!TestTrue(TEXT("The original Step has a registered tag"), Old.IsValid())) return false;
 	ON_SCOPE_EXIT { FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({Old.GetTagName()}); };
+	TArray<uint8> SavedReference;
+	{
+		FMemoryWriter Writer(SavedReference, true);
+		FObjectAndNameAsStringProxyArchive Archive(Writer, false);
+		FGameplayTag Tag = Old;
+		FGameplayTag::StaticStruct()->SerializeItem(Archive, &Tag, nullptr);
+	}
+	const auto ReloadReference = [&]
+	{
+		FMemoryReader Reader(SavedReference, true);
+		FObjectAndNameAsStringProxyArchive Archive(Reader, false);
+		FGameplayTag Tag;
+		FGameplayTag::StaticStruct()->SerializeItem(Archive, &Tag, nullptr);
+		return Tag;
+	};
 
 	UPackage* TablePackage = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_Table")));
 	auto* Table = NewObject<UDataTable>(TablePackage, TEXT("DT_Reference"), RF_Public | RF_Standalone | RF_Transactional);
@@ -1613,6 +1642,16 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString&)
 	Step->NodeLabel = Original;
 	FQuestInPlacePlan Reviewed, Applied;
 	if (!bExported || !Module.PlanInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, false, Reviewed, Error)) return false;
+	const bool bRetry = Scenario != TEXT("Immediate");
+	const FString TagConfig = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+	auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
+	const bool bOriginalReadOnly = Platform.IsReadOnly(*TagConfig);
+	ON_SCOPE_EXIT { if (bRetry) Platform.SetReadOnly(*TagConfig, bOriginalReadOnly); };
+	if (bRetry)
+	{
+		if (!TestTrue(TEXT("Make the tag INI temporarily unwritable"), Platform.SetReadOnly(*TagConfig, true))) return false;
+		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, 1);
+	}
 	{
 		const FScopedTransaction Transaction(NSLOCTEXT("QuestResolverTests", "ApplyTagRename", "Apply quest tag rename"));
 		if (!Module.ApplyInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, false, false, Reviewed, Applied, Error)) return false;
@@ -1623,14 +1662,51 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString&)
 		const auto* Node = Fixture.Graph->GetCompiledNodes().FindRef(Tag.GetTagName()).Get();
 		return Node && Node->GetOuter() == Fixture.Graph && Node->GetAuthoredNodeGuid() == Step->QuestGuid;
 	};
+	if (bRetry)
+	{
+		if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
+		TestEqual(TEXT("The failed write leaves the live reference alone"), TableTag(), Old);
+		TestEqual(TEXT("The failed write leaves the cold reference alone"), ReloadReference(), Old);
+		QuestTestFixtures::FCompileFixture Peer(*(TEXT("/Temp/") + ID + TEXT("_Peer")));
+		Peer.Graph->SetQuestlineID(ID + TEXT("_Peer"));
+		const auto CompilePeer = [&]
+		{
+			int32 Count = 0;
+			return Module.CompileQuestlineAndNeighborhood(Peer.Graph, Count) && Count > 0;
+		};
+		if (Scenario == TEXT("RetryThenUndo"))
+		{
+			if (!Compiler.Compile(Peer.Graph)) return false;
+			{
+				const FScopedTransaction Transaction(INVTEXT("Edit a separate questline"));
+				auto* PeerNode = Peer.Graph->QuestlineEdGraph->Nodes[0].Get();
+				PeerNode->Modify();
+				PeerNode->NodePosX += 50;
+				if (!CompilePeer()) return false;
+			}
+			if (!TestTrue(TEXT("Undo of the separate asset keeps the retried rename"), GEditor->UndoTransaction()
+				&& TableTag() == New && ReloadReference() == New)) return false;
+		}
+		else
+		{
+			if (!TestTrue(TEXT("Undo the unpublished edit before the writer can retry"), GEditor->UndoTransaction()
+				&& CompilePeer() && TableTag() == Old && ReloadReference() == Old)) return false;
+			if (!TestTrue(TEXT("Redo makes this edit eligible for its own retry again"), GEditor->RedoTransaction()
+				&& CompilePeer() && TableTag() == New && ReloadReference() == New)) return false;
+		}
+	}
 	if (!TestTrue(TEXT("Apply renames the Step and its loaded DataTable reference"),
 		New.IsValid() && New != Old && Step->NodeLabel.EqualTo(Renamed) && TableTag() == New && HasCompiledExport(New))) return false;
+	TestEqual(TEXT("A cold reference follows the published rename"), ReloadReference(), New);
 	TestTrue(TEXT("One Undo restores both the old label and the old table value"),
 		GEditor->UndoTransaction() && Step->NodeLabel.EqualTo(Original) && TableTag() == Old);
 	TestTrue(TEXT("The old compiled object still belongs to the asset after Undo"), HasCompiledExport(Old));
+	TestEqual(TEXT("The original name is registered again after Undo"), FGameplayTag::RequestGameplayTag(Old.GetTagName(), false), Old);
+	TestEqual(TEXT("A cold reference agrees with the loaded table immediately after Undo"), ReloadReference(), Old);
 	TestTrue(TEXT("One Redo restores both new values"),
 		GEditor->RedoTransaction() && Step->NodeLabel.EqualTo(Renamed) && TableTag() == New);
 	TestTrue(TEXT("The new compiled object belongs to the asset after Redo"), HasCompiledExport(New));
+	TestEqual(TEXT("A cold reference follows the same rename after Redo"), ReloadReference(), New);
 
 	UPackage* Package = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_Blueprint")));
 	UBlueprint* BP = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), Package, TEXT("BP_TagReference"), BPTYPE_Normal);

@@ -858,6 +858,7 @@ void SQuestPlanPanel::RebuildRows(const FQuestInPlacePlan& Plan)
 			case EQuestPropertyChangeKind::ChildAdded:   Row->Action = TEXT("+ child"); break;
 			case EQuestPropertyChangeKind::ChildRemoved: Row->Action = TEXT("- child"); break;
 			case EQuestPropertyChangeKind::ChildReplaced: Row->Action = TEXT("replace child"); break;
+			case EQuestPropertyChangeKind::ChildReordered: Row->Action = TEXT("reorder children"); break;
 			default: break;
 			}
 			Node->Children.Add(Row);

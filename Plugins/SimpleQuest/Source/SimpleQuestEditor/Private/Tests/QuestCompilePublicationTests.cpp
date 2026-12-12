@@ -17,6 +17,7 @@
 #include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
 #include "GameplayTagsSettings.h"
+#include "Kismet/GameplayStatics.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
@@ -35,7 +36,10 @@
 #include "Quests/Types/QuestAdvancementHold.h"
 #include "Quests/Types/QuestResolutionRecord.h"
 #include "Rewards/XPReward.h"
+#include "Rewards/Modifiers/ClampAmountModifier.h"
 #include "Rewards/RewardSetDataAsset.h"
+#include "Resolver/QuestInPlacePlan.h"
+#include "ScopedTransaction.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
@@ -2024,6 +2028,170 @@ bool FQuestCompileMoveFailure::RunTest(const FString&)
 	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Fixture.Graph);
 	TestTrue(TEXT("The previously published objective can complete"), Complete(Game, *Fixture.Graph, TEXT("First"), Solved));
 	return TestEqual(TEXT("It still grants the originally published reward"), Observer->Grants, 1);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestApplyRewardOrder, "SimpleQuest.Resolver.Apply.RewardOrderAndInvalidClass",
+	QuestCompilePublicationTests::Flags)
+bool FQuestApplyRewardOrder::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + UniqueName()));
+	Fixture.Graph->SetQuestlineID(UniqueName());
+	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	auto* Step = StartFirst(*Fixture.Graph);
+	auto* Exit = AddNode<UQuestlineNode_Exit>(*Fixture.Graph->QuestlineEdGraph);
+	Exit->OutcomeTag = Solved;
+	if (!Wire(Step, TEXT("Any Outcome"), Exit, TEXT("Outcome"))) return false;
+	const FGuid FirstID = AddXP(*Fixture.Graph, Solved, 100);
+	for (UEdGraphNode* Node : Fixture.Graph->QuestlineEdGraph->Nodes)
+	{
+		if (auto* QuestNode = Cast<UQuestlineNodeBase>(Node); QuestNode && !QuestNode->QuestGuid.IsValid())
+			QuestNode->QuestGuid = FGuid::NewGuid();
+	}
+	const FGuid SecondID = AddXP(*Fixture.Graph, Solved, 20);
+	auto& Rewards = Fixture.Graph->QuestlineRewards.FindChecked(Solved).Rewards;
+	auto* First = Rewards[0].Get();
+	auto* Clamp = NewObject<UClampAmountModifier>(First, NAME_None, RF_Transactional);
+	FindFProperty<FIntProperty>(Clamp->GetClass(), TEXT("MaxAmount"))->SetPropertyValue_InContainer(Clamp, 10);
+	const auto* Modifiers = FindFProperty<FArrayProperty>(First->GetClass(), TEXT("Modifiers"));
+	FScriptArrayHelper ModifierArray(Modifiers, Modifiers->ContainerPtrToValuePtr<void>(First));
+	CastFieldChecked<FObjectProperty>(Modifiers->Inner)->SetObjectPropertyValue(ModifierArray.GetRawPtr(ModifierArray.AddValue()), Clamp);
+
+	auto& Editor = ISimpleQuestEditorModule::Get();
+	TMap<FString, FString> Files;
+	TArray<FString> Warnings;
+	FString Error;
+	if (!TestTrue(TEXT("Export the authored reward order"), Editor.ExportQuestline(Fixture.Graph, TEXT("TSV"), nullptr, Files, Warnings, Error))) return false;
+	Rewards.Swap(0, 1);
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Fixture.Graph)) return false;
+
+	const auto Apply = [&](const TMap<FString, FString>& Source, FQuestInPlacePlan& Applied)
+	{
+		FQuestInPlacePlan Reviewed;
+		if (!Editor.PlanInPlaceImport(Source, TEXT("TSV"), Fixture.Graph, nullptr, false, Reviewed, Error))
+		{
+			AddError(Error);
+			return false;
+		}
+		const FScopedTransaction Transaction(INVTEXT("Apply test reward source"));
+		if (Editor.ApplyInPlaceImport(Source, TEXT("TSV"), Fixture.Graph, nullptr, false, false, Reviewed, Applied, Error)) return true;
+		AddError(Error);
+		return false;
+	};
+	const auto CheckGrants = [&](const TCHAR* Message, const TArray<int32>& Expected)
+	{
+		const FQuestWorld Game;
+		if (!Game.World) return false;
+		TArray<int32> Actual;
+		TStrongObjectPtr<UQuestCompileRewardObserver> A(NewObject<UQuestCompileRewardObserver>());
+		TStrongObjectPtr<UQuestCompileRewardObserver> B(NewObject<UQuestCompileRewardObserver>());
+		A->FirstGrant = [&] { Actual.Append(A->Amounts); };
+		B->FirstGrant = [&] { Actual.Append(B->Amounts); };
+		ObserveXP(Game, *A, FirstID);
+		ObserveXP(Game, *B, SecondID);
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Fixture.Graph);
+		return Complete(Game, *Fixture.Graph, TEXT("First"), Solved) && TestEqual(Message, Actual, Expected);
+	};
+	FQuestInPlacePlan Applied;
+	if (!Apply(Files, Applied)) return false;
+	for (const FString& Refusal : Applied.Refusals) AddError(Refusal);
+	if (!TestTrue(TEXT("Apply an order-only change"), Applied.Refusals.IsEmpty())) return false;
+	if (!CheckGrants(TEXT("Grant order agrees with the exported indices"), {10, 20})) return false;
+	if (!GEditor->UndoTransaction() || !CheckGrants(TEXT("Undo restores both the previous order and the clamp"), {20, 10})) return false;
+
+	for (auto& [Name, Contents] : Files)
+		Contents.ReplaceInline(TEXT("ClampAmountModifier"), TEXT("MissingAuthoredModifier"), ESearchCase::CaseSensitive);
+	Applied = {};
+	if (!TestTrue(TEXT("The missing modifier class refuses the staged Apply"), Apply(Files, Applied)
+		&& Applied.Refusals.ContainsByPredicate([](const FString& Problem) { return Problem.Contains(TEXT("MissingAuthoredModifier")); }))) return false;
+	if (!CheckGrants(TEXT("The refused Apply leaves the original reward and clamp intact"), {20, 10})) return false;
+	return TestTrue(TEXT("The refused Apply preserves Redo"), GEditor->RedoTransaction())
+		&& CheckGrants(TEXT("Redo grants in the authored order with the working clamp"), {10, 20});
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestSaveDuringColdStart, "SimpleQuest.Save.ColdStartUsesItsOwnSession",
+	QuestCompilePublicationTests::Flags)
+bool FQuestSaveDuringColdStart::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	const FString Mount = TEXT("/SimpleQuestColdStart") + UniqueName() + TEXT("/");
+	const FString Directory = FPaths::ProjectSavedDir() / TEXT("Automation") / UniqueName() / TEXT("");
+	FPackageName::RegisterMountPoint(Mount, Directory);
+	const auto Fixture = MakeShared<QuestTestFixtures::FCompileFixture>(*(Mount + TEXT("Source")));
+	Fixture->Graph->SetQuestlineID(UniqueName());
+	const auto Unmount = [Mount, Directory] { FPackageName::UnRegisterMountPoint(Mount, Directory); };
+	if (!StartFirst(*Fixture->Graph)) { Unmount(); return false; }
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Fixture->Graph)) { Unmount(); return false; }
+	const FGameplayTag Target = StepTag(*Fixture->Graph, TEXT("First"));
+	const FString ColdPackage = Mount + TEXT("Cold");
+	const auto Filename = [](const FString& Package)
+	{
+		return FPackageName::LongPackageNameToFilename(Package, FPackageName::GetAssetPackageExtension());
+	};
+	const FString SavedSource = Filename(Fixture->Package->GetName());
+	const FString SavedCold = Filename(ColdPackage);
+	const auto Cleanup = [Fixture, ColdPackage, Unmount]
+	{
+		if (UPackage* Package = FindPackage(nullptr, *ColdPackage)) ResetLoaders(Package);
+		ResetLoaders(Fixture->Package);
+		Unmount();
+	};
+	FSavePackageArgs SaveArgs;
+	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(SavedSource), true);
+	if (!TestTrue(TEXT("Write a real package for the cold start"), UPackage::SavePackage(Fixture->Package, Fixture->Graph, *SavedSource, SaveArgs)
+		&& IFileManager::Get().Copy(*SavedCold, *SavedSource) == COPY_OK))
+	{
+		Cleanup();
+		return false;
+	}
+	const TSoftObjectPtr<UQuestlineGraph> Cold(FSoftObjectPath(ColdPackage + TEXT(".") + Fixture->Graph->GetName()));
+	if (!TestNull(TEXT("The soft start target begins unloaded"), Cold.Get()))
+	{
+		Cleanup();
+		return false;
+	}
+	const auto Cancelled = MakeShared<FQuestWorld>();
+	const auto Accepted = MakeShared<FQuestWorld>();
+	if (!Cancelled->World || !Accepted->World)
+	{
+		Cleanup();
+		return false;
+	}
+	const FString Slot = UniqueName();
+	auto* SaveClass = FindObject<UClass>(nullptr, TEXT("/Script/SimpleQuest.QuickStartSaveSubsystem"));
+	auto* Save = SaveClass ? Cancelled->Instance->GetSubsystemBase(SaveClass) : nullptr;
+	auto* Request = Save ? Save->FindFunction(TEXT("RequestSave")) : nullptr;
+	if (!TestNotNull(TEXT("Find the demo's normal save entry point"), Request))
+	{
+		Cleanup();
+		return false;
+	}
+	USimpleQuestBlueprintLibrary::StartQuestline(Cancelled->World, Cold);
+	FSimpleQuestSaveSnapshot Snapshot;
+	TestEqual(TEXT("An accepted cold start keeps capture busy"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(Cancelled->World, Snapshot),
+		EQuestSnapshotCaptureResult::Busy);
+	FStructOnScope Arguments(Request);
+	*FindFProperty<FStrProperty>(Request, TEXT("SlotName"))->ContainerPtrToValuePtr<FString>(Arguments.GetStructMemory()) = Slot;
+	Save->ProcessEvent(Request, Arguments.GetStructMemory());
+	USimpleQuestBlueprintLibrary::ResetQuestState(Cancelled->World);
+	USimpleQuestBlueprintLibrary::StartQuestline(Accepted->World, Cold);
+	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Cancelled, Accepted, Slot, Target, Cleanup]
+	{
+		ON_SCOPE_EXIT { Cleanup(); };
+		Cancelled->Instance->GetTimerManager().Tick(0.016f);
+		TestFalse(TEXT("QuickStart never writes a requested slot from a replacement session"), UGameplayStatics::DoesSaveGameExist(Slot, 0));
+		TestNull(TEXT("The old async callback does not restart the reset session"),
+			USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Cancelled->World, Target));
+		TestNotNull(TEXT("An identical request in a separate session does finish"),
+			USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Accepted->World, Target));
+		FSimpleQuestSaveSnapshot Result;
+		TestEqual(TEXT("Capture resumes after all starts finish"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(Accepted->World, Result),
+			EQuestSnapshotCaptureResult::Captured);
+	}, 0.3f));
+	return true;
 }
 
 #endif

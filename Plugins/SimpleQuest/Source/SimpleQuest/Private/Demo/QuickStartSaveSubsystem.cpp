@@ -9,6 +9,7 @@
 #include "QuickStartSaveGame.h"
 #include "SimpleQuestLog.h"
 #include "BlueprintFunctionLibs/SimpleQuestBlueprintLibrary.h"
+#include "Subsystems/QuestStateSubsystem.h"
 
 void UQuickStartSaveSubsystem::ForEachLiveTarget(TFunctionRef<void(UObject&)> Visit)
 {
@@ -27,13 +28,24 @@ void UQuickStartSaveSubsystem::ForEachLiveTarget(TFunctionRef<void(UObject&)> Vi
 
 void UQuickStartSaveSubsystem::RequestSave(const FString& SlotName)
 {
+	if (const auto* State = GetGameInstance()->GetSubsystem<UQuestStateSubsystem>())
+	{
+		SaveForSession(SlotName, State->GetSessionGeneration());
+	}
+}
+
+void UQuickStartSaveSubsystem::SaveForSession(const FString& SlotName, uint64 Generation)
+{
+	const auto* State = GetGameInstance()->GetSubsystem<UQuestStateSubsystem>();
+	if (!State || State->GetSessionGeneration() != Generation) return;
+
 	FSimpleQuestSaveSnapshot Snapshot;
 	const auto Result = USimpleQuestBlueprintLibrary::TryCaptureQuestState(GetGameInstance(), Snapshot);
 	if (Result == EQuestSnapshotCaptureResult::Busy)
 	{
 		// The game instance timer survives a level change. A save requested during a load waits for its graph batch.
 		GetGameInstance()->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this,
-			[this, SlotName] { RequestSave(SlotName); }));
+			[this, SlotName, Generation] { SaveForSession(SlotName, Generation); }));
 		return;
 	}
 	if (Result == EQuestSnapshotCaptureResult::Unavailable)
@@ -60,7 +72,7 @@ void UQuickStartSaveSubsystem::RequestSave(const FString& SlotName)
 		IQuickStartSaveTarget::Execute_CaptureSaveData(&Target, Save);
 	});
 
-	if (UGameplayStatics::SaveGameToSlot(Save, SlotName, 0))
+	if (State->GetSessionGeneration() == Generation && UGameplayStatics::SaveGameToSlot(Save, SlotName, 0))
 	{
 		UE_LOG(LogSimpleQuestActivation, Log, TEXT("RequestSave: wrote slot '%s' from level '%s'."), *SlotName, *Save->LevelName.ToString());
 	}

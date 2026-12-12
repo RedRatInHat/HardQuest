@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "SimpleQuestEditor.h"
+#include "Misc/ITransaction.h"
 #include "AssetTypes/QuestlineGraphAssetTypeActions.h"
 #include "AssetToolsModule.h"
 #include "Modules/ModuleManager.h"
@@ -309,6 +310,7 @@ void FSimpleQuestEditor::StartupModule()
 	AR.OnFilesLoaded().AddRaw(this, &FSimpleQuestEditor::RegisterTagsFromAssetRegistry);
 	AR.OnAssetRemoved().AddRaw(this, &FSimpleQuestEditor::OnAssetRemoved);
 	AssetDuplicateHandle = UQuestlineGraph::OnAuthoredGraphDuplicated.AddStatic(&FQuestGraphEditing::RemapDuplicatedAsset);
+	FEditorDelegates::PostUndoRedo.AddRaw(this, &FSimpleQuestEditor::OnQuestUndoRedo);
 	UPackage::PackageSavedWithContextEvent.AddRaw(this, &FSimpleQuestEditor::OnQuestPackageSaved);
 	if (!AR.IsLoadingAssets())
 	{
@@ -687,6 +689,7 @@ void FSimpleQuestEditor::OnAssetRemoved(const FAssetData& AssetData)
 void FSimpleQuestEditor::ShutdownModule()
 {
 	UQuestlineGraph::OnAuthoredGraphDuplicated.Remove(AssetDuplicateHandle);
+	FEditorDelegates::PostUndoRedo.RemoveAll(this);
 	UPackage::PackageSavedWithContextEvent.RemoveAll(this);
 	FTSTicker::RemoveTicker(SavedCompilationTicker);
 	FEditorDelegates::MapChange.RemoveAll(this);
@@ -848,6 +851,8 @@ void FSimpleQuestEditor::BeginCompileBatch()
 	bBatchHasStaleTags = false;
 	bBatchAddedNewTag = false;
 	BatchStaleNames.Reset();
+	BatchTagRenameSources.Reset();
+	BatchRenameTransaction.Reset();
 	// A previous Save may have queued an older snapshot before this explicit Compile or Apply began.
 	ApplySavedCompilations();
 }
@@ -880,12 +885,75 @@ static void MergeTagRenames(TMap<FName, FName>& Pending, const TMap<FName, FName
 
 bool FSimpleQuestEditor::HasPendingTagRenameSource(FName Tag) const
 {
-	if (PendingRedirectWrites.Contains(Tag)) return true;
+	if (const auto* Pending = PendingRedirectWrites.Find(Tag); Pending && Pending->IsCurrent(Tag)) return true;
 	for (const auto& [Graph, Renames] : UnsavedTagRenames)
 	{
-		if (Graph.IsValid() && Renames.Contains(Tag)) return true;
+		const auto* Asset = Graph.Get();
+		if (Asset && Asset->GetCompiledNodes().Contains(Renames.FindRef(Tag)) && !Asset->GetCompiledNodes().Contains(Tag)) return true;
 	}
 	return false;
+}
+
+bool FSimpleQuestEditor::FPendingTagRename::IsCurrent(FName Source) const
+{
+	const auto* Asset = Graph.Get();
+	if (!Asset || Asset->GetOutermost() == GetTransientPackage() || Asset->GetCompiledNodes().Contains(Source)) return false;
+	const UQuestNodeBase* Current = Asset->GetCompiledNodes().FindRef(Destination);
+	return Current && Current->GetQuestGuid() == PlacementGuid;
+}
+
+void FSimpleQuestEditor::QueueTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames, bool bPartOfCompile)
+{
+	if (GUndo && bPartOfCompile && !Renames.IsEmpty() && !BatchRenameTransaction.IsValid())
+	{
+		// Record the operation before the write. If the file needs a retry, that retry still belongs to this Undo.
+		BatchRenameTransaction = FSimpleQuestEditorUtilities::RecordTagRedirectTransaction(Graph);
+	}
+	const auto Transaction = bPartOfCompile ? BatchRenameTransaction : nullptr;
+	const auto& Nodes = Graph.GetCompiledNodes();
+	for (auto It = PendingRedirectWrites.CreateIterator(); It; ++It)
+	{
+		FPendingTagRename& Pending = It.Value();
+		if (!Pending.Graph.IsValid()) { It.RemoveCurrent(); continue; }
+		if (Pending.Graph.Get() != &Graph) continue;
+		if (const FName* New = Renames.Find(Pending.Destination))
+		{
+			const UQuestNodeBase* Node = Nodes.FindRef(*New);
+			if (!Node || Node->GetQuestGuid() != Pending.PlacementGuid) continue;
+			if (*New == It.Key()) { It.RemoveCurrent(); continue; }
+			Pending.Destination = *New;
+			if (bPartOfCompile)
+			{
+				Pending.Transaction = Transaction;
+				BatchTagRenameSources.Add(It.Key());
+			}
+		}
+	}
+	for (const auto& [Old, New] : Renames)
+	{
+		const UQuestNodeBase* Node = Nodes.FindRef(New);
+		if (Old == New || !Node || !Node->GetQuestGuid().IsValid()) continue;
+		if (const auto* Prior = PendingRedirectWrites.Find(Old); Prior && Prior->Graph.Get() != &Graph && Prior->IsCurrent(Old)) continue;
+		PendingRedirectWrites.Add(Old, {&Graph, Node->GetQuestGuid(), New, Transaction});
+		if (bPartOfCompile) BatchTagRenameSources.Add(Old);
+	}
+}
+
+void FSimpleQuestEditor::OnQuestUndoRedo()
+{
+	if (bBatchActive) return;
+	// Asset exports and the config command may be restored in different record order. Reconcile once UE has finished both.
+	for (TObjectIterator<UQuestlineGraph> It; It; ++It)
+	{
+		const UQuestlineGraph* Graph = *It;
+		if (!Graph->IsAsset() || Graph->GetOutermost() == GetTransientPackage()) continue;
+		const FString Package = Graph->GetOutermost()->GetName();
+		const auto* Published = CompiledTagRegistry.Find(Package);
+		if (!Published || *Published == Graph->GetCompiledQuestTags() || UnpublishedTagsByPackage.Contains(Package)) continue;
+		RegisterCompiledTags(Package, Graph->GetCompiledQuestTags());
+		AccumulateCompiledDisplay(Graph);
+	}
+	FSimpleQuestEditorUtilities::ApplyRestoredTagReferences();
 }
 
 void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames)
@@ -904,7 +972,7 @@ void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const 
 	TMap<FName, FName> GraphRenames;
 	UnsavedTagRenames.RemoveAndCopyValue(&Graph, GraphRenames);
 	MergeTagRenames(GraphRenames, Renames);
-	MergeTagRenames(PendingRedirectWrites, GraphRenames);
+	QueueTagRenames(Graph, GraphRenames, true);
 	TArray<FName> PreviewTags;
 	if (UnpublishedTagsByPackage.RemoveAndCopyValue(Graph.GetOutermost()->GetName(), PreviewTags))
 	{
@@ -932,7 +1000,7 @@ void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* 
 		Published.Tags = Graph->GetCompiledQuestTags();
 		Published.DisplayID = Graph->GetEffectiveID();
 		Published.DisplayRecords = Graph->GetCompiledDisplayRecords();
-		MergeTagRenames(PendingRedirectWrites, It.Value());
+		QueueTagRenames(*Graph, It.Value(), false);
 		It.RemoveCurrent();
 	}
 
@@ -975,12 +1043,6 @@ void FSimpleQuestEditor::EndCompileBatch()
 	bWaitForPackageSave = false;
 	ApplySavedCompilations();
 
-	TMap<FName, FName> ConfirmedRenames;
-	int32 Added = 0;
-	if (!PendingRedirectWrites.IsEmpty() && FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(PendingRedirectWrites, Added))
-	{
-		Swap(ConfirmedRenames, PendingRedirectWrites);
-	}
 	bBatchActive = false;
 
 	WriteCompiledTagsIni();
@@ -1018,17 +1080,42 @@ void FSimpleQuestEditor::EndCompileBatch()
 	bBatchAddedNewTag = false;
 	BatchStaleNames.Reset();
 
-	if (!ConfirmedRenames.IsEmpty())
+	FlushTagRenames();
+}
+
+void FSimpleQuestEditor::FlushTagRenames()
+{
+	TMap<TSharedPtr<FQuestTagRedirectTransaction>, TMap<FName, FName>> Previous;
+	TMap<FName, FName> Current;
+	for (const auto& [Old, Pending] : PendingRedirectWrites)
 	{
-		const int32 UpdatedActors = FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(ConfirmedRenames);
-		FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(ConfirmedRenames);
-		FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedAssets(ConfirmedRenames);
-		FNotificationInfo Info(FText::Format(NSLOCTEXT("SimpleQuestEditor", "SavedTagRenames",
-			"{0} tag(s) renamed. {1} actor(s) updated in loaded levels."), ConfirmedRenames.Num(), UpdatedActors));
-		Info.ExpireDuration = 5.f;
-		Info.bUseSuccessFailIcons = true;
-		FSlateNotificationManager::Get().AddNotification(Info)->SetCompletionState(SNotificationItem::CS_Success);
+		if (!Pending.IsCurrent(Old)) continue;
+		auto& Renames = BatchTagRenameSources.Contains(Old) ? Current : Previous.FindOrAdd(Pending.Transaction);
+		Renames.Add(Old, Pending.Destination);
 	}
+	if (!Previous.IsEmpty())
+	{
+		// Confirmed writes from earlier batches are independent of this editor operation.
+		const TGuardValue<ITransaction*> OutsideCurrentTransaction(GUndo, nullptr);
+		for (const auto& [Transaction, Renames] : Previous) PublishTagRenames(Renames, Transaction, true);
+	}
+	PublishTagRenames(Current, BatchRenameTransaction, false);
+}
+
+void FSimpleQuestEditor::PublishTagRenames(const TMap<FName, FName>& Renames,
+	const TSharedPtr<FQuestTagRedirectTransaction>& Transaction, bool bLate)
+{
+	int32 Added = 0;
+	if (Renames.IsEmpty() || !FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(Renames, Added, Transaction, bLate)) return;
+	for (const auto& [Old, New] : Renames) PendingRedirectWrites.Remove(Old);
+	const int32 UpdatedActors = FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(Renames);
+	FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(Renames);
+	FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedAssets(Renames);
+	FNotificationInfo Info(FText::Format(NSLOCTEXT("SimpleQuestEditor", "SavedTagRenames",
+		"{0} tag(s) renamed. {1} actor(s) updated in loaded levels."), Renames.Num(), UpdatedActors));
+	Info.ExpireDuration = 5.f;
+	Info.bUseSuccessFailIcons = true;
+	FSlateNotificationManager::Get().AddNotification(Info)->SetCompletionState(SNotificationItem::CS_Success);
 }
 
 void FSimpleQuestEditor::CompileAllQuestlineGraphs()

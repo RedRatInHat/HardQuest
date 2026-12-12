@@ -106,7 +106,21 @@ private:
 
 	/** Candidate tags needed by the working editor graph, excluded from the generated INI until save success. */
 	TMap<FString, TArray<FName>> UnpublishedTagsByPackage;
-	TMap<FName, FName> PendingRedirectWrites;
+	struct FPendingTagRename
+	{
+		TWeakObjectPtr<UQuestlineGraph> Graph;
+		FGuid PlacementGuid;
+		FName Destination;
+		TSharedPtr<struct FQuestTagRedirectTransaction> Transaction;
+		bool IsCurrent(FName Source) const;
+	};
+	TMap<FName, FPendingTagRename> PendingRedirectWrites;
+	TSet<FName> BatchTagRenameSources;
+	TSharedPtr<struct FQuestTagRedirectTransaction> BatchRenameTransaction;
+	void QueueTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames, bool bPartOfCompile);
+	void PublishTagRenames(const TMap<FName, FName>& Renames, const TSharedPtr<FQuestTagRedirectTransaction>& Transaction, bool bLate);
+	void FlushTagRenames();
+	void OnQuestUndoRedo();
 	FTSTicker::FDelegateHandle SavedCompilationTicker;
 	void OnQuestPackageSaved(const FString& Filename, UPackage* Package, class FObjectPostSaveContext Context);
 	bool FlushSavedCompilations(float DeltaTime);
