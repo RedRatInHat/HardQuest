@@ -2797,6 +2797,7 @@ constexpr FExample Cases[] =
 	{TEXT("RetryThenUndo"), EIni::Busy},
 	{TEXT("UndoThenRetry"), EIni::Busy, EOpen::Resident, EEdit::UndoFirst},
 	{TEXT("ReadOnlyDuringUndo"), EIni::ReadOnlyUndo},
+	{TEXT("SavedIntermediateUndoAfterRestart"), EIni::ReadOnlyUndo, EOpen::Resident, EEdit::None, ESave::Yes},
 	{TEXT("SavedUndoAfterRestart"), EIni::ReadOnlyUndo, EOpen::Resident, EEdit::None, ESave::Yes},
 	{TEXT("RetryBeforeNextRename"), EIni::Busy, EOpen::Resident, EEdit::RenameAgain},
 	{TEXT("LateLoadedThroughRenameChain"), EIni::Busy, EOpen::AfterChain, EEdit::RenameAgain},
@@ -2811,7 +2812,7 @@ constexpr FExample Cases[] =
 };
 }
 
-static bool ReadRestartFixture(FAutomationTestBase& Check, const FString& SaveRoot, const FString& LocalRoot, const FString& ArchiveDir)
+static bool ReadRestartFixture(FAutomationTestBase& Check, const FString& SaveRoot, const FString& LocalRoot, const FString& ArchiveDir, bool bIntermediate)
 {
 	const FString File = LocalRoot / TEXT("QL_CompileFixture.uasset");
 	const FSoftObjectPath Path(SaveRoot + TEXT("QL_CompileFixture.QL_CompileFixture"));
@@ -2834,7 +2835,7 @@ static bool ReadRestartFixture(FAutomationTestBase& Check, const FString& SaveRo
 	if (!Check.TestTrue(TEXT("The saved graph exported its startup tags"), Names.Num() > 0)) return false;
 	ISimpleQuestEditorModule::Get().RegisterCompiledTags(Asset.PackageName.ToString(), Names);
 	auto& Settings = GetMutableDefault<UGameplayTagsSettings>()->GameplayTagRedirects;
-	TSet<FName> Keys;
+	TArray<FName> Keys;
 	for (const FString& Pair : Sources)
 	{
 		if (!Check.TestTrue(TEXT("The first process left its redirect on disk"), Before.Contains(Pair))) return false;
@@ -2853,12 +2854,16 @@ static bool ReadRestartFixture(FAutomationTestBase& Check, const FString& SaveRo
 	QuestPublication::RecoverUndoWrites();
 	if (!Platform.SetReadOnly(*Ini, false)) return false;
 	Check.TestTrue(TEXT("The original redirect stays on disk until a write succeeds"), FFileHelper::LoadFileToString(After, *Ini) && After == Before);
-	Check.TestFalse(TEXT("The running editor must not keep the stale redirect while retrying"), Settings.ContainsByPredicate(
-		[&Keys](const FGameplayTagRedirect& R) { return Keys.Contains(R.OldTagName); }));
+	const auto* Alias = Settings.FindByPredicate([&](const auto& R) { return R.OldTagName == Keys[0]; });
+	Check.TestTrue(TEXT("Live redirects match the saved graph while the INI is still locked"),
+		(bIntermediate ? Alias && Alias->NewTagName == Keys[1] : !Alias)
+		&& !Settings.ContainsByPredicate([&](const auto& R) { return R.OldTagName == Keys[1]; }));
 	if (!FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()) return false;
-	return Check.TestTrue(TEXT("Recovery used the saved graph and removed its stale redirect in a fresh process"),
-		Path.ResolveObject() && FFileHelper::LoadFileToString(After, *Ini)
-		&& !Sources.ContainsByPredicate([&After](const FString& Pair) { return After.Contains(Pair); }));
+	FString Target;
+	return Check.TestTrue(TEXT("The same projection reaches disk in a fresh process"),
+		Path.ResolveObject() && FFileHelper::LoadFileToString(After, *Ini) && !After.Contains(Sources[1])
+		&& (bIntermediate ? After.Contains(Sources[0]) && FParse::Value(*After.Mid(After.Find(Sources[0])),
+			TEXT("NewTagName="), Target) && FName(*Target) == Keys[1] : !After.Contains(Sources[0])));
 }
 void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
@@ -2900,13 +2905,14 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const bool bCheckReplay = bDirectOwner || bExplicitOrder;
 	const bool bAuthoredBetween = bCheckReplay || bRowMove || bContainerEdit || AuthorEdit == EEdit::Amount;
 	const FString Format = Example->Format;
+	const bool bIntermediate = Scenario == TEXT("SavedIntermediateUndoAfterRestart");
 	const bool bRestart = WriteMode == EIni::ReadOnlyUndo && Example->Save == ESave::Yes;
 	const FString SaveRoot = TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/");
 	const FString LocalRoot = FPaths::ConvertRelativePathToFull(FPaths::DiffDir() / ID) + TEXT("/");
 	FPackageName::RegisterMountPoint(SaveRoot, LocalRoot);
 	ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(SaveRoot, LocalRoot); };
 	const FString ArchiveDir = LocalRoot / TEXT("PendingUndo");
-	if (bProcessProbe && FPaths::DirectoryExists(ArchiveDir)) return ReadRestartFixture(*this, SaveRoot, LocalRoot, ArchiveDir);
+	if (bProcessProbe && FPaths::DirectoryExists(ArchiveDir)) return ReadRestartFixture(*this, SaveRoot, LocalRoot, ArchiveDir, bIntermediate);
 	QuestTestFixtures::FCompileFixture Fixture(*(bRestart ? SaveRoot + TEXT("QL_CompileFixture") : TEXT("/Temp/") + ID));
 	Fixture.Graph->SetQuestlineID(ID);
 	TArray<UQuestlineNode_Step*> Steps;
@@ -3609,23 +3615,26 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	}
 	if (bRestart && !TestTrue(TEXT("Undo the second rename while the file is locked"),
 		GEditor->UndoTransaction() && Step->NodeLabel.EqualTo(Renamed) && TableTag() == New)) return false;
-	TestTrue(TEXT("One Undo restores both the old label and the old table value"),
-		GEditor->UndoTransaction() && Step->NodeLabel.EqualTo(Original) && TableTag() == Old);
-	CheckDestinations(Old);
-	TestTrue(TEXT("The old compiled object still belongs to the asset after Undo"), HasCompiledExport(Old));
-	TestEqual(TEXT("The original name is registered again after Undo"), FGameplayTag::RequestGameplayTag(Old.GetTagName(), false), Old);
-	TestEqual(TEXT("A cold reference agrees with the loaded table immediately after Undo"), ReloadReference(), Old);
-	const auto* Genuine = Table->FindRow<FQuestTagRenameTestRow>(DirectRowName, TEXT("Genuine destination after Undo"));
-	TestTrue(TEXT("Undo preserves an originally genuine destination even when the rename was retried"),
-		Genuine && Genuine->outcome == DirectDestination);
-	if (bLateLoad)
+	if (!bIntermediate)
 	{
-		TestEqual(TEXT("Undo reprojects the source-backed field in the late-loaded table"), ReadLateTag(Late, RowName), Old);
-		TestEqual(TEXT("Undo preserves the genuine destination field in the same package"), ReadLateTag(Late, DirectRowName), DirectDestination);
-		if (bManualEdit) TestEqual(TEXT("Undo preserves the author's earlier unsaved edit"), ReadLateTag(Late, ManualRowName), DirectDestination);
-		if (bSaveLateAsset)
+		TestTrue(TEXT("One Undo restores both the old label and the old table value"),
+			GEditor->UndoTransaction() && Step->NodeLabel.EqualTo(Original) && TableTag() == Old);
+		CheckDestinations(Old);
+		TestTrue(TEXT("The old compiled object still belongs to the asset after Undo"), HasCompiledExport(Old));
+		TestEqual(TEXT("The original name is registered again after Undo"), FGameplayTag::RequestGameplayTag(Old.GetTagName(), false), Old);
+		TestEqual(TEXT("A cold reference agrees with the loaded table immediately after Undo"), ReloadReference(), Old);
+		const auto* Genuine = Table->FindRow<FQuestTagRenameTestRow>(DirectRowName, TEXT("Genuine destination after Undo"));
+		TestTrue(TEXT("Undo preserves an originally genuine destination even when the rename was retried"),
+			Genuine && Genuine->outcome == DirectDestination);
+		if (bLateLoad)
 		{
-			if (!CheckSavedUndo(*Late)) return false;
+			TestEqual(TEXT("Undo reprojects the source-backed field in the late-loaded table"), ReadLateTag(Late, RowName), Old);
+			TestEqual(TEXT("Undo preserves the genuine destination field in the same package"), ReadLateTag(Late, DirectRowName), DirectDestination);
+			if (bManualEdit) TestEqual(TEXT("Undo preserves the author's earlier unsaved edit"), ReadLateTag(Late, ManualRowName), DirectDestination);
+			if (bSaveLateAsset)
+			{
+				if (!CheckSavedUndo(*Late)) return false;
+			}
 		}
 	}
 	if (bUndoFileLocked)
@@ -3656,6 +3665,13 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 			QuestPublication::RecoverUndoWrites();
 			RetryPublication();
 			FString Contents;
+			if (bIntermediate)
+			{
+				FString Target;
+				return TestTrue(TEXT("One Undo must project every historical alias to the saved intermediate name"),
+					FFileHelper::LoadFileToString(Contents, *TagConfig) && !Contents.Contains(NextRedirect) && Contents.Contains(OldRedirect)
+					&& FParse::Value(*Contents.Mid(Contents.Find(OldRedirect)), TEXT("NewTagName="), Target) && Target == New.ToString());
+			}
 			return TestTrue(TEXT("Saving the graph after two Undos preserves both disk repairs"),
 				FFileHelper::LoadFileToString(Contents, *TagConfig) && !Contents.Contains(OldRedirect) && !Contents.Contains(NextRedirect));
 		}

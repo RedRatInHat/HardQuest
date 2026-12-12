@@ -22,7 +22,7 @@ namespace QuestPublication
 		const UQuestlineGraph& Graph, FGuid Placement);
 	void StageUndoWrites(const UQuestlineGraph& Graph);
 	void RecoverUndoWrites();
-	void ResumeUndoWrite(const FRedirectDelta& Delta, const FString& Receipt);
+	void ResumeUndoWrite(const FRedirectDelta& Delta, const FString& Receipt, const FSoftObjectPath& Graph, FGuid Placement);
 	void StageUndoWrite(const UQuestlineGraph& Graph, FName Anchor, const FRedirectDelta& Delta, FString& Receipt);
 
 #if WITH_DEV_AUTOMATION_TESTS

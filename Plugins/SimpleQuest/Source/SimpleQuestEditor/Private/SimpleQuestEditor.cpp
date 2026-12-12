@@ -1104,7 +1104,7 @@ void QuestPublication::RecoverUndoWrites()
 			IFileManager::Get().Delete(*File);
 			continue;
 		}
-		ResumeUndoWrite(Receipt.Repair, File);
+		ResumeUndoWrite(Receipt.Repair, File, Receipt.Graph, Receipt.Placement);
 	}
 	FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo();
 }

@@ -1858,10 +1858,10 @@ void QuestPublication::StageUndoWrites(const UQuestlineGraph& Graph)
 	}
 }
 
-void QuestPublication::ResumeUndoWrite(const FRedirectDelta& Delta, const FString& Receipt)
+void QuestPublication::ResumeUndoWrite(const FRedirectDelta& Delta, const FString& Receipt, const FSoftObjectPath& Graph, FGuid Placement)
 {
 	if (PendingUndoWrites.Contains(Delta.Source)) return;
-	PendingUndoWrites.Add(Delta.Source, {Delta.Expected, Delta.Desired, {}, Receipt});
+	PendingUndoWrites.Add(Delta.Source, {Delta.Expected, Delta.Desired, {Graph, Placement}, Receipt});
 }
 
 bool FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo()
@@ -2201,8 +2201,16 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 
 	if (Transaction)
 	{
+		// Bind the entire publication delta to the placement that caused it. Historical aliases
+		// rewritten to the same destination need the same proof on disk after an interrupted Undo.
+		TMap<FName, FRedirectOwner> Publishers;
+		for (const auto& [Source, Destination] : Renames)
+		{
+			if (const auto* Owner = Transaction->Owners.Find(Source)) Publishers.Add(Destination, *Owner);
+		}
 		for (const auto& [Old, New] : Changes)
 		{
+			if (const auto* Owner = Publishers.Find(New)) Transaction->Owners.FindOrAdd(Old, *Owner);
 			Transaction->Before.FindOrAdd(Old, ExistingRedirects.FindRef(Old));
 			Transaction->After.Add(Old, New);
 		}
