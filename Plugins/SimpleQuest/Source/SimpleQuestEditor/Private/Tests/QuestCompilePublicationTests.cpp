@@ -1677,7 +1677,7 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestDelayedCompletionIdentity, "SimpleQuest.
 	QuestCompilePublicationTests::Flags)
 void FQuestDelayedCompletionIdentity::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("Gate"), TEXT("GateAfterRestore"), TEXT("CaptureInFirstGateReward"), TEXT("Wrapper"), TEXT("WrapperAfterRestore")};
+	Names = Commands = {TEXT("Gate"), TEXT("GateAfterRestore"), TEXT("CaptureInFirstGateReward"), TEXT("EndInFirstGateReward"), TEXT("Wrapper"), TEXT("WrapperAfterRestore")};
 }
 
 bool FQuestDelayedCompletionIdentity::RunTest(const FString& Scenario)
@@ -1686,6 +1686,7 @@ bool FQuestDelayedCompletionIdentity::RunTest(const FString& Scenario)
 	const bool bWrapper = Scenario.StartsWith(TEXT("Wrapper"));
 	const bool bRestore = Scenario.EndsWith(TEXT("AfterRestore"));
 	const bool bCaptureDuringGrant = Scenario == TEXT("CaptureInFirstGateReward");
+	const bool bEndDuringGrant = Scenario == TEXT("EndInFirstGateReward");
 	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + UniqueName()));
 	Fixture.Graph->SetQuestlineID(UniqueName());
 	auto& Root = *Fixture.Graph->QuestlineEdGraph;
@@ -1755,6 +1756,14 @@ bool FQuestDelayedCompletionIdentity::RunTest(const FString& Scenario)
 		USimpleQuestBlueprintLibrary::ActivateQuest(Game.World, StepTag(*Fixture.Graph, StepPath));
 		if (!Complete(Game, *Fixture.Graph, StepPath, Solved)) return false;
 		if (!TestEqual(TEXT("Only the direct wrapper route grants before the fact"), Observer->Grants, bWrapper ? 2 : 0)) return false;
+		if (bEndDuringGrant)
+		{
+			Observer->FirstGrant = [&] { USimpleQuestBlueprintLibrary::EndQuestlineRun(Game.World, Fixture.Graph); };
+			Game.Instance->GetSubsystem<UWorldStateSubsystem>()->AddFact(Solved);
+			return TestEqual(TEXT("Stopping in the first reward cancels the remaining Gate arrival"), Observer->Grants, 1)
+				&& TestEqual(TEXT("The first completed resolution stays in history"),
+					Game.Instance->GetSubsystem<UQuestStateSubsystem>()->GetResolutionCount(Completion), 1);
+		}
 		if (bCaptureDuringGrant)
 		{
 			Observer->FirstGrant = [&]

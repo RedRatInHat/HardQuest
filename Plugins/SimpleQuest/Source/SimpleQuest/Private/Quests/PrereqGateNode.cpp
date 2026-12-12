@@ -9,10 +9,6 @@ void UPrereqGateNode::ActivateInternal(FGameplayTag InContextualTag)
 	// The prereq evaluation + deferral happens in Super::Activate; this method runs when prereqs are confirmed
 	// satisfied (immediately at activation, or after deferred wake-up via the OnPrereq* handlers).
 
-	for (const auto& Attempt : DrainPendingActivations())
-	{
-		TGuardValue<const FQuestObjectiveRuntimeContext*> Context(ExecutingActivation, &Attempt);
-		ForwardActivation();
-	}
+	ForwardPendingActivations();
 }
 

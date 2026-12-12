@@ -2802,7 +2802,8 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestRunStopsDuringFanOut, "SimpleQuest.GraphEditor.EndRunStopsFanOut", QuestGraphEditingTests::Flags)
 void FQuestRunStopsDuringFanOut::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("Completion"), TEXT("Forward")};
+	Names = Commands = {TEXT("Completion"), TEXT("Forward"), TEXT("DuringObjectiveDeactivation"),
+		TEXT("ResetDuringObjectiveDeactivation"), TEXT("RestartDuringObjectiveDeactivation"), TEXT("EndedEvent"), TEXT("ResetFromEndedEvent")};
 }
 
 bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
@@ -2825,7 +2826,13 @@ bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
 	{
 		return Root->GetSchema()->TryCreateConnection(From->FindPin(Output, EGPD_Output), To->FindPin(Input, EGPD_Input));
 	};
+	const bool bRestart = Scenario == TEXT("RestartDuringObjectiveDeactivation");
+	const bool bReset = bRestart || Scenario == TEXT("ResetDuringObjectiveDeactivation") || Scenario == TEXT("ResetFromEndedEvent");
+	const bool bFromEndedEvent = Scenario == TEXT("EndedEvent") || Scenario == TEXT("ResetFromEndedEvent");
+	const bool bEndDuringObjectiveDeactivation = bRestart || Scenario == TEXT("ResetDuringObjectiveDeactivation")
+		|| Scenario == TEXT("DuringObjectiveDeactivation");
 	auto* Source = AddStep(TEXT("FanSource"));
+	if (bEndDuringObjectiveDeactivation) Source->ObjectiveClass = UQuestEditingObjectiveProbe::StaticClass();
 	auto* First = AddStep(TEXT("FanA"));
 	auto* Second = AddStep(TEXT("FanB"));
 	if (!Wire(Entries[0], TEXT("Entered"), Source, TEXT("Activate"))) return false;
@@ -2845,10 +2852,15 @@ bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
 	{
 		TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
 		bool bEnded = false;
-		Observer->FirstStart = [&]
+		const auto EndRun = [&]
 		{
 			bEnded = true;
-			USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
+			if (bReset)
+			{
+				USimpleQuestBlueprintLibrary::ResetQuestState(&World);
+				if (bRestart) USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+			}
+			else USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
 		};
 		const auto Tag = [&](const TCHAR* Name)
 		{
@@ -2856,15 +2868,102 @@ bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
 		};
 		const auto A = Tag(TEXT("FanA"));
 		const auto B = Tag(TEXT("FanB"));
+		const auto SourceTag = Tag(TEXT("FanSource"));
 		auto* Signals = Instance.GetSubsystem<USignalSubsystem>();
-		for (const auto& Channel : {A, B})
-			Signals->SubscribeMessage(Channel, Observer.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+		if (bFromEndedEvent)
+		{
+			Observer->FirstStart = EndRun;
+			Signals->SubscribeMessage(SourceTag, Observer.Get(), &UQuestEditingStartObserver::ObserveEnded, FSignalRoutingDefaults::ExactOnly);
+		}
+		else if (!bEndDuringObjectiveDeactivation)
+		{
+			Observer->FirstStart = EndRun;
+			for (const auto& Channel : {A, B})
+				Signals->SubscribeMessage(Channel, Observer.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+		}
 		USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+		auto* Objective = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, SourceTag);
+		if (bEndDuringObjectiveDeactivation)
+		{
+			auto* Probe = Cast<UQuestEditingObjectiveProbe>(Objective);
+			if (!TestNotNull(TEXT("An active objective with a deactivation hook"), Probe)) return false;
+			Probe->OnCompletedDeactivation = EndRun;
+		}
 		const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
-		if (!CompleteEntrySource(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, Tag(TEXT("FanSource"))), Solved)) return false;
-		const auto& Recorded = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries();
-		return TestTrue(TEXT("The first successor ends the root"), bEnded)
-			&& TestTrue(TEXT("No later successor restarts the ended run"), !Recorded.Contains(A) && !Recorded.Contains(B));
+		if (!CompleteEntrySource(Objective, Solved)) return false;
+		const auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
+		const auto& Recorded = State->GetAllEntries();
+		bool bValid = TestTrue(TEXT("The external callback ends the root"), bEnded);
+		auto* ActiveSource = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, SourceTag);
+		if (bRestart)
+		{
+			bValid &= TestTrue(TEXT("A replacement run retains its own active objective"),
+				ActiveSource && ActiveSource != Objective && !ActiveSource->HasCompleted());
+		}
+		else bValid &= TestNull(TEXT("The ended run has no active source objective"), ActiveSource);
+		bValid &= TestTrue(TEXT("No later successor restarts the ended run"), !Recorded.Contains(A) && !Recorded.Contains(B));
+		if (bFromEndedEvent)
+			bValid &= TestEqual(TEXT("End keeps a prior resolution and Reset clears it"), State->GetResolutionCount(SourceTag), bReset ? 0 : 1);
+		return bValid;
+	});
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestCancelledAtRegistration, "SimpleQuest.GraphEditor.CancelDuringRegistration",
+	QuestGraphEditingTests::Flags)
+
+void FQuestCancelledAtRegistration::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("End"), TEXT("Reset")};
+}
+
+bool FQuestCancelledAtRegistration::RunTest(const FString& Scenario)
+{
+	using namespace QuestGraphEditingTests;
+	FCompileFixture Fixture(*NewPackageName());
+	Fixture.Graph->SetQuestlineID(TEXT("CancelRegistration_") + FGuid::NewGuid().ToString(EGuidFormats::Digits));
+	auto* Root = Fixture.Graph->QuestlineEdGraph.Get();
+	TArray<UQuestlineNode_Entry*> Entries;
+	Root->GetNodesOfClass(Entries);
+	if (Entries.Num() != 1) return false;
+	auto* Step = AddNode<UQuestlineNode_Step>(*Root);
+	Step->NodeLabel = FText::FromString(TEXT("Work"));
+	Step->ObjectiveClass = UCountingQuestObjective::StaticClass();
+	if (!Root->GetSchema()->TryCreateConnection(Entries[0]->FindPin(TEXT("Entered"), EGPD_Output), Step->FindPin(TEXT("Activate"), EGPD_Input)))
+		return false;
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Fixture.Graph)) return false;
+	const auto RootTag = Fixture.Graph->GetIdentityTag();
+	const auto WorkTag = FGameplayTag::RequestGameplayTag(FName(RootTag.ToString() + TEXT(".Work")));
+	return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+	{
+		auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
+		bool bCancelled = false;
+		auto Handle = State->OnAnyRegistryChanged.AddLambda([&]
+		{
+			const auto* Work = State->GetAllKnownQuests().Find(WorkTag);
+			if (bCancelled || !Work || !Work->bHasNodeInstance) return;
+			bCancelled = true;
+			if (Scenario == TEXT("Reset")) USimpleQuestBlueprintLibrary::ResetQuestState(&World);
+			else USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
+		});
+		ON_SCOPE_EXIT { State->OnAnyRegistryChanged.Remove(Handle); };
+
+		TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+		bool bRootStarted = false;
+		Observer->FirstStart = [&] { bRootStarted = true; };
+		auto* Signals = Instance.GetSubsystem<USignalSubsystem>();
+		Signals->SubscribeMessage(RootTag, Observer.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+		USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+		bool bValid = TestTrue(TEXT("The callback cancelled the request during initial registration"), bCancelled);
+		bValid &= TestFalse(TEXT("The cancelled request never published Started"), bRootStarted);
+		bValid &= TestFalse(TEXT("The cancelled request never recorded Entry"), State->GetAllEntries().Contains(WorkTag));
+		bValid &= TestNull(TEXT("The cancelled request never created an objective"),
+			USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, WorkTag));
+
+		USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+		bValid &= TestTrue(TEXT("A later explicit start remains possible"), bRootStarted
+			&& USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, WorkTag) != nullptr);
+		return bValid;
 	});
 }
 

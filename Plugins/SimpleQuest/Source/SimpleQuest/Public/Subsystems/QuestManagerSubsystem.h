@@ -552,7 +552,8 @@ private:
 		TArray<FName> EntryDeactivateTags;
 		TArray<FName> EntryDeactivatedActivateTags;
 		TArray<FName> EntryDeactivatedDeactivateTags;
-		uint64 RunGeneration = 1;
+		static constexpr uint64 InitialRunGeneration = 1;
+		uint64 RunGeneration = InitialRunGeneration;
 		bool bReplay = false;
 	};
 

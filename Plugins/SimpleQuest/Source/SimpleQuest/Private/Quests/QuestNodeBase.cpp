@@ -72,6 +72,20 @@ TArray<FQuestObjectiveRuntimeContext> UQuestNodeBase::DrainPendingActivations()
     return Accepted;
 }
 
+void UQuestNodeBase::ForwardPendingActivations()
+{
+    const UGameInstance* Instance = CachedGameInstance.Get();
+    const auto* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+    UQuestlineGraph* Root = Manager ? Manager->GetRunRoot(*this) : nullptr;
+    const uint64 Run = Manager ? Manager->GetRunGeneration(Root) : 0;
+    for (const auto& Attempt : DrainPendingActivations())
+    {
+        if (Manager && Run != Manager->GetRunGeneration(Root)) return;
+        TGuardValue<const FQuestObjectiveRuntimeContext*> Context(ExecutingActivation, &Attempt);
+        ForwardActivation();
+    }
+}
+
 EPrereqTriState UQuestNodeBase::EvaluateActivationPrerequisites() const
 {
     if (PrerequisiteExpression.IsAlways()) return EPrereqTriState::Satisfied;

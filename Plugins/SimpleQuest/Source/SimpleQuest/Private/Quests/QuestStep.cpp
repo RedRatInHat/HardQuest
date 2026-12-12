@@ -159,8 +159,8 @@ void UQuestStep::EndRun()
 		if (!LiveObjective->HasCompleted())
 		{
 			LiveObjective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Interrupted);
-			UnregisterObjectiveFromQuestStateSubsystem(LiveObjective, GetWorld());
 		}
+		UnregisterObjectiveFromQuestStateSubsystem(LiveObjective, GetWorld());
 		ReleaseLiveObjective();
 	}
 	CompletionContext = FQuestObjectiveTriggerContext{};
@@ -171,27 +171,25 @@ void UQuestStep::EndRun()
 
 void UQuestStep::OnObjectiveComplete(FGameplayTag OutcomeTag, FName PathIdentity)
 {
-	if (LiveObjective)
-	{
-		// Fire the deactivation hook FIRST, before TakeCompletionContext / TakeForwardActivationParams move
-		// data out of the objective, so the subclass override can read CompletionContext / ForwardActivation-
-		// Params if it needs them. The objective is still live (we're inside its OnQuestObjectiveComplete
-		// broadcast).
-		LiveObjective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Completed);
-		UnregisterObjectiveFromQuestStateSubsystem(LiveObjective, GetWorld());
-		CompletionContext = LiveObjective->TakeCompletionContext();
-		CompletionForwardParams = LiveObjective->TakeForwardActivationParams();
+	UQuestObjective* const CompletingObjective = LiveObjective;
+	if (!CompletingObjective) return;
 
-		// *** BINDINGS STAY UP FOR THE REST OF THIS FRAME. *** We are inside the objective's own completion
-		// broadcast and the Blueprint chain that called Complete is still running - unbinding here would silently
-		// orphan whatever it does next (a PublishTriggerSatisfied, a cleanup publish). So the Step keeps listening
-		// and schedules the release for the end of the frame instead: post-completion work is a supported pattern
-		// with a definite end, rather than an objective that lives on until the step happens to be deactivated -
-		// which, for a step that simply completes, never happens. A second completion cannot slip through; the
-		// objective refuses it at the source.
-		ScheduleCompletedObjectiveRelease();
+	const uint64 Run = ObjectiveRunSerial;
+	// The deactivation hook can inspect the completion data before the Step consumes it. It can also end or
+	// replace this run, in which case the old objective has already been released by its owner.
+	CompletingObjective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Completed);
+	if (LiveObjective != CompletingObjective) return;
+
+	UnregisterObjectiveFromQuestStateSubsystem(CompletingObjective, GetWorld());
+	const bool bCurrentRun = Run == ObjectiveRunSerial;
+	if (bCurrentRun)
+	{
+		CompletionContext = CompletingObjective->TakeCompletionContext();
+		CompletionForwardParams = CompletingObjective->TakeForwardActivationParams();
 	}
-	OnNodeCompleted.ExecuteIfBound(this, OutcomeTag, PathIdentity);
+	// Keep bindings through the rest of this frame so Blueprint work after Complete Objective still reaches the Step.
+	ScheduleCompletedObjectiveRelease();
+	if (bCurrentRun) OnNodeCompleted.ExecuteIfBound(this, OutcomeTag, PathIdentity);
 }
 
 void UQuestStep::OnObjectiveProgress(FQuestObjectiveTriggerContext ProgressContext)

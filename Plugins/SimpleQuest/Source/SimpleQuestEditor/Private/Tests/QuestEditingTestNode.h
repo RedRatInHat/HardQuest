@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "Events/QuestEndedEvent.h"
 #include "Events/QuestProgressEvent.h"
 #include "Events/QuestResolutionRecordedEvent.h"
 #include "Events/QuestStartedEvent.h"
@@ -46,6 +47,11 @@ public:
 		RunOnce();
 	}
 
+	void ObserveEnded(FGameplayTag, const FQuestEndedEvent&)
+	{
+		RunOnce();
+	}
+
 	void ObserveResolution(FGameplayTag, const FQuestResolutionRecordedEvent&)
 	{
 		RunOnce();
@@ -65,6 +71,7 @@ class UQuestEditingObjectiveProbe : public UCountingQuestObjective
 	GENERATED_BODY()
 public:
 	static inline int32 Activations = 0;
+	TFunction<void()> OnCompletedDeactivation;
 	bool CompleteByAddingProgress(FGameplayTag Outcome) { return AddProgress({}, Outcome, 1); }
 
 	virtual void OnObjectiveActivated_Implementation(const FQuestObjectiveAuthoredConfig& Authored,
@@ -72,5 +79,15 @@ public:
 	{
 		++Activations;
 		Super::OnObjectiveActivated_Implementation(Authored, Runtime);
+	}
+
+	virtual void OnObjectiveDeactivated_Implementation() override
+	{
+		if (GetDeactivationReason() == EQuestObjectiveDeactivationReason::Completed && OnCompletedDeactivation)
+		{
+			auto Notify = MoveTemp(OnCompletedDeactivation);
+			Notify();
+		}
+		Super::OnObjectiveDeactivated_Implementation();
 	}
 };

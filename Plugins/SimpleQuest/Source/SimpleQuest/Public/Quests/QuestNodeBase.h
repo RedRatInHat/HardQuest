@@ -392,6 +392,7 @@ protected:
     TArray<FQuestObjectiveRuntimeContext> PendingActivations;
     virtual bool QueuesActivations() const { return false; }
     TArray<FQuestObjectiveRuntimeContext> DrainPendingActivations();
+    void ForwardPendingActivations();
 
     /** Snapshot for a synchronous activation. Nested signal delivery can replace the pending request. */
     const FQuestObjectiveRuntimeContext* ExecutingActivation = nullptr;

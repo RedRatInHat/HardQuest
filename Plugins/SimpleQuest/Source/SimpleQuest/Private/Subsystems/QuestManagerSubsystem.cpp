@@ -1223,6 +1223,7 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
 {
     if (!Graph) return;
     const TGuardValue<bool> Updating(bAdvancingQuestState, true);
+    const uint64 Session = GetSessionGeneration();
 
     // Resolve the questline's own identity tag up front - used by the idempotency gate here and the asset-level lifecycle
     // publish further down. *** THE GATE BELOW FAILS OPEN ON AN INVALID TAG, *** so this has to be the identity the
@@ -1291,7 +1292,7 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
     {
         const uint64 Generation = GetRunGeneration(Graph);
         ResetQuestRunState(QuestlineTag);
-        if (Generation != GetRunGeneration(Graph)) return;
+        if (Generation != GetRunGeneration(Graph) || Session != GetSessionGeneration()) return;
         UE_LOG(LogSimpleQuestActivation, Verbose,
             TEXT("[Resettable] ActivateQuestlineGraph: '%s' replaying - cleared run-state mirrors on the asset identity."),
             *Graph->GetName());
@@ -1300,15 +1301,18 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
     ActivatingGraphPaths.Add(GraphPath);
     ON_SCOPE_EXIT { ActivatingGraphPaths.Remove(GraphPath); };
 
-    RegisterQuestlineGraph(Graph);
-    const FQuestlineRegistration* Registration = RegisteredQuestlines.Find(Graph);
-    if (!Registration) return;
-    const TArray<FName> EntryTags = Registration->EntryTags;
-    const TArray<FName> EntryDeactivateTags = Registration->EntryDeactivateTags;
-    const auto IsCurrentRun = [this, Graph, Generation = Registration->RunGeneration]
+    // Registration can call author code synchronously. Capture the expected generation before it does.
+    const uint64 ExistingRun = GetRunGeneration(Graph);
+    const uint64 Run = ExistingRun ? ExistingRun : FQuestlineRegistration::InitialRunGeneration;
+    const auto IsCurrentRun = [this, Graph, Run, Session]
     {
-        return Generation == GetRunGeneration(Graph);
+        return Run == GetRunGeneration(Graph) && Session == GetSessionGeneration();
     };
+    RegisterQuestlineGraph(Graph);
+    if (!IsCurrentRun()) return;
+    const FQuestlineRegistration& Registration = RegisteredQuestlines.FindChecked(Graph);
+    const TArray<FName> EntryTags = Registration.EntryTags;
+    const TArray<FName> EntryDeactivateTags = Registration.EntryDeactivateTags;
 
     // Asset-level activation publish on the questline's own tag channel. Symmetric with PublishGraphResolutions's
     // close-out publish. Payload carries the questline's identity + forwards Instigator / CustomData from the caller's
