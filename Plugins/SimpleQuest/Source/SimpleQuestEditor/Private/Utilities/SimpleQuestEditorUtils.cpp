@@ -1851,10 +1851,11 @@ bool FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()
 	FTagRedirectConfig Config;
 	if (!Config.Read()) return false;
 	TMap<FName, FName> Updates;
-	TMap<FName, FName> ExternalChanges;
+	TMap<FName, FName> Projection;
 	for (auto It = PendingUndoWrites.CreateIterator(); It; ++It)
 	{
 		const FName Current = Config.Redirects.FindRef(It.Key());
+		Projection.Add(It.Key(), It.Value().Desired);
 		if (Current == It.Value().Desired)
 		{
 			It.Value().DiscardReceipt();
@@ -1868,18 +1869,28 @@ bool FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()
 		{
 			UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("Cannot restore redirect '%s': it changed on disk while waiting for a write."),
 				*It.Key().ToString());
-			ExternalChanges.Add(It.Key(), Current);
+			Projection.Add(It.Key(), Current);
 			It.Value().DiscardReceipt();
 			It.RemoveCurrent();
 		}
 	}
-	FTagRedirectConfig::RefreshSettings(ExternalChanges);
-	if (!Config.WriteDisk(Updates)) return false;
-	for (const auto& Write : PendingUndoWrites) Write.Value.DiscardReceipt();
-	PendingUndoWrites.Reset();
-	// A recovered write may be the first edit in a new editor session.
-	FTagRedirectConfig::RefreshSettings(Updates);
-	return true;
+	// The saved graph already owns these edits. A locked config delays persistence, not
+	// the live projection. A third-party change wins on both sides. Finish updating the
+	// queue before refreshing the tag tree, which can invoke arbitrary editor listeners.
+	const bool bWritten = Config.WriteDisk(Updates);
+	if (bWritten)
+	{
+		for (const auto& Write : PendingUndoWrites) Write.Value.DiscardReceipt();
+		PendingUndoWrites.Reset();
+	}
+	const auto& Live = GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects;
+	for (auto It = Projection.CreateIterator(); It; ++It)
+	{
+		const auto* Existing = Live.FindByPredicate([Key = It.Key()](const FGameplayTagRedirect& R) { return R.OldTagName == Key; });
+		if ((Existing ? Existing->NewTagName : NAME_None) == It.Value()) It.RemoveCurrent();
+	}
+	FTagRedirectConfig::RefreshSettings(Projection);
+	return bWritten;
 }
 
 bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName, FName>& Renames, FString& OutError)

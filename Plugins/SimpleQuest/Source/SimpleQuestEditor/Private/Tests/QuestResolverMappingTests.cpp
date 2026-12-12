@@ -5,6 +5,7 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Utilities/QuestPublicationFiles.h"
+#include "GameplayTagsSettings.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "Components/QuestGiverComponent.h"
 #include "Components/QuestObserverComponent.h"
@@ -25,6 +26,9 @@
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
+#include "HAL/PlatformFileManager.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
@@ -1247,9 +1251,11 @@ namespace
 	// A real questline graph, in the transient package — the same four steps the asset factory performs. Cheap enough that
 	// the mutating half of in-place can be unit-tested rather than only exercised by hand against a disposable asset, which
 	// matters most for the operations that DESTROY.
-	UQuestlineGraph* MakeTransientQuestlineGraph()
+	UQuestlineGraph* MakeTestQuestlineGraph(UPackage* Package = nullptr)
 	{
-		UQuestlineGraph* Graph = NewObject<UQuestlineGraph>(GetTransientPackage());
+		UQuestlineGraph* Graph = Package
+			? NewObject<UQuestlineGraph>(Package, TEXT("QL_Shape"), RF_Public | RF_Standalone | RF_Transactional)
+			: NewObject<UQuestlineGraph>(GetTransientPackage());
 		Graph->QuestlineEdGraph = NewObject<UEdGraph>(Graph, NAME_None, RF_Transactional);
 		Graph->QuestlineEdGraph->Schema = UQuestlineGraphSchema::StaticClass();
 		Graph->QuestlineEdGraph->GetSchema()->CreateDefaultNodesForGraph(*Graph->QuestlineEdGraph);
@@ -1262,7 +1268,7 @@ bool FQuestResolver_ApplyRefusesUntrustworthyPlan::RunTest(const FString& Parame
 {
 	// A refusal or a contested key says the planner could not describe the source — not that one row is unusual. Applying
 	// the parts it DID describe would be acting on a description already known to be incomplete, so apply declines wholesale.
-	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
 	TestNotNull(TEXT("Transient questline graph built"), Graph->QuestlineEdGraph.Get());
 
 	FQuestInPlacePlan Plan;
@@ -1285,7 +1291,7 @@ bool FQuestResolver_ApplyCreatesDeclaredNodes::RunTest(const FString& Parameters
 	// actually put a node in the graph, at the level the row names, with its properties restored — and then the same source
 	// planned again must have nothing left to create. That last part is the fixpoint, and it is what distinguishes "a node
 	// was spawned" from "a node was spawned that the planner still does not recognise as the row's node".
-	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
 	const int32 NodesBefore = Graph->QuestlineEdGraph->Nodes.Num();
 
 	FQuestDataBundle Bundle;
@@ -1317,7 +1323,7 @@ bool FQuestResolver_ApplyWiresDeclaredEdges::RunTest(const FString& Parameters)
 	// Wiring is the relationship half of a questline, and until now apply could build every node a source declared and leave
 	// them all disconnected. The fixpoint is the real assertion: after applying, the same source must report no wiring delta,
 	// which means the link that was made is the link the comparison recognises — not merely that MakeLinkTo was called.
-	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
 	const UQuestlineNodeBase* Entry = nullptr;
 	for (UEdGraphNode* N : Graph->QuestlineEdGraph->Nodes) { if ((Entry = Cast<UQuestlineNodeBase>(N)) != nullptr) break; }
 	TestNotNull(TEXT("The schema's default entry node is present"), Entry);
@@ -1365,7 +1371,7 @@ void FQuestResolver_RejectsUnsafeGraphApply::GetTests(TArray<FString>& Names, TA
 
 bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
 {
-	auto* Graph = MakeTransientQuestlineGraph();
+	auto* Graph = MakeTestQuestlineGraph();
 	auto* Root = Graph->QuestlineEdGraph.Get();
 	const auto Place = [](UEdGraph* Level, UQuestlineNodeBase* Node)
 	{
@@ -1485,7 +1491,7 @@ bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyImplicitRoot, "SimpleQuest.Resolver.Apply.ImplicitRootKeepsUnmentionedRows", TestFlags)
 bool FQuestResolver_ApplyImplicitRoot::RunTest(const FString&)
 {
-	auto* Graph = MakeTransientQuestlineGraph();
+	auto* Graph = MakeTestQuestlineGraph();
 	auto* Root = Graph->QuestlineEdGraph.Get();
 	auto* Unmentioned = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
 	Root->AddNode(Unmentioned);
@@ -1501,7 +1507,7 @@ bool FQuestResolver_ApplyImplicitRoot::RunTest(const FString&)
 	Options.bDeleteOrphanedNodes = true;
 	FQuestApplyResult Result;
 	ApplyQuestPlan(*Graph, Plan, Bundle, Rows, Result, Options);
-	auto* Fresh = MakeTransientQuestlineGraph();
+	auto* Fresh = MakeTestQuestlineGraph();
 	TMap<FString, UEdGraphNode*> Nodes;
 	TSet<FString> Used;
 	TArray<FString> Warnings;
@@ -1513,6 +1519,24 @@ bool FQuestResolver_ApplyImplicitRoot::RunTest(const FString&)
 		&& TestTrue(TEXT("An implicit root never claims an unrelated row for deletion"), Root->Nodes.Contains(Unmentioned));
 }
 
+namespace QuestTestFixtures
+{
+// Load the actual saved package under a temporary identity. The live object must never satisfy this check.
+template<class T>
+static const T* ReadBack(const T& Source)
+{
+	const FString PackageName = Source.GetPackage()->GetName();
+	UPackage* Copy = CreatePackage(*(TEXT("/Temp/QuestCheck_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+	Copy->SetPackageFlags(PKG_ForDiffing);
+	FLinkerInstancingContext Instancing;
+	Instancing.AddPackageMapping(Source.GetPackage()->GetFName(), Copy->GetFName());
+	if (!LoadPackage(Copy, *PackageName, LOAD_None, nullptr, &Instancing)) return nullptr;
+	const auto* Saved = FindObjectFast<T>(Copy, Source.GetFName());
+	ResetLoaders(Copy);
+	return Saved;
+}
+}
+
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_ConditionShape, "SimpleQuest.Resolver.Apply.ConditionShape", TestFlags)
 void FQuestResolver_ConditionShape::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
@@ -1520,7 +1544,21 @@ void FQuestResolver_ConditionShape::GetTests(TArray<FString>& Names, TArray<FStr
 }
 bool FQuestResolver_ConditionShape::RunTest(const FString& Kind)
 {
-	auto* Graph = MakeTransientQuestlineGraph();
+	const FString ID = TEXT("ConditionShape_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	const FString Mount = TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/");
+	const FString Directory = FPaths::ConvertRelativePathToFull(FPaths::DiffDir() / ID) + TEXT("/");
+	FPackageName::RegisterMountPoint(Mount, Directory);
+	ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(Mount, Directory); };
+	const FString File = Directory / TEXT("QL_Shape.uasset");
+	auto* Graph = MakeTestQuestlineGraph(CreatePackage(*(Mount + TEXT("QL_Shape"))));
+	Graph->SetQuestlineID(ID);
+	ON_SCOPE_EXIT
+	{
+		ResetLoaders(Graph->GetPackage());
+		FAssetRegistryModule::PackageDeleted(Graph->GetPackage());
+		IFileManager::Get().Delete(*File);
+		IFileManager::Get().DeleteDirectory(*Directory);
+	};
 	FQuestDataBundle Bundle;
 	auto& Content = Bundle.TablesByType.Add(TEXT("content"));
 	const FString Type = TEXT("QuestlineNode_Prerequisite") + Kind;
@@ -1547,16 +1585,27 @@ bool FQuestResolver_ConditionShape::RunTest(const FString& Kind)
 	Content.Rows[0].Cells.Add(TEXT("ConditionPinCount"), FQuestDataValue::MakeNumber(TEXT("3")));
 	Bundle.Edges.Add({TEXT("c"), TEXT("feeds-prereq"), TEXT("join")});
 	if (!Apply(1)) return false;
-	auto* Found = Graph->QuestlineEdGraph->Nodes.FindByPredicate([&](const UEdGraphNode* Node) { return Node->GetClass()->GetName() == Type; });
-	if (!Found) return false;
-	const auto Wired = [&]
+	const auto JoinNode = [&Type](const UQuestlineGraph* Asset) -> UEdGraphNode*
 	{
-		const auto* Pin = (*Found)->FindPin(TEXT("Condition_2"));
+		if (!Asset || !Asset->QuestlineEdGraph) return nullptr;
+		for (UEdGraphNode* Node : Asset->QuestlineEdGraph->Nodes)
+			if (Node && Node->GetClass()->GetName() == Type) return Node;
+		return nullptr;
+	};
+	const auto Wired = [](const UEdGraphNode* Node)
+	{
+		const auto* Pin = Node ? Node->FindPin(TEXT("Condition_2")) : nullptr;
 		return Pin && Pin->LinkedTo.Num() == 1 && Pin->LinkedTo[0]->LinkedTo.Contains(Pin);
 	};
-	if (!TestTrue(TEXT("An existing combinator acquired a wired third input"), Wired())) return false;
-	(*Found)->ReconstructNode();
-	return TestTrue(TEXT("Reconstructing the authored shape retains its wire"), Wired()) && Apply(0);
+	auto* Found = JoinNode(Graph);
+	if (!TestTrue(TEXT("An existing combinator acquired a wired third input"), Wired(Found))) return false;
+	Found->ReconstructNode();
+	if (!TestTrue(TEXT("Reconstructing the authored shape retains its wire"), Wired(Found)) || !Apply(0)) return false;
+	FSavePackageArgs Args;
+	Args.TopLevelFlags = RF_Public | RF_Standalone;
+	if (!IFileManager::Get().MakeDirectory(*Directory, true) || !UPackage::SavePackage(Graph->GetPackage(), Graph, *File, Args)) return false;
+	const auto* Copy = QuestTestFixtures::ReadBack(*Graph);
+	return TestTrue(TEXT("The third input is wired on a new load from disk"), Copy && Copy != Graph && Wired(JoinNode(Copy)));
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_CompileRetry, "SimpleQuest.Resolver.Apply.CompileRetry", TestFlags)
@@ -2338,19 +2387,39 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 
 namespace QuestRenameUndo
 {
-// Load the actual saved package under a temporary identity. The live object must never satisfy this check.
-static const UDataTable* ReadBack(const UDataTable& Source)
+// Prepare from the authored graph, then apply only the reviewed data. Tests may change disk
+// availability between these calls without changing the edit itself.
+struct FReviewedRename
 {
-	const FString PackageName = Source.GetPackage()->GetName();
-	UPackage* Copy = CreatePackage(*(TEXT("/Temp/RenameCheck_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
-	Copy->SetPackageFlags(PKG_ForDiffing);
-	FLinkerInstancingContext Instancing;
-	Instancing.AddPackageMapping(Source.GetPackage()->GetFName(), Copy->GetFName());
-	if (!LoadPackage(Copy, *PackageName, LOAD_None, nullptr, &Instancing)) return nullptr;
-	const auto* Table = FindObjectFast<UDataTable>(Copy, Source.GetFName());
-	ResetLoaders(Copy);
-	return Table;
-}
+	UQuestlineGraph& Graph;
+	FString Format;
+	TMap<FString, FString> Files;
+	FQuestInPlacePlan Plan;
+	FString Error;
+
+	FReviewedRename(UQuestlineGraph& InGraph, const FString& InFormat) : Graph(InGraph), Format(InFormat) {}
+
+	bool Prepare(UQuestlineNode_Step& Step, const FText& Label, UQuestlineNode_Step* Other = nullptr)
+	{
+		auto& Module = ISimpleQuestEditorModule::Get();
+		TArray<FString> Warnings;
+		{
+			const TGuardValue<FText> Proposed(Step.NodeLabel, Label);
+			const FText Original = Other ? Other->NodeLabel : FText::GetEmpty();
+			if (Other) Other->NodeLabel = INVTEXT("SecondRenamed");
+			ON_SCOPE_EXIT { if (Other) Other->NodeLabel = Original; };
+			if (!Module.ExportQuestline(&Graph, Format, nullptr, Files, Warnings, Error)) return false;
+		}
+		return Module.PlanInPlaceImport(Files, Format, &Graph, nullptr, false, Plan, Error);
+	}
+
+	bool Apply()
+	{
+		const FScopedTransaction Transaction(INVTEXT("Apply the reviewed quest rename"));
+		FQuestInPlacePlan Applied;
+		return ISimpleQuestEditorModule::Get().ApplyInPlaceImport(Files, Format, &Graph, nullptr, false, false, Plan, Applied, Error);
+	}
+};
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRedirectTerminal, "SimpleQuest.Resolver.Apply.RedirectTerminal", TestFlags)
@@ -2364,6 +2433,7 @@ bool FQuestRedirectTerminal::RunTest(const FString&)
 	if (!FFileHelper::SaveStringToFile(Chain, *Ini)) return false;
 	int32 Added = 0;
 	const FName A(TEXT("Quest.A")), B(TEXT("Quest.B")), C(TEXT("Quest.C"));
+	AddExpectedMessagePlain(TEXT("already redirects to"), EAutomationExpectedMessageFlags::Contains, 1);
 	TestFalse(TEXT("An intermediate hop does not confirm the requested endpoint"),
 		FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects({{A,B}}, Added));
 	TestTrue(TEXT("The terminal endpoint is idempotent"),
@@ -2505,19 +2575,10 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 	auto& Module = ISimpleQuestEditorModule::Get();
 	const auto Rename = [&](UQuestlineGraph& Graph, UQuestlineNode_Step& Step, const TCHAR* Label)
 	{
-		TMap<FString, FString> Files;
-		TArray<FString> Warnings;
-		FString Error;
-		const FText Original = Step.NodeLabel;
-		Step.NodeLabel = FText::FromString(Label);
-		const bool bExported = Module.ExportQuestline(&Graph, Format, nullptr, Files, Warnings, Error);
-		Step.NodeLabel = Original;
-		FQuestInPlacePlan Reviewed, Applied;
-		if (!bExported || !Module.PlanInPlaceImport(Files, Format, &Graph, nullptr, false, Reviewed, Error))
-			return TestTrue(*Error, false);
-		const FScopedTransaction Apply(INVTEXT("Apply the planned quest rename"));
-		return TestTrue(TEXT("The public Apply succeeds"), Module.ApplyInPlaceImport(Files, Format, &Graph, nullptr,
-			false, false, Reviewed, Applied, Error));
+		QuestRenameUndo::FReviewedRename Edit(Graph, Format);
+		if (Edit.Prepare(Step, FText::FromString(Label)) && Edit.Apply()) return true;
+		AddError(Edit.Error);
+		return false;
 	};
 
 	TOptional<FScopedTransaction> Group;
@@ -2588,7 +2649,7 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 	if (!TestTrue(TEXT("One Undo restores both graphs, their publications and the table for the grouped changes"),
 		GEditor->UndoTransaction() && Verify(A1, A2, ExpectedOriginal, A2, B1))) return false;
 	if (!TestTrue(TEXT("Save the restored consumer"), SaveTable(*Table))) return false;
-	const auto* Reread = QuestRenameUndo::ReadBack(*Table);
+	const auto* Reread = QuestTestFixtures::ReadBack(*Table);
 	TestTrue(TEXT("A separate package load sees the restored source and the genuine destination"),
 		Reread && ReadRow(*Reread, FirstRow) == ExpectedOriginal && (bChain || ReadRow(*Reread, SecondRow) == A2)
 		&& ReadRow(*Reread, DirectRow) == B1);
@@ -2657,6 +2718,48 @@ constexpr FExample Cases[] =
 };
 }
 
+static bool ReadRestartFixture(FAutomationTestBase& Check, const FString& SaveRoot, const FString& LocalRoot, const FString& ArchiveDir)
+{
+	const FString File = LocalRoot / TEXT("QL_CompileFixture.uasset");
+	const FSoftObjectPath Path(SaveRoot + TEXT("QL_CompileFixture.QL_CompileFixture"));
+	if (!Check.TestNull(TEXT("No previous module instance can supply this graph"), Path.ResolveObject())) return false;
+	auto& Files = IFileManager::Get();
+	const FString Ini = QuestPublication::ConfigDir() / TEXT("DefaultGameplayTags.ini");
+	if (Files.Copy(*Ini, *(ArchiveDir / TEXT("Tags.ini"))) != COPY_OK
+		|| !FPlatformFileManager::Get().GetPlatformFile().CopyDirectoryTree(*QuestPublication::RedirectDirectory(), *(ArchiveDir / TEXT("Redirects")), true)) return false;
+	FAssetRegistryModule::GetRegistry().ScanFilesSynchronous({File}, true);
+	FString Before, After, Pair;
+	if (!FFileHelper::LoadFileToString(Before, *Ini) || !FFileHelper::LoadFileToString(Pair, *(ArchiveDir / TEXT("Source.txt")))
+		|| !Check.TestTrue(TEXT("The first process left its redirect on disk"), Before.Contains(Pair))) return false;
+	// Recreate the normal startup inputs for this isolated mount, including the stale INI.
+	const auto Asset = FAssetRegistryModule::GetRegistry().GetAssetByObjectPath(Path);
+	TArray<FString> Compiled;
+	Asset.GetTagValueRef<FString>(TEXT("CompiledQuestTags")).ParseIntoArray(Compiled, TEXT("|"), true);
+	TArray<FName> Names;
+	for (const FString& Name : Compiled) Names.Add(FName(*Name));
+	if (!Check.TestTrue(TEXT("The saved graph exported its startup tags"), Names.Num() > 0)) return false;
+	ISimpleQuestEditorModule::Get().RegisterCompiledTags(Asset.PackageName.ToString(), Names);
+	auto& Settings = GetMutableDefault<UGameplayTagsSettings>()->GameplayTagRedirects;
+	FString OldName, NewName;
+	const FString Entry = Before.Mid(Before.Find(Pair));
+	if (!FParse::Value(*Entry, TEXT("OldTagName="), OldName) || !FParse::Value(*Entry, TEXT("NewTagName="), NewName)) return false;
+	auto& Stale = Settings.AddDefaulted_GetRef();
+	const FName Key(*OldName);
+	Stale.OldTagName = Key;
+	Stale.NewTagName = FName(*NewName);
+	UGameplayTagsManager::Get().EditorRefreshGameplayTagTree();
+	auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
+	if (!Platform.SetReadOnly(*Ini, true)) return false;
+	Check.AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, 1);
+	QuestPublication::RecoverUndoWrites();
+	if (!Platform.SetReadOnly(*Ini, false)) return false;
+	Check.TestTrue(TEXT("The original redirect stays on disk until a write succeeds"), FFileHelper::LoadFileToString(After, *Ini) && After == Before);
+	Check.TestFalse(TEXT("The running editor must not keep the stale redirect while retrying"), Settings.ContainsByPredicate(
+		[Key](const FGameplayTagRedirect& R) { return R.OldTagName == Key; }));
+	if (!FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()) return false;
+	return Check.TestTrue(TEXT("Recovery used the saved graph and removed its stale redirect in a fresh process"),
+		Path.ResolveObject() && FFileHelper::LoadFileToString(After, *Ini) && !After.Contains(Pair));
+}
 void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
 	for (const auto& Test : QuestRenameUndo::Cases) Commands.Add(Test.Name);
@@ -2671,7 +2774,13 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const EIni WriteMode = Example->Ini;
 	const EOpen Open = Example->Open;
 	const EEdit AuthorEdit = Example->Edit;
-	const FString ID = TEXT("TagRenameUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	// Supply the same fresh GUID to a writer and then to a separate editor via -QuestUndoRestart=<guid>.
+	FGuid Probe;
+	FString ProbeArg;
+	const bool bProcessProbe = WriteMode == EIni::ReadOnlyUndo && Example->Save == ESave::Yes
+		&& FParse::Value(FCommandLine::Get(), TEXT("QuestUndoRestart="), ProbeArg)
+		&& FGuid::Parse(ProbeArg, Probe) && Probe.IsValid();
+	const FString ID = TEXT("TagRenameUndo_") + (bProcessProbe ? Probe : FGuid::NewGuid()).ToString(EGuidFormats::Digits);
 	const bool bContainerEdit = AuthorEdit == EEdit::Container;
 	const bool bRowMove = AuthorEdit == EEdit::RowName;
 	const bool bPartialIni = WriteMode == EIni::Partial;
@@ -2694,8 +2803,10 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const bool bRestart = WriteMode == EIni::ReadOnlyUndo && Example->Save == ESave::Yes;
 	const FString SaveRoot = TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/");
 	const FString LocalRoot = FPaths::ConvertRelativePathToFull(FPaths::DiffDir() / ID) + TEXT("/");
-	if (bRestart) FPackageName::RegisterMountPoint(SaveRoot, LocalRoot);
-	ON_SCOPE_EXIT { if (bRestart) FPackageName::UnRegisterMountPoint(SaveRoot, LocalRoot); };
+	FPackageName::RegisterMountPoint(SaveRoot, LocalRoot);
+	ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(SaveRoot, LocalRoot); };
+	const FString ArchiveDir = LocalRoot / TEXT("PendingUndo");
+	if (bProcessProbe && FPaths::DirectoryExists(ArchiveDir)) return ReadRestartFixture(*this, SaveRoot, LocalRoot, ArchiveDir);
 	QuestTestFixtures::FCompileFixture Fixture(*(bRestart ? SaveRoot + TEXT("QL_CompileFixture") : TEXT("/Temp/") + ID));
 	Fixture.Graph->SetQuestlineID(ID);
 	TArray<UQuestlineNode_Step*> Steps;
@@ -2729,11 +2840,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		return Tag;
 	};
 
-	const FString TableMount = TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/");
-	const FString TableDirectory = FPaths::ConvertRelativePathToFull(FPaths::DiffDir() / ID) + TEXT("/");
-	if (bAuthoredBetween) FPackageName::RegisterMountPoint(TableMount, TableDirectory);
-	ON_SCOPE_EXIT { if (bAuthoredBetween) FPackageName::UnRegisterMountPoint(TableMount, TableDirectory); };
-	const FString TableName = bAuthoredBetween ? TableMount + TEXT("DT_Reference") : TEXT("/Temp/") + ID + TEXT("_Table");
+	const FString TableName = bAuthoredBetween ? SaveRoot + TEXT("DT_Reference") : TEXT("/Temp/") + ID + TEXT("_Table");
 	UPackage* TablePackage = CreatePackage(*TableName);
 	auto* Table = NewObject<UDataTable>(TablePackage, TEXT("DT_Reference"), RF_Public | RF_Standalone | RF_Transactional);
 	Table->RowStruct = FQuestTagRenameTestRow::StaticStruct();
@@ -2771,7 +2878,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const bool bSaveLateAsset = Open != EOpen::Resident && Example->Save == ESave::Yes;
 	const bool bSaveBetweenRenames = Open == EOpen::BetweenRenames;
 	const bool bLateLoad = Open != EOpen::Resident;
-	const FString LatePackageName = TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/DT_LateReference");
+	const FString LatePackageName = SaveRoot + TEXT("DT_LateReference");
 	const FString LateFilename = FPackageName::LongPackageNameToFilename(LatePackageName, FPackageName::GetAssetPackageExtension());
 	const FSoftObjectPath LatePath(LatePackageName + TEXT(".DT_LateReference"));
 	FGameplayTag DirectDestination;
@@ -2789,8 +2896,13 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const auto CheckSavedUndo = [&](UDataTable& Late)
 	{
 		if (!TestTrue(TEXT("The restored references can be saved"), (bManualOnly || Late.GetPackage()->IsDirty()) && SaveLate(Late))) return false;
-		const auto* Restored = ReadBack(Late);
-		const bool bRegularRowsIntact = bManualOnly || (ReadLateTag(Restored, RowName) == Old && ReadLateTag(Restored, DirectRowName) == DirectDestination);
+		const auto* Restored = QuestTestFixtures::ReadBack(Late);
+		const auto AllFieldsMatch = [Restored](FName Key, FGameplayTag Expected)
+		{
+			const auto* Saved = Restored ? Restored->FindRow<FQuestTagRenameTestRow>(Key, TEXT("Reopened consumer")) : nullptr;
+			return Saved && Saved->outcome == Expected && Saved->Destinations[0] == Expected && Saved->Destinations[1] == Expected;
+		};
+		const bool bRegularRowsIntact = bManualOnly || (AllFieldsMatch(RowName, Old) && AllFieldsMatch(DirectRowName, DirectDestination));
 		const bool bRestored = TestTrue(TEXT("The separately loaded package preserves the expected references"),
 			bRegularRowsIntact && (!bManualEdit || ReadLateTag(Restored, ManualRowName) == DirectDestination));
 
@@ -2841,14 +2953,14 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	{
 		const FString Filename = FPackageName::LongPackageNameToFilename(TableName, FPackageName::GetAssetPackageExtension());
 		if (!TestTrue(TEXT("The late retry fixture writes only under Saved/Diff"),
-			FPaths::IsUnderDirectory(FPaths::ConvertRelativePathToFull(Filename), TableDirectory))) return false;
+			FPaths::IsUnderDirectory(FPaths::ConvertRelativePathToFull(Filename), LocalRoot))) return false;
 		FSavePackageArgs Args;
 		Args.TopLevelFlags = RF_Public | RF_Standalone;
 		return UPackage::SavePackage(TablePackage, Table, *Filename, Args);
 	};
 	if (bAuthoredBetween)
 	{
-		IFileManager::Get().MakeDirectory(*TableDirectory, true);
+		IFileManager::Get().MakeDirectory(*LocalRoot, true);
 		FAssetRegistryModule::AssetCreated(Table);
 		if (!TestTrue(TEXT("Save the resident consumer before Apply"), SaveResidentTable())) return false;
 	}
@@ -2883,11 +2995,8 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		}
 		if (bManualEdit) Late->AddRow(ManualRowName, Row);
 		FAssetRegistryModule::AssetCreated(Late);
-		FSavePackageArgs Args;
-		Args.TopLevelFlags = RF_Public | RF_Standalone;
 		IFileManager::Get().MakeDirectory(*FPaths::GetPath(LateFilename), true);
-		if (!TestTrue(TEXT("Save the late consumer with its original references"),
-			UPackage::SavePackage(Package, Late, *LateFilename, Args))) return false;
+		if (!TestTrue(TEXT("Save the late consumer with its original references"), SaveLate(*Late))) return false;
 		FAssetRegistryModule::GetRegistry().ScanFilesSynchronous({FPaths::ConvertRelativePathToFull(LateFilename)}, true);
 		Package->SetDirtyFlag(false);
 		if (bManualEdit)
@@ -2908,24 +3017,16 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 				UPackageTools::UnloadPackages(Unload) && LatePath.ResolveObject() == nullptr)) return false;
 		}
 	}
-	TMap<FString, FString> Files;
-	TArray<FString> Warnings;
-	FString Error;
 	const FGameplayTag OtherOld = bPartialIni ? FSimpleQuestEditorUtilities::FindCompiledTagForNode(Steps[1]) : FGameplayTag();
-	const FText OtherOriginal = bPartialIni ? Steps[1]->NodeLabel : FText::GetEmpty();
 	ON_SCOPE_EXIT
 	{
 		if (bPartialIni && OtherOld.IsValid()) FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({OtherOld.GetTagName()});
 	};
-	if (bPartialIni) Steps[1]->NodeLabel = INVTEXT("SecondRenamed");
 	const FText Renamed = FText::FromString(TEXT("Renamed"));
-	Step->NodeLabel = Renamed;
 	auto& Module = ISimpleQuestEditorModule::Get();
-	const bool bExported = Module.ExportQuestline(Fixture.Graph, Format, nullptr, Files, Warnings, Error);
-	if (bPartialIni) Steps[1]->NodeLabel = OtherOriginal;
-	Step->NodeLabel = Original;
-	FQuestInPlacePlan Reviewed, Applied;
-	if (!bExported || !Module.PlanInPlaceImport(Files, Format, Fixture.Graph, nullptr, false, Reviewed, Error)) return false;
+	const auto RetryPublication = [&Module] { Module.BeginCompileBatch(); Module.EndCompileBatch(); };
+	FReviewedRename Primary(*Fixture.Graph, Format);
+	if (!Primary.Prepare(*Step, Renamed, bPartialIni ? Steps[1] : nullptr)) return false;
 	const bool bSecondRename = AuthorEdit == EEdit::RenameAgain;
 	const bool bRetry = WriteMode == EIni::Busy || bPartialIni || bBehindUndo;
 	const bool bUndoFileLocked = WriteMode == EIni::ReadOnlyUndo;
@@ -2964,18 +3065,8 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		if (!EarlierCompiler.Compile(Earlier->Graph)) return false;
 		PriorOld = FSimpleQuestEditorUtilities::FindCompiledTagForNode(PriorStep);
 		if (!TestTrue(TEXT("Distinct source of the earlier operation"), PriorOld.IsValid() && PriorOld != Old)) return false;
-		TMap<FString, FString> PriorFiles;
-		TArray<FString> PriorWarnings;
-		const FText PriorLabel = PriorStep->NodeLabel;
-		PriorStep->NodeLabel = INVTEXT("EarlierRenamed");
-		const bool bPriorExported = Module.ExportQuestline(Earlier->Graph, Format, nullptr, PriorFiles, PriorWarnings, Error);
-		PriorStep->NodeLabel = PriorLabel;
-		FQuestInPlacePlan PriorReview, PriorApplied;
-		if (!bPriorExported || !Module.PlanInPlaceImport(PriorFiles, Format, Earlier->Graph, nullptr, false, PriorReview, Error)) return false;
-		{
-			const FScopedTransaction EarlierEdit(INVTEXT("Apply an unrelated rename before T1"));
-			if (!Module.ApplyInPlaceImport(PriorFiles, Format, Earlier->Graph, nullptr, false, false, PriorReview, PriorApplied, Error)) return false;
-		}
+		FReviewedRename Prior(*Earlier->Graph, Format);
+		if (!Prior.Prepare(*PriorStep, INVTEXT("EarlierRenamed")) || !Prior.Apply()) return false;
 		if (!TestTrue(TEXT("T0 was published before locking the INI"), PriorOnDisk())) return false;
 	}
 	if (bRetry)
@@ -2985,10 +3076,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		if (bBehindUndo && !TestTrue(TEXT("T0 Undo still needs the INI while T1 starts"),
 			GEditor->UndoTransaction() && PriorOnDisk() && FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo())) return false;
 	}
-	{
-		const FScopedTransaction Transaction(NSLOCTEXT("QuestResolverTests", "ApplyTagRename", "Apply quest tag rename"));
-		if (!Module.ApplyInPlaceImport(Files, Format, Fixture.Graph, nullptr, false, false, Reviewed, Applied, Error)) return false;
-	}
+	if (!Primary.Apply()) return false;
 	if (bBehindUndo && !TestTrue(TEXT("The older write is still pending after T1"),
 		PriorOnDisk() && FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo())) return false;
 	const FGameplayTag New = FSimpleQuestEditorUtilities::FindCompiledTagForNode(Step);
@@ -3013,23 +3101,14 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		{
 			if (bRetry)
 			{
-				Module.BeginCompileBatch();
-				Module.EndCompileBatch();
+				RetryPublication();
 			}
 			Late = Cast<UDataTable>(LatePath.TryLoad());
 			if (!TestTrue(TEXT("The table opens against the first published name"),
 				Late && ReadLateTag(Late, RowName) == New && ReadLateTag(Late, DirectRowName) == DirectDestination)) return false;
 		}
-		TMap<FString, FString> SecondFiles;
-		Step->NodeLabel = INVTEXT("RenamedAgain");
-		const bool bSecondExported = Module.ExportQuestline(Fixture.Graph, TEXT("TSV"), nullptr, SecondFiles, Warnings, Error);
-		Step->NodeLabel = Renamed;
-		FQuestInPlacePlan SecondPreview, SecondApply;
-		if (!bSecondExported || !Module.PlanInPlaceImport(SecondFiles, TEXT("TSV"), Fixture.Graph, nullptr, false, SecondPreview, Error)) return false;
-		{
-			const FScopedTransaction Transaction(INVTEXT("Apply a second quest rename"));
-			if (!Module.ApplyInPlaceImport(SecondFiles, TEXT("TSV"), Fixture.Graph, nullptr, false, false, SecondPreview, SecondApply, Error)) return false;
-		}
+		FReviewedRename Next(*Fixture.Graph, TEXT("TSV"));
+		if (!Next.Prepare(*Step, INVTEXT("RenamedAgain")) || !Next.Apply()) return false;
 		const FGameplayTag Latest = FSimpleQuestEditorUtilities::FindCompiledTagForNode(Step);
 		TestTrue(TEXT("The original saved name resolves through both publications"), Latest != New && TableTag() == Latest && ReloadReference() == Latest);
 		if (bChainedLateLoad) Late = Cast<UDataTable>(LatePath.TryLoad());
@@ -3205,13 +3284,13 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 				return true;
 			};
 			if (!CheckReplay(true, TEXT("Undo T1")) || !SaveResidentTable()) return false;
-			const auto* Saved = ReadBack(*Table);
+			const auto* Saved = QuestTestFixtures::ReadBack(*Table);
 			if (!TestNotNull(TEXT("Read saved Undo package"), Saved)) return false;
 			CheckTable(Saved, Old, 10, TEXT("Saved Undo T1"));
 			if (bOpenBetween)
 			{
 				if (!TestTrue(TEXT("Save the independent consumer after Undo T1"), SaveLate(*Recipient))) return false;
-				const auto* SavedRecipient = ReadBack(*Recipient);
+				const auto* SavedRecipient = QuestTestFixtures::ReadBack(*Recipient);
 				if (!TestNotNull(TEXT("Read independent recipient from disk"), SavedRecipient)) return false;
 				CheckRecipient(SavedRecipient, 10, TEXT("Saved Undo T1"));
 			}
@@ -3256,7 +3335,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 				GEditor->RedoTransaction() && Table->GetRowMap().Contains(RowName) && HasCompiledExport(New))) return false;
 			TestEqual(TEXT("The live row refers to the canonical tag after only Redo T1"), TableTag(), New);
 			if (!TestTrue(TEXT("Save the table after redoing only the graph rename"), SaveResidentTable())) return false;
-			const auto* Restored = ReadBack(*Table);
+			const auto* Restored = QuestTestFixtures::ReadBack(*Table);
 			TestTrue(TEXT("Separately reloading the saved table resolves the original row to the canonical tag"),
 				ReadLateTag(Restored, RowName) == New && ReadLateTag(Restored, DirectRowName) == DirectDestination);
 			TestTrue(TEXT("Redo of the separate row edit restores the renamed row with the canonical tag"),
@@ -3296,7 +3375,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 				&& ReloadReference() == Old && ReadLateTag(Table, DirectRowName) == DirectDestination
 				&& HasTagSet(LiveRow(), Old));
 			if (!TestTrue(TEXT("The restored row can be saved"), SaveResidentTable())) return false;
-			const auto* Reread = ReadBack(*Table);
+			const auto* Reread = QuestTestFixtures::ReadBack(*Table);
 			const auto* RereadRow = Reread ? Reread->FindRow<FQuestTagRenameTestRow>(RowName, TEXT("Saved Undo")) : nullptr;
 			TestTrue(TEXT("The separately loaded table has the original tag and amount, and keeps the genuine destination"),
 				RereadRow && RereadRow->outcome == Old && RereadRow->amount == 10
@@ -3409,8 +3488,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 			}
 		}
 		TestEqual(TEXT("The exclusive lock leaves the preexisting disk redirect unchanged"), HasDiskRedirect(), !bReadDeniedOnRedo);
-		Module.BeginCompileBatch();
-		Module.EndCompileBatch();
+		RetryPublication();
 		return TestEqual(TEXT("The next publication reconciles the disk with the editor"), HasDiskRedirect(), bReadDeniedOnRedo || bFold);
 	}
 #endif
@@ -3454,16 +3532,22 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 				UPackage::SavePackage(Fixture.Package, Fixture.Graph, *File, Args))) return false;
 			FAssetRegistryModule::GetRegistry().ScanFilesSynchronous({File}, true);
 			if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
+			if (bProcessProbe)
+			{
+				auto& Files = IFileManager::Get();
+				return TestTrue(TEXT("Keep a restart fixture outside the editor's temporary configuration"),
+					Files.MakeDirectory(*ArchiveDir, true) && Files.Copy(*(ArchiveDir / TEXT("Tags.ini")), *TagConfig) == COPY_OK
+					&& FPlatformFileManager::Get().GetPlatformFile().CopyDirectoryTree(*(ArchiveDir / TEXT("Redirects")), *QuestPublication::RedirectDirectory(), true)
+					&& FFileHelper::SaveStringToFile(OldRedirect, *(ArchiveDir / TEXT("Source.txt"))));
+			}
 			// Simulate a new module with no live transactions. Recovery must use the saved asset and disk state.
 			auto Discard = QuestPublication::IsolateRedirectTransactions();
 			QuestPublication::RecoverUndoWrites();
-			Module.BeginCompileBatch();
-			Module.EndCompileBatch();
+			RetryPublication();
 			return TestFalse(TEXT("A saved Undo survives the loss of the in-memory retry queue"), HasDiskRedirect());
 		}
 		if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
-		Module.BeginCompileBatch();
-		Module.EndCompileBatch();
+		RetryPublication();
 		TestFalse(TEXT("A later publication retries the Undo write"), HasDiskRedirect());
 	}
 	TestTrue(TEXT("One Redo restores both new values"),
@@ -3562,7 +3646,7 @@ bool FQuestResolver_ApplyCompiledLabel::RunTest(const FString&)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyRejectsTwoKeysForNode, "SimpleQuest.Resolver.Apply.RejectsTwoKeysForNode", TestFlags)
 bool FQuestResolver_ApplyRejectsTwoKeysForNode::RunTest(const FString&)
 {
-	auto* Graph = MakeTransientQuestlineGraph();
+	auto* Graph = MakeTestQuestlineGraph();
 	auto* Root = Graph->QuestlineEdGraph.Get();
 	auto* Step = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
 	Root->AddNode(Step);
@@ -3599,7 +3683,7 @@ void FQuestResolver_ValidateMoveDestination::GetTests(TArray<FString>& Names, TA
 
 bool FQuestResolver_ValidateMoveDestination::RunTest(const FString& Scenario)
 {
-	auto* Graph = MakeTransientQuestlineGraph();
+	auto* Graph = MakeTestQuestlineGraph();
 	auto* Root = Graph->QuestlineEdGraph.Get();
 	const auto Place = [&](UQuestlineNodeBase* Node)
 	{
@@ -3670,7 +3754,7 @@ bool FQuestResolver_ApplyDeletesOrphansOnlyWhenAsked::RunTest(const FString& Par
 	// apply removes one only when explicitly permitted. The schema's default entry node is a genuine orphan here — it exists,
 	// no source mentions it, and it sits in a level the source DOES declare, which is exactly the case the scoping rule
 	// admits. A node outside the declared levels would not be an orphan at all.
-	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
 	const int32 NodesBefore = Graph->QuestlineEdGraph->Nodes.Num();
 	TestEqual(TEXT("The harness starts with the schema's default node"), NodesBefore, 1);
 
@@ -3728,7 +3812,7 @@ bool FQuestResolver_ApplyIsOneUndoStep::RunTest(const FString& Parameters)
 		return false;
 	}
 
-	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
 	const int32 NodesBefore = Graph->QuestlineEdGraph->Nodes.Num();
 
 	FQuestDataBundle Bundle;
@@ -3793,7 +3877,7 @@ bool FQuestResolver_UndoRestoresAMovedNode::RunTest(const FString& Parameters)
 		return false;
 	}
 
-	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
 	UEdGraph* Root = Graph->QuestlineEdGraph;
 
 	// Built directly rather than through an import, so the move is the ONLY thing under test - a create landing in the
@@ -4140,7 +4224,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ExportPlansRatherThanWritesIntoA
 	"SimpleQuest.Resolver.ExportPlansRatherThanWritesIntoATable", TestFlags)
 bool FQuestResolver_ExportPlansRatherThanWritesIntoATable::RunTest(const FString& Parameters)
 {
-	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
 
 	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_ExportDispatchProbe"));
 	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
@@ -4479,7 +4563,7 @@ bool FQuestResolver_EdgeQualifierResolvesToPin::RunTest(const FString& Parameter
 	 * The live edge is built from the pin the node ACTUALLY has rather than from a literal: hard-coding the name would
 	 * make this test agree with a future rename instead of noticing it.
 	 */
-	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
 	UEdGraph* Root = Graph->QuestlineEdGraph;
 
 	UQuestlineNode_Step* From = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
@@ -4543,7 +4627,7 @@ bool FQuestResolver_EdgeQualifierMatchesOutcomeLabel::RunTest(const FString& Par
 	 * BLUEPRINT's K2 nodes, so a real Step needs a content asset, while what the resolver actually reads is just a
 	 * QuestOutcome output pin whose FName is a tag. This builds that exact shape with no asset in the way.
 	 */
-	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
 	UEdGraph* Root = Graph->QuestlineEdGraph;
 
 	UQuestlineNode_Step* From = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
