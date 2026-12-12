@@ -1028,17 +1028,20 @@ namespace
 		FGuid Placement;
 		FName Source;
 		FName Destination;
+		QuestPublication::FRedirectDelta Repair{};
 
 		static FString Directory() { return QuestPublication::RedirectDirectory(); }
 		FString Payload() const
 		{
-			return FString::Join(TArray<FString>{Graph.ToString(), Placement.ToString(), Source.ToString(), Destination.ToString()}, TEXT("\n"));
+			TArray<FString> Fields{Graph.ToString(), Placement.ToString(), Source.ToString(), Destination.ToString()};
+			if (!Repair.Source.IsNone()) Fields.Append({Repair.Source.ToString(), Repair.Expected.ToString(), Repair.Desired.ToString()});
+			return FString::Join(Fields, TEXT("\n"));
 		}
 		FString Filename() const
 		{
 			const FString Text = Payload();
 			const FTCHARToUTF8 Data(*Text);
-			return Directory() / (FMD5::HashBytes(reinterpret_cast<const uint8*>(Data.Get()), Data.Length()) + TEXT(".pending"));
+			return Directory() / (FMD5::HashBytes(reinterpret_cast<const uint8*>(Data.Get()), Data.Length()) + (Repair.Source.IsNone() ? TEXT(".pending") : TEXT(".undo")));
 		}
 		void Stage() const
 		{
@@ -1055,14 +1058,54 @@ namespace
 		bool Read(const FString& File)
 		{
 			TArray<FString> Fields;
-			if (!FFileHelper::LoadFileToStringArray(Fields, *File) || Fields.Num() != 4 ||
+			if (!FFileHelper::LoadFileToStringArray(Fields, *File) || (Fields.Num() != 4 && Fields.Num() != 7) ||
 				!FGuid::Parse(Fields[1], Placement) || !Placement.IsValid()) return false;
 			Graph = FSoftObjectPath(Fields[0]);
 			Source = FName(*Fields[2]);
 			Destination = FName(*Fields[3]);
-			return Graph.IsAsset() && !Source.IsNone() && !Destination.IsNone() && Source != Destination && Filename() == File;
+			if (Fields.Num() == 7)
+			{
+				Repair = {FName(*Fields[4]), FName(*Fields[5]), FName(*Fields[6])};
+				if (Repair.Source.IsNone() || Repair.Expected == Repair.Desired) return false;
+			}
+			return Graph.IsAsset() && !Source.IsNone() && !Destination.IsNone()
+				&& (Source != Destination || !Repair.Source.IsNone()) && Filename() == File;
 		}
 	};
+}
+
+void QuestPublication::StageUndoWrite(const UQuestlineGraph& Graph, FName Anchor, const FRedirectDelta& Delta, FString& Receipt)
+{
+	const UQuestNodeBase* Node = Graph.GetCompiledNodes().FindRef(Anchor);
+	if (!Node || !Node->GetQuestGuid().IsValid()) return;
+	const FPendingRedirectReceipt Entry{FSoftObjectPath(&Graph), Node->GetQuestGuid(), Delta.Source, Anchor, Delta};
+	Entry.Stage();
+	Receipt = Entry.Filename();
+}
+
+void QuestPublication::RecoverUndoWrites()
+{
+	const FString Directory = RedirectDirectory();
+	TArray<FString> Files;
+	IFileManager::Get().FindFiles(Files, *(Directory / TEXT("*.undo")), true, false);
+	for (const FString& Leaf : Files)
+	{
+		const FString File = Directory / Leaf;
+		FPendingRedirectReceipt Receipt;
+		if (!Receipt.Read(File)) continue;
+		const auto Asset = FAssetRegistryModule::GetRegistry().GetAssetByObjectPath(Receipt.Graph);
+		if (!Asset.IsValid() || !Asset.IsInstanceOf(UQuestlineGraph::StaticClass())) continue;
+		const auto* Graph = Cast<UQuestlineGraph>(Asset.GetAsset());
+		if (!Graph || Graph->GetPackage()->IsDirty()) continue;
+		const UQuestNodeBase* Node = Graph->GetCompiledNodes().FindRef(Receipt.Destination);
+		if (!Node || Node->GetQuestGuid() != Receipt.Placement)
+		{
+			IFileManager::Get().Delete(*File);
+			continue;
+		}
+		ResumeUndoWrite(Receipt.Repair, File);
+	}
+	FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo();
 }
 
 void FSimpleQuestEditor::BeforeAssetSave(UObject* Asset, FObjectPreSaveContext Context)
@@ -1075,6 +1118,7 @@ void FSimpleQuestEditor::BeforeAssetSave(UObject* Asset, FObjectPreSaveContext C
 	if (!FPackageName::TryConvertFilenameToLongPackageName(Context.GetTargetFilename(), Package)
 		|| Package != Graph->GetPackage()->GetName()) return;
 
+	QuestPublication::StageUndoWrites(*Graph);
 	TMap<FName, FName> Names = UnsavedTagRenames.FindRef(Graph);
 	for (const auto& [Source, Pending] : PendingRedirectWrites)
 		if (Pending.Graph.Get() == Graph && Pending.IsCurrent(Source)) Names.Add(Source, Pending.Destination);
@@ -1090,6 +1134,7 @@ bool FSimpleQuestEditor::RecoverSavedRenames(float)
 {
 	if (bBatchActive || FAssetRegistryModule::GetRegistry().IsLoadingAssets()) return true;
 	RenameRecoveryTicker.Reset();
+	QuestPublication::RecoverUndoWrites();
 	TArray<FString> Files;
 	const FString Directory = FPendingRedirectReceipt::Directory();
 	IFileManager::Get().FindFiles(Files, *(Directory / TEXT("*.pending")), true, false);

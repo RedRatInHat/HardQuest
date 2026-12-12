@@ -2353,12 +2353,31 @@ static const UDataTable* ReadBack(const UDataTable& Source)
 }
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRedirectTerminal, "SimpleQuest.Resolver.Apply.RedirectTerminal", TestFlags)
+bool FQuestRedirectTerminal::RunTest(const FString&)
+{
+	const FString Directory = QuestPublication::ConfigDir();
+	const FString Ini = Directory / TEXT("DefaultGameplayTags.ini");
+	const FString Chain = TEXT("[/Script/GameplayTags.GameplayTagsSettings]\n")
+		TEXT("+GameplayTagRedirects=(OldTagName=\"Quest.A\",NewTagName=\"Quest.B\")\n")
+		TEXT("+GameplayTagRedirects=(OldTagName=\"Quest.B\",NewTagName=\"Quest.C\")\n");
+	if (!FFileHelper::SaveStringToFile(Chain, *Ini)) return false;
+	int32 Added = 0;
+	const FName A(TEXT("Quest.A")), B(TEXT("Quest.B")), C(TEXT("Quest.C"));
+	TestFalse(TEXT("An intermediate hop does not confirm the requested endpoint"),
+		FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects({{A,B}}, Added));
+	TestTrue(TEXT("The terminal endpoint is idempotent"),
+		FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects({{A,C}}, Added) && !Added);
+	FString Result;
+	return TestTrue(TEXT("Neither attempt changes the existing redirects"), FFileHelper::LoadFileToString(Result, *Ini) && Result == Chain);
+}
+
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_GroupedTagRenameUndo, "SimpleQuest.Resolver.Apply.GroupedTagRenameUndo", TestFlags)
 void FQuestResolver_GroupedTagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
 	Commands = {TEXT("LateJSON"), TEXT("LateTSV"), TEXT("ChainTSV"), TEXT("ResidentTSV"), TEXT("ManualTSV"), TEXT("SeparateTSV")};
 #if PLATFORM_WINDOWS
-	Commands.Append({TEXT("RetryChainTSV"), TEXT("RetryTwoTSV"), TEXT("DeferredJSON"), TEXT("DeferredTSV")});
+	Commands.Append({TEXT("RetryChainTSV"), TEXT("RetryTwoTSV"), TEXT("DeferredJSON"), TEXT("DeferredTSV"), TEXT("TwoPendingTSV")});
 #endif
 	Names = Commands;
 }
@@ -2366,12 +2385,13 @@ void FQuestResolver_GroupedTagRenameUndo::GetTests(TArray<FString>& Names, TArra
 bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 {
 	const bool bChain = Scenario.StartsWith(TEXT("Chain")) || Scenario == TEXT("RetryChainTSV");
-	const bool bRetryFirst = Scenario.StartsWith(TEXT("Retry"));
-	const bool bRetrySecond = Scenario.StartsWith(TEXT("Deferred"));
+	const bool bPair = Scenario.StartsWith(TEXT("TwoPending"));
+	const bool bRetryFirst = bPair || Scenario.StartsWith(TEXT("Retry"));
+	const bool bRetrySecond = bPair || Scenario.StartsWith(TEXT("Deferred"));
 	const bool bRetry = bRetryFirst || bRetrySecond;
 	const bool bManual = Scenario.StartsWith(TEXT("Manual"));
 	const bool bResident = bRetry || bManual || Scenario.StartsWith(TEXT("Resident"));
-	const bool bSeparate = Scenario.StartsWith(TEXT("Separate"));
+	const bool bSeparate = bPair || Scenario.StartsWith(TEXT("Separate"));
 	const FString Format = Scenario.EndsWith(TEXT("JSON")) ? TEXT("JSON") : TEXT("TSV");
 	const FString ID = TEXT("GroupedUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	QuestTestFixtures::FCompileFixture First(*(TEXT("/Temp/") + ID + TEXT("_First")));
@@ -2422,13 +2442,13 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 	const FName DirectRow(TEXT("DirectDestination"));
 	const auto WriteRow = [](UDataTable& Table, FName Key, FGameplayTag Tag)
 	{
-		FQuestResolverTestRow Row;
+		FQuestTagRenameTestRow Row;
 		Row.outcome = Tag;
 		Table.AddRow(Key, Row);
 	};
 	const auto ReadRow = [](const UDataTable& Table, FName Key)
 	{
-		const auto* Row = Table.FindRow<FQuestResolverTestRow>(Key, TEXT("Grouped quest rename"));
+		const auto* Row = Table.FindRow<FQuestTagRenameTestRow>(Key, TEXT("Grouped quest rename"));
 		return Row ? Row->outcome : FGameplayTag();
 	};
 	const auto SaveTable = [&](UDataTable& Table)
@@ -2439,10 +2459,18 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 	};
 	UPackage* Package = CreatePackage(*TableName);
 	auto* Table = NewObject<UDataTable>(Package, TEXT("DT_Reference"), RF_Public | RF_Standalone);
-	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	Table->RowStruct = FQuestTagRenameTestRow::StaticStruct();
 	WriteRow(*Table, FirstRow, A1);
 	if (!bChain) WriteRow(*Table, SecondRow, A2);
 	WriteRow(*Table, DirectRow, B1);
+	const FName OrderedRow(TEXT("Ordered"));
+	if (bPair)
+	{
+		FQuestTagRenameTestRow Ordered;
+		Ordered.ReferencedTags.AddTag(A2);
+		Ordered.ReferencedTags.AddTag(A1);
+		Table->AddRow(OrderedRow, Ordered);
+	}
 	FAssetRegistryModule::AssetCreated(Table);
 	ON_SCOPE_EXIT
 	{
@@ -2500,12 +2528,12 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 	ON_SCOPE_EXIT { if (bRetry) Platform.SetReadOnly(*TagConfig, bWasReadOnly); };
 	const auto LockPublication = [&]
 	{
-		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, 1);
+		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, bPair ? 0 : 1);
 		return TestTrue(TEXT("A publication cannot write its INI file"), Platform.SetReadOnly(*TagConfig, true));
 	};
 	if (bRetryFirst && !LockPublication()) return false;
 	if (!Rename(*First.Graph, *StepA, TEXT("FirstName"))) return false;
-	if (bRetryFirst && !TestTrue(TEXT("The second Apply can retry the first publication"), Platform.SetReadOnly(*TagConfig, bWasReadOnly))) return false;
+	if (bRetryFirst && !bPair && !TestTrue(TEXT("The second Apply can retry the first publication"), Platform.SetReadOnly(*TagConfig, bWasReadOnly))) return false;
 	if (!bResident)
 	{
 		if (!TestNull(TEXT("The first Apply leaves the saved table cold"), TablePath.ResolveObject())) return false;
@@ -2514,7 +2542,7 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 	const FGameplayTag Between = bRetryFirst ? A1 : B1;
 	if (!TestTrue(TEXT("The table reflects the current publication before the second Apply"),
 		Table && ReadRow(*Table, FirstRow) == Between && (bChain || ReadRow(*Table, SecondRow) == A2))) return false;
-	if (bRetrySecond && !LockPublication()) return false;
+	if (bRetrySecond && !bPair && !LockPublication()) return false;
 	if (!Rename(Second, *StepB, SecondLabel)) return false;
 	Group.Reset();
 	if (bRetrySecond)
@@ -2537,6 +2565,12 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 	{
 		FGameplayTag PublishedA, PublishedB;
 		auto& Tags = UGameplayTagsManager::Get();
+		if (bPair)
+		{
+			const auto* Row = Table->FindRow<FQuestTagRenameTestRow>(OrderedRow, TEXT("Ordered pair"));
+			TestTrue(TEXT("The second change keeps the position next to the first renamed element"),
+				Row && Row->ReferencedTags.GetGameplayTagArray() == TArray<FGameplayTag>{ExpectedSecond, ExpectedFirst});
+		}
 		return Tags.ImportSingleGameplayTag(PublishedA, A1.GetTagName()) && PublishedA == ExpectedGraphA
 			&& Tags.ImportSingleGameplayTag(PublishedB, A2.GetTagName()) && PublishedB == ExpectedGraphB
 			&& HasExport(*First.Graph, ExpectedGraphA, *StepA) && HasExport(Second, ExpectedGraphB, *StepB)
@@ -2598,6 +2632,7 @@ constexpr FExample Cases[] =
 #if PLATFORM_WINDOWS
 	{TEXT("RetryExplicitOrderPartialIniJSON"), EIni::Partial, EOpen::Resident, EEdit::Ordered, ESave::No, TEXT("JSON")},
 	{TEXT("RetryExplicitOrderFreshDestinationTSV"), EIni::Busy, EOpen::Resident, EEdit::NewDestination},
+	{TEXT("LateSourceWhileUndone"), EIni::Busy, EOpen::WhileUndone, EEdit::NewDestination},
 	{TEXT("OpenWhileUndone"), EIni::Busy, EOpen::WhileUndone, EEdit::Direct},
 	{TEXT("RetryDirectOwnerOpenBetweenJSON"), EIni::Busy, EOpen::BeforeRetry, EEdit::Direct, ESave::No, TEXT("JSON")},
 	{TEXT("RetryDirectOwnerOpenBetweenSavedBeforeRetryTSV"), EIni::Busy, EOpen::BeforeRetry, EEdit::Direct, ESave::Yes},
@@ -2608,6 +2643,7 @@ constexpr FExample Cases[] =
 	{TEXT("RetryThenUndo"), EIni::Busy},
 	{TEXT("UndoThenRetry"), EIni::Busy, EOpen::Resident, EEdit::UndoFirst},
 	{TEXT("ReadOnlyDuringUndo"), EIni::ReadOnlyUndo},
+	{TEXT("SavedUndoAfterRestart"), EIni::ReadOnlyUndo, EOpen::Resident, EEdit::None, ESave::Yes},
 	{TEXT("RetryBeforeNextRename"), EIni::Busy, EOpen::Resident, EEdit::RenameAgain},
 	{TEXT("LateLoadedThroughRenameChain"), EIni::Busy, EOpen::AfterChain, EEdit::RenameAgain},
 	{TEXT("LateOpenedAfterRetryThenSaved"), EIni::Busy, EOpen::BetweenRenames, EEdit::RenameAgain, ESave::Yes},
@@ -2646,7 +2682,8 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		if (bFreshDestination) UGameplayTagsManager::Get().ClearShouldUnloadTagsOverride();
 	};
 	const bool bWhileUndone = Open == EOpen::WhileUndone;
-	const bool bOpenBetween = bWhileUndone || Open == EOpen::BeforeRetry;
+	const bool bLateSource = bWhileUndone && bFreshDestination;
+	const bool bOpenBetween = (bWhileUndone && !bLateSource) || Open == EOpen::BeforeRetry;
 	const bool bSaveRecipientBeforeRetry = bOpenBetween && Example->Save == ESave::Yes;
 	const bool bBehindUndo = WriteMode == EIni::PendingUndo;
 	const bool bDirectOwner = AuthorEdit == EEdit::Direct;
@@ -2654,7 +2691,12 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const bool bCheckReplay = bDirectOwner || bExplicitOrder;
 	const bool bAuthoredBetween = bCheckReplay || bRowMove || bContainerEdit || AuthorEdit == EEdit::Amount;
 	const FString Format = Example->Format;
-	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
+	const bool bRestart = WriteMode == EIni::ReadOnlyUndo && Example->Save == ESave::Yes;
+	const FString SaveRoot = TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/");
+	const FString LocalRoot = FPaths::ConvertRelativePathToFull(FPaths::DiffDir() / ID) + TEXT("/");
+	if (bRestart) FPackageName::RegisterMountPoint(SaveRoot, LocalRoot);
+	ON_SCOPE_EXIT { if (bRestart) FPackageName::UnRegisterMountPoint(SaveRoot, LocalRoot); };
+	QuestTestFixtures::FCompileFixture Fixture(*(bRestart ? SaveRoot + TEXT("QL_CompileFixture") : TEXT("/Temp/") + ID));
 	Fixture.Graph->SetQuestlineID(ID);
 	TArray<UQuestlineNode_Step*> Steps;
 	Fixture.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
@@ -2726,7 +2768,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const bool bChainedLateLoad = Open == EOpen::AfterChain;
 	const bool bManualOnly = AuthorEdit == EEdit::ManualOnly;
 	const bool bManualEdit = bManualOnly || AuthorEdit == EEdit::Manual;
-	const bool bSaveLateAsset = Example->Save == ESave::Yes;
+	const bool bSaveLateAsset = Open != EOpen::Resident && Example->Save == ESave::Yes;
 	const bool bSaveBetweenRenames = Open == EOpen::BetweenRenames;
 	const bool bLateLoad = Open != EOpen::Resident;
 	const FString LatePackageName = TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/DT_LateReference");
@@ -3038,6 +3080,15 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 					&& Value->ReferencedTags.Num() == 1 && Value->ReferencedTags.HasTagExact(DirectDestination);
 			};
 			UDataTable* Recipient = Table;
+			if (bLateSource)
+			{
+				if (!GEditor->UndoTransaction()) return false;
+				Recipient = Cast<UDataTable>(LatePath.TryLoad());
+				if (!TestTrue(TEXT("Open the source while the destination is unregistered"),
+					Recipient && ReadLateTag(Recipient, RowName) == Old &&
+					!FGameplayTag::RequestGameplayTag(FName(*DestinationName), false).IsValid())) return false;
+				if (!GEditor->RedoTransaction()) return false;
+			}
 			if (bOpenBetween)
 			{
 				if (bWhileUndone && !TestTrue(TEXT("Undo unpublished T1"), GEditor->UndoTransaction())) return false;
@@ -3144,6 +3195,13 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 					TestFalse(TEXT("Undo removes the compiler-owned destination from the tag tree"),
 						FGameplayTag::RequestGameplayTag(FName(*DestinationName), false).IsValid());
 				if (bOpenBetween) CheckRecipient(Recipient, 10, Stage);
+				if (bLateSource)
+				{
+					const auto* Loaded = Read(Recipient, RowName);
+					TestTrue(TEXT("Late reference follows the actual publication, including both static array elements"),
+						Loaded && Loaded->outcome == Expected && Loaded->Destinations[0] == Expected
+						&& Loaded->Destinations[1] == Expected && ExactPair(Loaded, Expected, Unrelated));
+				}
 				return true;
 			};
 			if (!CheckReplay(true, TEXT("Undo T1")) || !SaveResidentTable()) return false;
@@ -3360,7 +3418,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	{
 		if (!TestTrue(TEXT("The applied redirect is on disk before the INI is locked"), HasDiskRedirect())
 			|| !TestTrue(TEXT("Make the tag INI unwritable during Undo"), Platform.SetReadOnly(*TagConfig, true))) return false;
-		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, 1);
+		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, bRestart ? 0 : 1);
 	}
 	TestTrue(TEXT("One Undo restores both the old label and the old table value"),
 		GEditor->UndoTransaction() && Step->NodeLabel.EqualTo(Original) && TableTag() == Old);
@@ -3384,6 +3442,25 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	if (bUndoFileLocked)
 	{
 		TestTrue(TEXT("Undo leaves the existing file intact while it is locked"), HasDiskRedirect());
+		if (bRestart)
+		{
+			const FString File = FPackageName::LongPackageNameToFilename(Fixture.Package->GetName(), FPackageName::GetAssetPackageExtension());
+			FAssetRegistryModule::AssetCreated(Fixture.Graph);
+			ON_SCOPE_EXIT { ResetLoaders(Fixture.Package); FAssetRegistryModule::PackageDeleted(Fixture.Package); };
+			FSavePackageArgs Args;
+			Args.TopLevelFlags = RF_Public | RF_Standalone;
+			IFileManager::Get().MakeDirectory(*LocalRoot, true);
+			if (!TestTrue(TEXT("Save the undone graph before exiting"),
+				UPackage::SavePackage(Fixture.Package, Fixture.Graph, *File, Args))) return false;
+			FAssetRegistryModule::GetRegistry().ScanFilesSynchronous({File}, true);
+			if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
+			// Simulate a new module with no live transactions. Recovery must use the saved asset and disk state.
+			auto Discard = QuestPublication::IsolateRedirectTransactions();
+			QuestPublication::RecoverUndoWrites();
+			Module.BeginCompileBatch();
+			Module.EndCompileBatch();
+			return TestFalse(TEXT("A saved Undo survives the loss of the in-memory retry queue"), HasDiskRedirect());
+		}
 		if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
 		Module.BeginCompileBatch();
 		Module.EndCompileBatch();
