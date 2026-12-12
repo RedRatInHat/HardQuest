@@ -10,6 +10,7 @@
 #include "Quests/Types/QuestObjectiveTriggerContext.h"
 #include "Subsystems/SignalSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "Subsystems/WorldStateSubsystem.h"
 #include "Utilities/QuestTagComposer.h"
 
@@ -220,6 +221,9 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
         ? GetWorld()->GetGameInstance()->GetSubsystem<UQuestStateSubsystem>()
         : nullptr;
 
+    auto* Manager = GetWorld() && GetWorld()->GetGameInstance()
+        ? GetWorld()->GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+    const FQuestStateChange Updating(Manager);
     const FGameplayTagContainer Registered = GetRegisteredStepTagsToTrigger();
     UE_LOG(LogSimpleQuestSubscription, Verbose, TEXT("UQuestTriggerComponent::SendTriggerEvent : '%s' fired by '%s' against %d watched step(s); CustomData %s"),
         TriggeredActor ? *TriggeredActor->GetName() : TEXT("(none)"),
@@ -235,6 +239,7 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
     struct FStepDispatch
     {
         TArray<FGameplayTag> Channels;
+        TOptional<FQuestDispatchTargets> Targets;
         bool bIsLive = false;
         TArray<FQuestActivationBlocker> StructuralBlockers;
     };
@@ -284,6 +289,8 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
                 return B.Reason == EQuestActivationBlocker::Blocked || B.Reason == EQuestActivationBlocker::PrereqUnmet;
             });
         }
+        if (Dispatch.bIsLive && Manager)
+            Dispatch.Targets.Emplace(Manager->CaptureActivationTargets(Dispatch.Channels, UQuestManagerSubsystem::ETargetScope::LiveObjective));
         Dispatches.Add(MoveTemp(Dispatch));
     }
 
@@ -291,7 +298,10 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
     {
         if (Dispatch.bIsLive)
         {
-            SignalSubsystem->PublishMessageOnChannels(MoveTemp(Dispatch.Channels), FQuestTriggerFiredEvent(TriggeredActor, Instigator, Context.CustomData, this, Context.CustomTag));
+            if (Dispatch.Targets && !Manager->HasCurrentActivationTarget(*Dispatch.Targets)) continue;
+            FQuestTriggerFiredEvent Event(TriggeredActor, Instigator, Context.CustomData, this, Context.CustomTag);
+            Event.AcceptedTargets = MoveTemp(Dispatch.Targets);
+            SignalSubsystem->PublishMessageOnChannels(MoveTemp(Dispatch.Channels), Event);
             continue;
         }
         if (!Dispatch.StructuralBlockers.IsEmpty())

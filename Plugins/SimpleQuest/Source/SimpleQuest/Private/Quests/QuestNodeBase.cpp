@@ -51,8 +51,7 @@ void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
 {
     const UGameInstance* Instance = CachedGameInstance.Get();
     UQuestManagerSubsystem* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
-    TOptional<TGuardValue<bool>> Updating;
-    if (Manager) Updating.Emplace(Manager->bAdvancingQuestState, true);
+    const FQuestStateChange Updating(Manager);
     const TGuardValue<FQuestRunToken> Run(ExecutingRun, Manager ? Manager->CaptureRun(Manager->GetRunRoot(*this)) : FQuestRunToken{});
     CancelDeferredActivation();
     const FQuestObjectiveRuntimeContext Context = PendingActivationContext;

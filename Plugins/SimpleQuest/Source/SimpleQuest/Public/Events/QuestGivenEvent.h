@@ -32,5 +32,5 @@ private:
 	friend class UQuestManagerSubsystem;
 
 	// GiveAll fixes these placements before delivering its first grant. A standalone Give resolves its own targets.
-	TOptional<TArray<TPair<FGameplayTag, FQuestRunToken>>> AcceptedTargets;
+	TOptional<FQuestDispatchTargets> AcceptedTargets;
 };

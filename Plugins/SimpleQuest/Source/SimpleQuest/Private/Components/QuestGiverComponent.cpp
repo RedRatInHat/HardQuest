@@ -34,22 +34,47 @@ UQuestGiverComponent::UQuestGiverComponent()
 
 void UQuestGiverComponent::Serialize(FArchive& Ar)
 {
-	if (Ar.IsPersistent() && Ar.IsSaving() && QuestTagsToGive.Num() > 1)
-	{
-		const TGuardValue<TArray<FGameplayTag>> SaveOrder(SerializedOfferOrder, QuestTagsToGive.GetGameplayTagArray());
-		Super::Serialize(Ar);
-		return;
-	}
 	Super::Serialize(Ar);
-	if (!Ar.IsPersistent() || !Ar.IsLoading() || SerializedOfferOrder.IsEmpty()) return;
+	if (!Ar.IsPersistent() || !Ar.IsLoading()) return;
 
-	FGameplayTagContainer OrderedOffers;
-	for (FGameplayTag Offer : SerializedOfferOrder)
-		if (QuestTagsToGive.HasTagExact(Offer)) OrderedOffers.AddTag(Offer);
-	OrderedOffers.AppendTags(QuestTagsToGive);
-	QuestTagsToGive = MoveTemp(OrderedOffers);
-	SerializedOfferOrder.Reset();
+	// Before an order was stored, the only sequence available is the one the archive returned.
+	if (SerializedOfferOrder.IsEmpty()) SerializedOfferOrder = QuestTagsToGive.GetGameplayTagArray();
+	RebuildOfferIndex();
 }
+
+void UQuestGiverComponent::RebuildOfferIndex()
+{
+	QuestTagsToGive.Reset();
+	for (const FGameplayTag Tag : SerializedOfferOrder) QuestTagsToGive.AddTag(Tag);
+}
+
+void UQuestGiverComponent::SetQuestTagsToGive(FGameplayTagContainer InTags)
+{
+	FGameplayTagContainer Removed = QuestTagsToGive;
+	Removed.RemoveTags(InTags);
+	RemoveTagsFromGive(Removed);
+	AddTagsToGive(InTags);
+	// A synchronous availability listener may have changed membership while this assignment ran.
+	if (QuestTagsToGive != InTags) return;
+	SerializedOfferOrder = InTags.GetGameplayTagArray();
+	RebuildOfferIndex();
+}
+
+#if WITH_EDITOR
+void UQuestGiverComponent::CommitOfferIndexEdit()
+{
+	SerializedOfferOrder = QuestTagsToGive.GetGameplayTagArray();
+}
+
+void UQuestGiverComponent::PostEditChangeProperty(FPropertyChangedEvent& Change)
+{
+	if (Change.GetMemberPropertyName() == GET_MEMBER_NAME_CHECKED(UQuestGiverComponent, SerializedOfferOrder))
+	{
+		RebuildOfferIndex();
+	}
+	Super::PostEditChangeProperty(Change);
+}
+#endif
 
 void UQuestGiverComponent::PerformDeferredRegistration()
 {
@@ -371,6 +396,7 @@ void UQuestGiverComponent::AddTagsToGive(const FGameplayTagContainer& Tags)
 	{
 		if (!Tag.IsValid() || QuestTagsToGive.HasTagExact(Tag)) continue;
 		QuestTagsToGive.AddTag(Tag);
+		SerializedOfferOrder.Add(Tag);
 
 		if (bRegistered)
 		{
@@ -393,10 +419,13 @@ void UQuestGiverComponent::AddTagsToGive(const FGameplayTagContainer& Tags)
 
 void UQuestGiverComponent::RemoveTagsFromGive(const FGameplayTagContainer& Tags)
 {
-	for (const FGameplayTag& Tag : Tags)
+	// A Blueprint or C++ caller can pass this component's own membership view.
+	const TArray<FGameplayTag> Requested = Tags.GetGameplayTagArray();
+	for (const FGameplayTag Tag : Requested)
 	{
 		if (!QuestTagsToGive.HasTagExact(Tag)) continue;
-		QuestTagsToGive.RemoveTag(Tag);
+		SerializedOfferOrder.Remove(Tag);
+		RebuildOfferIndex();
 
 		if (bRegistered)
 		{
@@ -503,7 +532,8 @@ int32 UQuestGiverComponent::RemoveTags(const TArray<FGameplayTag>& TagsToRemove)
 		if (QuestTagsToGive.HasTagExact(Tag))
 		{
 			if (Count == 0) Modify();
-			QuestTagsToGive.RemoveTag(Tag);
+			SerializedOfferOrder.Remove(Tag);
+			RebuildOfferIndex();
 			++Count;
 		}
 	}

@@ -354,51 +354,15 @@ EQuestSnapshotCaptureResult USimpleQuestBlueprintLibrary::TryCaptureQuestState(c
     OutSnapshot = FSimpleQuestSaveSnapshot{};
     OutSnapshot.Version = FSimpleQuestSaveSnapshot::InvalidVersion;
 
-    UQuestStateSubsystem* QSS = GetQuestStateSubsystem(WorldContext);
-    UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext);
-    if (!QSS) return EQuestSnapshotCaptureResult::Unavailable;
+    if (UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext))
+        return Manager->TryCaptureState(OutSnapshot);
 
-    if (QSS->bApplyingSnapshot || QSS->bCapturingSnapshot || (Manager &&
-        (Manager->bAdvancingQuestState || Manager->bReplayingParkedActivations || !Manager->DeactivationCascades.IsEmpty()
-            || !Manager->ChainRecursionTags.IsEmpty()
-            || !Manager->PendingRestoreGraphs.IsEmpty() || Manager->bRestoreBatchInFlight || Manager->ManualRestoresInFlight > 0
-            || !Manager->PendingQuestlineStarts.IsEmpty())))
-    {
-        return EQuestSnapshotCaptureResult::Busy;
-    }
-    if (Manager && Manager->bRestoreFailed) return EQuestSnapshotCaptureResult::Unavailable;
-
-    const TGuardValue<bool> Capturing(QSS->bCapturingSnapshot, true);
-
-    // Drain advancement holds BEFORE the snapshot is taken. Releasing replays every parked activation, so the save
-    // records the successor as Live - an ordinary supported state - instead of a pause that would need its own schema.
-    // It is also what keeps Held facts out of saves: by the time CaptureSnapshot gathers facts they are already gone,
-    // so no transient-fact mechanism is needed anywhere.
-    // THE ORDER IS LOAD-BEARING. Draining after the snapshot would let the released activations change the world after
-    // the picture was taken, and they would be lost.
-    if (Manager)
-    {
-        const int32 Drained = Manager->DrainAdvancementHoldsForCapture();
-        if (Drained > 0)
-        {
-            UE_LOG(LogSimpleQuest, Log,
-                TEXT("CaptureQuestState: released %d advancement hold(s) before capture - pacing does not survive a save."), Drained);
-        }
-        // A released transition can itself start another questline through a soft reference.
-        if (!Manager->PendingQuestlineStarts.IsEmpty()) return EQuestSnapshotCaptureResult::Busy;
-    }
-
-    OutSnapshot = QSS->CaptureSnapshot();
-
-    // Record which graphs are in play + which nodes are armed-and-waiting on a prereq, so restore is fully self-driving:
-    // the save carries both "which graphs to rebuild" and "which deferred activations to re-arm."
-    if (Manager)
-    {
-        OutSnapshot.ActiveGraphs = Manager->GetKnownLoadedGraphPaths().Array();
-        Manager->CaptureDeferredQuestState(OutSnapshot);
-        OutSnapshot.ObjectiveStates = Manager->CaptureObjectiveStates();
-    }
-
+    // A state-only game instance has no graph transitions to settle.
+    UQuestStateSubsystem* State = GetQuestStateSubsystem(WorldContext);
+    if (!State) return EQuestSnapshotCaptureResult::Unavailable;
+    if (State->bApplyingSnapshot || State->bCapturingSnapshot) return EQuestSnapshotCaptureResult::Busy;
+    const TGuardValue<bool> Capturing(State->bCapturingSnapshot, true);
+    OutSnapshot = State->CaptureSnapshot();
     return EQuestSnapshotCaptureResult::Captured;
 }
 

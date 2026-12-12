@@ -125,6 +125,13 @@ public:
 	TFunction<void()> OnCompletedDeactivation;
 	TFunction<void()> OnInterruptedDeactivation;
 	int32 Interruptions = 0;
+	int32 Triggers = 0;
+	TFunction<void()> OnTriggered;
+	virtual void TryCompleteObjective_Implementation(const FQuestObjectiveTriggerContext&) override
+	{
+		++Triggers;
+		if (OnTriggered) OnTriggered();
+	}
 	bool CompleteByAddingProgress(FGameplayTag Outcome) { return AddProgress({}, Outcome, 1); }
 
 	virtual void OnObjectiveActivated_Implementation(const FQuestObjectiveAuthoredConfig& Authored,

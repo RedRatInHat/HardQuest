@@ -258,6 +258,20 @@ public:
 	UFUNCTION(BlueprintCallable)
 	const FGameplayTagContainer& GetQuestTagsToGive() const { return QuestTagsToGive; }
 
+	/** Snapshot order for GiveAllQuests. The tag container is only a membership projection. */
+	UFUNCTION(BlueprintPure, Category="QuestGiver")
+	const TArray<FGameplayTag>& GetOfferOrder() const { return SerializedOfferOrder; }
+
+	/** Compatibility with Blueprint assignments to QuestTagsToGive. */
+	UFUNCTION(BlueprintSetter)
+	void SetQuestTagsToGive(FGameplayTagContainer InTags);
+
+#if WITH_EDITOR
+	/** Commit an ordered replacement made by reflected tag editing tools. */
+	void CommitOfferIndexEdit();
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& Change) override;
+#endif
+
 	/**
 	 * Registration-filtered view of QuestTagsToGive. Stale (unregistered) entries are dropped
 	 * with a warning log; the authored container is unchanged. Safe to pass into
@@ -292,8 +306,8 @@ protected:
 	 */
 	void PublishGiverRegistration(FGameplayTag QuestTag);
 
-	/** Quest tags this giver offers. Designer-authored on the placed component instance. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quest", meta=(Categories="SimpleQuest.Questline"))
+	/** Original property name and type for serialized Blueprints and existing variable nodes. */
+	UPROPERTY(BlueprintSetter=SetQuestTagsToGive, Category="Quest", meta=(Categories="SimpleQuest.Questline"))
 	FGameplayTagContainer QuestTagsToGive;
 
 	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Category="QuestGiver", meta=(AllowPrivateAccess=true))
@@ -315,9 +329,11 @@ protected:
 private:
 	friend class UQuestManagerSubsystem;
 
-	// UE's container redirect appends renamed tags. This archive-only field preserves the authored offer order.
-	UPROPERTY()
+	/** Ordered source of offers. Retain the previous archive name for existing packages. */
+	UPROPERTY(EditAnywhere, Category="Quest", meta=(DisplayName="Quest Tags To Give", Categories="SimpleQuest.Questline"))
 	TArray<FGameplayTag> SerializedOfferOrder;
+
+	void RebuildOfferIndex();
 
 	/**
 	 * Every one of these is the Giver's OWN subscription on a tag in QuestTagsToGive, so no handler needs to ask

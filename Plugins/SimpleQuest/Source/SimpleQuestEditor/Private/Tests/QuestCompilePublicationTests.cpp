@@ -7,6 +7,7 @@
 #include "AssetRegistry/IAssetRegistry.h"
 #include "BlueprintFunctionLibs/SimpleQuestBlueprintLibrary.h"
 #include "Components/QuestGiverComponent.h"
+#include "Components/QuestTriggerComponent.h"
 #include "Components/QuestRewardRecipientComponent.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraphNode_Comment.h"
@@ -2889,6 +2890,59 @@ bool FQuestGiveKeepsItsSession::RunTest(const FString& Scenario)
 	return !HasAnyErrors();
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestTriggerOwnsTargets, "SimpleQuest.Runtime.Trigger.OriginalRecipients",
+	QuestCompilePublicationTests::Flags)
+bool FQuestTriggerOwnsTargets::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture First(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture Replaced(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture Last(*(TEXT("/Temp/") + UniqueName()));
+	const FQuestWorld Game;
+	FGameplayTagContainer Targets;
+	for (auto* Fixture : {&First, &Replaced, &Last})
+	{
+		auto& Graph = *Fixture->Graph;
+		Graph.SetQuestlineID(UniqueName());
+		SetReplay(Graph, true);
+		auto* Step = StartFirst(Graph);
+		if (!Step) return false;
+		Step->ObjectiveClass = UQuestEditingObjectiveProbe::StaticClass();
+		FQuestlineGraphCompiler Compiler;
+		if (!Compiler.Compile(&Graph)) return false;
+		Targets.AddTag(StepTag(Graph, TEXT("First")));
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, &Graph);
+	}
+	auto Probe = [&](UQuestlineGraph* Graph)
+	{
+		return Cast<UQuestEditingObjectiveProbe>(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(
+			Game.World, StepTag(*Graph, TEXT("First"))));
+	};
+	auto* Owner = Game.World->SpawnActor<AActor>();
+	auto* Trigger = NewObject<UQuestTriggerComponent>(Owner);
+	Trigger->AddTagsToTrigger(Targets);
+	Owner->AddInstanceComponent(Trigger);
+	Trigger->RegisterComponent();
+	if (!Trigger->HasBeenInitialized()) static_cast<UActorComponent*>(Trigger)->InitializeComponent();
+	if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
+	Game.World->GetTimerManager().Tick(0.01f);
+	auto* Before = Probe(Replaced.Graph);
+	if (!TestTrue(TEXT("All three recipients are live"), Probe(First.Graph) && Before && Probe(Last.Graph))) return false;
+	Probe(First.Graph)->OnTriggered = [&]
+	{
+		USimpleQuestBlueprintLibrary::EndQuestlineRun(Game.World, Replaced.Graph);
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Replaced.Graph);
+	};
+	Trigger->SendTriggerEvent();
+	auto* After = Probe(Replaced.Graph);
+	if (!TestTrue(TEXT("The middle objective was replaced inside the first callback"), After && After != Before)) return false;
+	TestEqual(TEXT("An independent listener still receives the action"), Probe(Last.Graph)->Triggers, 1);
+	TestEqual(TEXT("A replacement waits for a fresh trigger"), After->Triggers, 0);
+	Probe(First.Graph)->OnTriggered = nullptr;
+	Trigger->SendTriggerEvent();
+	return TestEqual(TEXT("The replacement receives the next action once"), After->Triggers, 1);
+}
+
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestGiveAllKeepsItsSession, "SimpleQuest.Runtime.GiveAllKeepsItsSession",
 	QuestCompilePublicationTests::Flags)
 void FQuestGiveAllKeepsItsSession::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
@@ -3215,6 +3269,30 @@ bool FQuestSaveDuringColdStart::RunTest(const FString&)
 		Cleanup();
 		return false;
 	}
+	// Reuse the cold package before the first load. A hold can launch a manual restore while capture is draining it.
+	const auto Restoring = MakeShared<FQuestWorld>();
+	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Temp/") + UniqueName()));
+	Source.Graph->SetQuestlineID(UniqueName());
+	auto* Step = StartFirst(*Source.Graph);
+	TArray<UQuestlineNode_Step*> Steps;
+	Source.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
+	if (!Step || Steps.Num() != 2 || !Wire(Step, TEXT("Any Outcome"), Steps[1], TEXT("Activate"))
+		|| !Compiler.Compile(Source.Graph)) { Cleanup(); return false; }
+	USimpleQuestBlueprintLibrary::StartQuestline(Restoring->World, Source.Graph);
+	const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(Restoring->World,
+		StepTag(*Source.Graph, TEXT("First")), TEXT("Cutscene"));
+	const TStrongObjectPtr<UQuestEditingStartObserver> Receiver(NewObject<UQuestEditingStartObserver>());
+	Receiver->FirstStart = [World = Restoring->World, Cold] { USimpleQuestBlueprintLibrary::RestoreQuestline(World, Cold); };
+	Restoring->Instance->GetSubsystem<USignalSubsystem>()->SubscribeMessage(StepTag(*Source.Graph, TEXT("Second")),
+		Receiver.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+	if (!Hold.IsValid() || !Complete(*Restoring, *Source.Graph, TEXT("First"),
+		FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")))) { Cleanup(); return false; }
+	TestEqual(TEXT("The successor is held"), Receiver->Starts, 0);
+	FSimpleQuestSaveSnapshot Partial;
+	const auto Status = USimpleQuestBlueprintLibrary::TryCaptureQuestState(Restoring->World, Partial);
+	TestEqual(TEXT("The drain started a cold restore"), Receiver->Starts, 1);
+	TestEqual(TEXT("Capture waits for the nested manual restore"), Status, EQuestSnapshotCaptureResult::Busy);
+	TestEqual(TEXT("The in-flight snapshot stays invalid"), Partial.Version, FSimpleQuestSaveSnapshot::InvalidVersion);
 	const auto Cancelled = MakeShared<FQuestWorld>();
 	const auto Accepted = MakeShared<FQuestWorld>();
 	if (!Cancelled->World || !Accepted->World)
@@ -3240,19 +3318,28 @@ bool FQuestSaveDuringColdStart::RunTest(const FString&)
 	Save->ProcessEvent(Request, Arguments.GetStructMemory());
 	USimpleQuestBlueprintLibrary::ResetQuestState(Cancelled->World);
 	USimpleQuestBlueprintLibrary::StartQuestline(Accepted->World, Cold);
-	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Cancelled, Accepted, Slot, Target, Cleanup]
+	// Asset validation and async completion can span several frames. Wait on the observable
+	// outcomes, and only retry Busy. A missing graph on a successful capture must fail immediately.
+	const double Deadline = FPlatformTime::Seconds() + 10.0;
+	ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Cancelled, Accepted, Restoring, Slot, Target, Cleanup, Cold, Deadline]
 	{
+		const auto* Started = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Accepted->World, Target);
+		if (!Started && FPlatformTime::Seconds() < Deadline) return false;
+		FSimpleQuestSaveSnapshot Result;
+		const auto Restored = USimpleQuestBlueprintLibrary::TryCaptureQuestState(Restoring->World, Result);
+		if (Restored == EQuestSnapshotCaptureResult::Busy && FPlatformTime::Seconds() < Deadline) return false;
 		ON_SCOPE_EXIT { Cleanup(); };
 		Cancelled->Instance->GetTimerManager().Tick(0.016f);
 		TestFalse(TEXT("QuickStart never writes a requested slot from a replacement session"), UGameplayStatics::DoesSaveGameExist(Slot, 0));
 		TestNull(TEXT("The old async callback does not restart the reset session"),
 			USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Cancelled->World, Target));
-		TestNotNull(TEXT("An identical request in a separate session does finish"),
-			USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Accepted->World, Target));
-		FSimpleQuestSaveSnapshot Result;
+		TestNotNull(TEXT("An identical request in a separate session does finish"), Started);
+		TestEqual(TEXT("Capture resumes after the nested restore"), Restored, EQuestSnapshotCaptureResult::Captured);
+		TestTrue(TEXT("The snapshot contains the graph registered by the nested restore"), Result.ActiveGraphs.Contains(Cold.ToSoftObjectPath()));
 		TestEqual(TEXT("Capture resumes after all starts finish"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(Accepted->World, Result),
 			EQuestSnapshotCaptureResult::Captured);
-	}, 0.3f));
+		return true;
+	}));
 	return true;
 }
 

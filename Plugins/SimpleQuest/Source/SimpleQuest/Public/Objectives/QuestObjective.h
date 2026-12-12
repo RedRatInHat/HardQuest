@@ -11,6 +11,7 @@
 #include "Quests/Types/QuestObjectiveTriggerContext.h"
 #include "Quests/Types/QuestRoleSourceInfo.h"
 #include "Quests/Types/SimpleQuestObjectiveSaveState.h"
+#include "Quests/Types/QuestRunToken.h"
 #include "QuestObjective.generated.h"
 
 
@@ -213,7 +214,7 @@ public:
 	
 protected:
 	/** Keep synchronous observers from capturing the quest midway through an objective state change. */
-	[[nodiscard]] TOptional<TGuardValue<bool>> GuardQuestStateChange() const;
+	[[nodiscard]] FQuestStateChange GuardQuestStateChange() const;
 
 	/**
 	 * Set the initial conditions for the quest step. This event may be overridden to provide a convenient place

@@ -50,15 +50,11 @@ void UQuestObjective::DispatchTryCompleteObjective(const FQuestObjectiveTriggerC
 	TryCompleteObjective(InContext);
 }
 
-TOptional<TGuardValue<bool>> UQuestObjective::GuardQuestStateChange() const
+FQuestStateChange UQuestObjective::GuardQuestStateChange() const
 {
 	const UWorld* World = GetWorld();
 	const UGameInstance* Instance = World ? World->GetGameInstance() : nullptr;
-	if (UQuestManagerSubsystem* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
-	{
-		return TOptional<TGuardValue<bool>>(InPlace, Manager->bAdvancingQuestState, true);
-	}
-	return {};
+	return FQuestStateChange(Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr);
 }
 
 FQuestObjectiveTriggerContext UQuestObjective::ResolveTriggerContext(const FQuestObjectiveTriggerContext& AdopterContext) const

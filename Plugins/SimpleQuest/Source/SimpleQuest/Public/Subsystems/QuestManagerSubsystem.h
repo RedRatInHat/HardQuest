@@ -24,6 +24,7 @@
 #include "QuestManagerSubsystem.generated.h"
 
 
+enum class EQuestSnapshotCaptureResult : uint8;
 struct FQuestGiveBlockedEvent;
 struct FQuestProgressRefusedEvent;
 struct FQuestGraphResolution;
@@ -445,6 +446,10 @@ protected:
 
 private:
 	friend class UQuestGiverComponent;
+	friend class UQuestTriggerComponent;
+	friend class FQuestStateChange;
+	EQuestSnapshotCaptureResult SnapshotReadiness() const;
+	EQuestSnapshotCaptureResult TryCaptureState(FSimpleQuestSaveSnapshot& OutSnapshot);
 
 	void LoadCompiledDisplayIni() const;
 	
@@ -519,7 +524,7 @@ private:
 	bool bReplayingParkedActivations = false;
 	bool bReplayRequested = false;
 	bool bDrainingAdvancementHoldsForCapture = false;
-	bool bAdvancingQuestState = false;
+	int32 OperationDepth = 0;
 
 	/** Releases pacing before a save, including requests from callbacks during the drain. */
 	int32 DrainAdvancementHoldsForCapture();
@@ -582,10 +587,14 @@ private:
 	FGuid GetNodeSaveKey(const UQuestNodeBase& Node) const;
 	UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
 	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
-	FQuestRunToken CaptureRun(UQuestlineGraph* Root) const;
-	TArray<TPair<FGameplayTag, FQuestRunToken>> CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags) const;
-	TArray<TPair<FGameplayTag, FQuestRunToken>> CaptureGiveTargets(FGameplayTag QuestTag) const;
-	bool HasCurrentActivationTarget(const TArray<TPair<FGameplayTag, FQuestRunToken>>& Targets) const;
+	FQuestRunToken CaptureRun(UQuestlineGraph* Root, UQuestStep* ActiveStep = nullptr) const;
+	enum class ETargetScope : uint8 { Run, LiveObjective };
+	FQuestDispatchTargets CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags,
+		ETargetScope Scope = ETargetScope::Run) const;
+	FQuestDispatchTargets CaptureGiveTargets(FGameplayTag QuestTag) const;
+	bool HasCurrentActivationTarget(const FQuestDispatchTargets& Targets) const;
+    void VisitCurrentTargets(const FQuestDispatchTargets& Targets,
+        TFunctionRef<void(FGameplayTag, const FQuestRunToken&)> Action) const;
 	void GiveEnabledQuests(UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context);
 	bool IsCurrentRun(const FQuestRunToken& Token) const;
 	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
@@ -854,8 +863,7 @@ private:
 	void HandleOnNodeTriggerSatisfied(UQuestStep* Step, FQuestObjectiveTriggerContext Context);
 	UFUNCTION()
 	void HandleOnNodeStarted(UQuestNodeBase* Node, FGameplayTag InContextualTag);
-	template <typename TargetRange>
-	bool DeactivateTargets(const TargetRange& Targets, TFunctionRef<bool()> IsCurrentRun);
+	struct FContinuation;
 	UFUNCTION()
 	void HandleOnNodeActivationRefused(UQuestNodeBase* Node, FGameplayTag InContextualTag);
 	
