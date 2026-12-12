@@ -716,6 +716,12 @@ struct FQuestTagRedirectTransaction
 namespace
 {
 	TMap<FName, FName> RestoredTagReferences;
+	struct FUnwrittenTagRedirect
+	{
+		FName Expected;
+		FName Desired;
+	};
+	TMap<FName, FUnwrittenTagRedirect> PendingUndoWrites;
 	const FString TagConfigSection = TEXT("[/Script/GameplayTags.GameplayTagsSettings]");
 	const FString TagRedirectPrefix = TEXT("+GameplayTagRedirects=");
 
@@ -759,7 +765,7 @@ namespace
 			return true;
 		}
 
-		bool Write(const TMap<FName, FName>& Changes) const
+		bool WriteDisk(const TMap<FName, FName>& Changes) const
 		{
 			if (Changes.IsEmpty()) return true;
 			TArray<FString> Lines;
@@ -805,20 +811,23 @@ namespace
 				UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("WriteGameplayTagRedirects: failed to write '%s'"), *Path);
 				return false;
 			}
+			return true;
+		}
 
-			// Reloading the array would append +config entries again. Change only the committed keys in memory.
+		static void RefreshSettings(const TMap<FName, FName>& Changes)
+		{
+			if (Changes.IsEmpty()) return;
+			// Reloading the array would append +config entries again. Change only the affected keys in memory.
 			auto& RedirectsInMemory = GetMutableDefault<UGameplayTagsSettings>()->GameplayTagRedirects;
 			RedirectsInMemory.RemoveAll([&Changes](const FGameplayTagRedirect& Redirect) { return Changes.Contains(Redirect.OldTagName); });
-			for (FName Old : Keys)
+			for (const auto& [Old, New] : Changes)
 			{
-				const FName New = Changes.FindRef(Old);
 				if (New.IsNone()) continue;
 				FGameplayTagRedirect& Redirect = RedirectsInMemory.AddDefaulted_GetRef();
 				Redirect.OldTagName = Old;
 				Redirect.NewTagName = New;
 			}
 			UGameplayTagsManager::Get().EditorRefreshGameplayTagTree();
-			return true;
 		}
 	};
 
@@ -839,13 +848,17 @@ namespace
 			FTagRedirectConfig Config;
 			if (!Config.Read()) return;
 			TMap<FName, FName> Updates;
+			TMap<FName, FName> Restored;
 			for (const auto& [Old, New] : Desired)
 			{
 				const FName Current = Config.Redirects.FindRef(Old);
-				if (Current == New) continue;
-				if (Current == Expected.FindRef(Old))
+				const FName ExpectedValue = Expected.FindRef(Old);
+				const auto* Unwritten = PendingUndoWrites.Find(Old);
+				if (Current == New || Current == ExpectedValue
+					|| (Unwritten && Unwritten->Expected == Current && Unwritten->Desired == ExpectedValue))
 				{
-					Updates.Add(Old, New);
+					if (Current != New) Updates.Add(Old, New);
+					Restored.Add(Old, New);
 				}
 				else
 				{
@@ -853,13 +866,20 @@ namespace
 						*Old.ToString());
 				}
 			}
-			if (!Config.Write(Updates)) return;
+			const bool bWritten = Config.WriteDisk(Updates);
+			for (const auto& [Old, New] : Restored)
+			{
+				if (!bWritten && Updates.Contains(Old)) PendingUndoWrites.Add(Old, {Config.Redirects.FindRef(Old), New});
+				else PendingUndoWrites.Remove(Old);
+			}
+			// UE has already committed to undoing the asset. Keep the live tag projection consistent even if the INI
+			// is temporarily read-only. The next publication retries the same compare-and-write on disk.
+			FTagRedirectConfig::RefreshSettings(Restored);
 			for (const auto& [Old, New] : Changes->LateRenames)
 			{
 				// The original Modify records already own immediate changes. A retry moved references after that
 				// transaction, so redo or undo those when the restored graph has registered the destination.
-				const FName Current = Config.Redirects.FindRef(Old);
-				if (Current != Expected.FindRef(Old) && Current != Desired.FindRef(Old)) continue;
+				if (!Restored.Contains(Old)) continue;
 				RestoredTagReferences.Add(bRedo ? Old : New, bRedo ? New : Old);
 			}
 		}
@@ -892,11 +912,49 @@ void FSimpleQuestEditorUtilities::ApplyRestoredTagReferences()
 	ApplyTagRenamesToLoadedAssets(Ready);
 }
 
+bool FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo()
+{
+	return !PendingUndoWrites.IsEmpty();
+}
+
+bool FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()
+{
+	if (PendingUndoWrites.IsEmpty()) return true;
+	FTagRedirectConfig Config;
+	if (!Config.Read()) return false;
+	TMap<FName, FName> Updates;
+	TMap<FName, FName> ExternalChanges;
+	for (auto It = PendingUndoWrites.CreateIterator(); It; ++It)
+	{
+		const FName Current = Config.Redirects.FindRef(It.Key());
+		if (Current == It.Value().Desired)
+		{
+			It.RemoveCurrent();
+		}
+		else if (Current == It.Value().Expected)
+		{
+			Updates.Add(It.Key(), It.Value().Desired);
+		}
+		else
+		{
+			UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("Cannot restore redirect '%s': it changed on disk while waiting for a write."),
+				*It.Key().ToString());
+			ExternalChanges.Add(It.Key(), Current);
+			It.RemoveCurrent();
+		}
+	}
+	FTagRedirectConfig::RefreshSettings(ExternalChanges);
+	if (!Config.WriteDisk(Updates)) return false;
+	PendingUndoWrites.Reset();
+	return true;
+}
+
 bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded,
 	const TSharedPtr<FQuestTagRedirectTransaction>& Transaction, bool bLate)
 {
 	OutAdded = 0;
 	if (Renames.IsEmpty()) return true;
+	if (!FlushPendingTagRedirectUndo()) return false;
 
 	FTagRedirectConfig Config;
 	if (!Config.Read()) return false;
@@ -1038,7 +1096,8 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 	{
 		if (ExistingRedirects.FindRef(It.Key()) == It.Value()) It.RemoveCurrent();
 	}
-	if (!Config.Write(Changes)) return false;
+	if (!Config.WriteDisk(Changes)) return false;
+	FTagRedirectConfig::RefreshSettings(Changes);
 
 	if (Transaction)
 	{

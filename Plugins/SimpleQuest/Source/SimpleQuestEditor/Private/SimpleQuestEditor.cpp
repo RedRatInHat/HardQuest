@@ -983,7 +983,8 @@ void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const 
 
 void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* Package, FObjectPostSaveContext Context)
 {
-	if ((UnsavedTagRenames.IsEmpty() && PendingRedirectWrites.IsEmpty()) || !Context.SaveSucceeded() || !Context.IsUpdatingLoadedPath()
+	const bool bUndoNeedsWrite = FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo();
+	if ((UnsavedTagRenames.IsEmpty() && PendingRedirectWrites.IsEmpty() && !bUndoNeedsWrite) || !Context.SaveSucceeded() || !Context.IsUpdatingLoadedPath()
 		|| (Context.GetSaveFlags() & SAVE_FromAutosave) != 0 || Context.IsProceduralSave()) return;
 	FString SavedPackageName;
 	if (!FPackageName::TryConvertFilenameToLongPackageName(Filename, SavedPackageName) || SavedPackageName != Package->GetName()) return;
@@ -1006,7 +1007,7 @@ void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* 
 	}
 
 	// Tag swaps can dirty referencers. Run them outside the engine's package-save callback.
-	if (!bBatchActive && (!SavedQuestCompilations.IsEmpty() || !PendingRedirectWrites.IsEmpty()) && !SavedCompilationTicker.IsValid())
+	if (!bBatchActive && (!SavedQuestCompilations.IsEmpty() || !PendingRedirectWrites.IsEmpty() || bUndoNeedsWrite) && !SavedCompilationTicker.IsValid())
 	{
 		SavedCompilationTicker = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateRaw(this, &FSimpleQuestEditor::FlushSavedCompilations));
@@ -1017,7 +1018,7 @@ bool FSimpleQuestEditor::FlushSavedCompilations(float)
 {
 	if (bBatchActive) return true;
 	SavedCompilationTicker.Reset();
-	if (!SavedQuestCompilations.IsEmpty() || !PendingRedirectWrites.IsEmpty())
+	if (!SavedQuestCompilations.IsEmpty() || !PendingRedirectWrites.IsEmpty() || FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo())
 	{
 		BeginCompileBatch();
 		EndCompileBatch();
@@ -1086,6 +1087,7 @@ void FSimpleQuestEditor::EndCompileBatch()
 
 void FSimpleQuestEditor::FlushTagRenames()
 {
+	if (!FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()) return;
 	TMap<TSharedPtr<FQuestTagRedirectTransaction>, TMap<FName, FName>> Previous;
 	TMap<FName, FName> Current;
 	for (const auto& [Old, Pending] : PendingRedirectWrites)

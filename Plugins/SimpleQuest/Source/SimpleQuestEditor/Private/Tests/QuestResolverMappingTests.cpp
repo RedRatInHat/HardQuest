@@ -14,6 +14,7 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/FileHelper.h"
 #include "Misc/ScopeExit.h"
 #include "Nodes/QuestlineNode_Entry.h"
 #include "Nodes/QuestlineNode_Exit.h"
@@ -1585,7 +1586,11 @@ bool FQuestResolver_PreserveRewardMembership::RunTest(const FString& Format)
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_TagRenameUndo, "SimpleQuest.Resolver.Apply.TagRenameUndo", TestFlags)
 void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("Immediate"), TEXT("RetryThenUndo"), TEXT("UndoThenRetry")};
+	Commands = {TEXT("Immediate")};
+#if PLATFORM_WINDOWS
+	Commands.Append({TEXT("RetryThenUndo"), TEXT("UndoThenRetry"), TEXT("ReadOnlyDuringUndo")});
+#endif
+	Names = Commands;
 }
 
 bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
@@ -1642,11 +1647,12 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	Step->NodeLabel = Original;
 	FQuestInPlacePlan Reviewed, Applied;
 	if (!bExported || !Module.PlanInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, false, Reviewed, Error)) return false;
-	const bool bRetry = Scenario != TEXT("Immediate");
+	const bool bRetry = Scenario == TEXT("RetryThenUndo") || Scenario == TEXT("UndoThenRetry");
+	const bool bUndoFileLocked = Scenario == TEXT("ReadOnlyDuringUndo");
 	const FString TagConfig = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
 	auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
 	const bool bOriginalReadOnly = Platform.IsReadOnly(*TagConfig);
-	ON_SCOPE_EXIT { if (bRetry) Platform.SetReadOnly(*TagConfig, bOriginalReadOnly); };
+	ON_SCOPE_EXIT { if (bRetry || bUndoFileLocked) Platform.SetReadOnly(*TagConfig, bOriginalReadOnly); };
 	if (bRetry)
 	{
 		if (!TestTrue(TEXT("Make the tag INI temporarily unwritable"), Platform.SetReadOnly(*TagConfig, true))) return false;
@@ -1698,11 +1704,31 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	if (!TestTrue(TEXT("Apply renames the Step and its loaded DataTable reference"),
 		New.IsValid() && New != Old && Step->NodeLabel.EqualTo(Renamed) && TableTag() == New && HasCompiledExport(New))) return false;
 	TestEqual(TEXT("A cold reference follows the published rename"), ReloadReference(), New);
+	const FString OldRedirect = FString::Printf(TEXT("OldTagName=\"%s\""), *Old.ToString());
+	const auto HasDiskRedirect = [&]
+	{
+		FString Contents;
+		return FFileHelper::LoadFileToString(Contents, *TagConfig) && Contents.Contains(OldRedirect);
+	};
+	if (bUndoFileLocked)
+	{
+		if (!TestTrue(TEXT("The applied redirect is on disk before the INI is locked"), HasDiskRedirect())
+			|| !TestTrue(TEXT("Make the tag INI unwritable during Undo"), Platform.SetReadOnly(*TagConfig, true))) return false;
+		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, 1);
+	}
 	TestTrue(TEXT("One Undo restores both the old label and the old table value"),
 		GEditor->UndoTransaction() && Step->NodeLabel.EqualTo(Original) && TableTag() == Old);
 	TestTrue(TEXT("The old compiled object still belongs to the asset after Undo"), HasCompiledExport(Old));
 	TestEqual(TEXT("The original name is registered again after Undo"), FGameplayTag::RequestGameplayTag(Old.GetTagName(), false), Old);
 	TestEqual(TEXT("A cold reference agrees with the loaded table immediately after Undo"), ReloadReference(), Old);
+	if (bUndoFileLocked)
+	{
+		TestTrue(TEXT("Undo leaves the existing file intact while it is locked"), HasDiskRedirect());
+		if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
+		Module.BeginCompileBatch();
+		Module.EndCompileBatch();
+		TestFalse(TEXT("A later publication retries the Undo write"), HasDiskRedirect());
+	}
 	TestTrue(TEXT("One Redo restores both new values"),
 		GEditor->RedoTransaction() && Step->NodeLabel.EqualTo(Renamed) && TableTag() == New);
 	TestTrue(TEXT("The new compiled object belongs to the asset after Redo"), HasCompiledExport(New));

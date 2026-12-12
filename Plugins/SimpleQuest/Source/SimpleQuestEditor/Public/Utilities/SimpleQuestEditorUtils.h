@@ -328,6 +328,8 @@ public:
 	static bool TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded,
 		const TSharedPtr<FQuestTagRedirectTransaction>& Transaction = nullptr, bool bLate = false);
 	static void ApplyRestoredTagReferences();
+	static bool HasPendingTagRedirectUndo();
+	static bool FlushPendingTagRedirectUndo();
 	
 	/**
 	 * Remove redirect entries by OldTagName, preserving every other line in the file verbatim. The inverse of
