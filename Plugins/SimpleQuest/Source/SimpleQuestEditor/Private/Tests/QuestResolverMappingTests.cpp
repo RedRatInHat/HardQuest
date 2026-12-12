@@ -1820,11 +1820,17 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestObserverRenamePreservesSubscriptions,
 	"SimpleQuest.Resolver.Apply.ObserverRenamePreservesSubscriptions", TestFlags)
 void FQuestObserverRenamePreservesSubscriptions::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("LoadedBlueprint"), TEXT("UnloadedBlueprint")};
+	Names = Commands = {TEXT("LoadedBlueprint"), TEXT("UnloadedBlueprint"), TEXT("LoadedFactObserver"),
+		TEXT("UnloadedFactObserver"), TEXT("MixedObserver"), TEXT("IndependentObserversUndoRedo")};
 }
 
 bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario)
 {
+	const bool bSeparateObservers = Scenario == TEXT("IndependentObserversUndoRedo");
+	const bool bPlainFactObserver = Scenario.EndsWith(TEXT("FactObserver")) || bSeparateObservers;
+	const bool bMixed = Scenario == TEXT("MixedObserver");
+	const bool bCold = Scenario.StartsWith(TEXT("Unloaded"));
+	const bool bCheckFacts = bPlainFactObserver || bMixed;
 	const FString ID = TEXT("ObservedRename_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
 	Fixture.Graph->SetQuestlineID(ID);
@@ -1847,18 +1853,48 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 	UPackage* Package = CreatePackage(*BlueprintPackage);
 	auto* Blueprint = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), Package, TEXT("BP_Observer"), BPTYPE_Normal);
 	if (!Blueprint || !Blueprint->SimpleConstructionScript) return false;
-	auto* Node = Blueprint->SimpleConstructionScript->CreateNode(UQuestObserverComponent::StaticClass(), TEXT("QuestObserver"));
+	UClass* ObserverClass = bPlainFactObserver ? USimpleCoreObserverComponent::StaticClass() : UQuestObserverComponent::StaticClass();
+	auto* Node = Blueprint->SimpleConstructionScript->CreateNode(ObserverClass, TEXT("QuestObserver"));
 	Blueprint->SimpleConstructionScript->AddNode(Node);
+	USCS_Node* SiblingNode = nullptr;
+	if (bSeparateObservers)
+	{
+		SiblingNode = Blueprint->SimpleConstructionScript->CreateNode(ObserverClass, TEXT("OtherObserver"));
+		Blueprint->SimpleConstructionScript->AddNode(SiblingNode);
+	}
 	FKismetEditorUtilities::CompileBlueprint(Blueprint);
-	auto* Component = Cast<UQuestObserverComponent>(Node->ComponentTemplate);
+	auto* Component = Cast<USimpleCoreObserverComponent>(Node->ComponentTemplate);
 	if (!Component) return false;
 	FObservedQuestEventSettings Started, Completed;
 	Started.bObserveStarted = true;
 	Started.bObserveCompleted = false;
 	Completed.bObserveStarted = false;
 	Completed.bObserveCompleted = true;
-	Component->AddObservedTag(Old, Started);
-	Component->AddObservedTag(New, Completed);
+	if (auto* QuestObserver = Cast<UQuestObserverComponent>(Component))
+	{
+		QuestObserver->AddObservedTag(Old, Started);
+		if (!bMixed) QuestObserver->AddObservedTag(New, Completed);
+	}
+	FObservedFactSettings Added, Removed;
+	Added.bObserveAdded = true;
+	Added.bObserveRemoved = false;
+	Added.Routing = FSignalRoutingDefaults::ExactOnly;
+	Removed.bObserveAdded = false;
+	Removed.bObserveRemoved = true;
+	Removed.Routing = FSignalRoutingDefaults::HierarchicalSubscribe;
+	auto* Sibling = SiblingNode ? Cast<USimpleCoreObserverComponent>(SiblingNode->ComponentTemplate) : nullptr;
+	if (bSeparateObservers && !TestNotNull(TEXT("The sibling component owns its own subscriptions"), Sibling)) return false;
+	if (bCheckFacts)
+	{
+		Component->AddObservedFact(Old, Added);
+		(bSeparateObservers ? Sibling : Component)->AddObservedFact(New, Removed);
+	}
+	const auto HasSettings = [](const USimpleCoreObserverComponent* Observer, FGameplayTag Key, const FObservedFactSettings& Expected)
+	{
+		const FObservedFactSettings* Settings = Observer ? Observer->GetObservedFacts().Find(Key) : nullptr;
+		return Settings && Settings->bObserveAdded == Expected.bObserveAdded
+			&& Settings->bObserveRemoved == Expected.bObserveRemoved && Settings->Routing == Expected.Routing;
+	};
 	ON_SCOPE_EXIT
 	{
 		if (UPackage* Current = FindPackage(nullptr, *BlueprintPackage))
@@ -1870,7 +1906,7 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 		IFileManager::Get().Delete(*Filename);
 		IFileManager::Get().DeleteDirectory(*FPaths::GetPath(Filename));
 	};
-	if (Scenario == TEXT("UnloadedBlueprint"))
+	if (bCold)
 	{
 		FAssetRegistryModule::AssetCreated(Blueprint);
 		FSavePackageArgs Args;
@@ -1889,8 +1925,35 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 		if (!TestTrue(TEXT("The authored subscriptions are genuinely cold at compile time"),
 			UPackageTools::UnloadPackages(Unload) && BlueprintPath.ResolveObject() == nullptr)) return false;
 	}
+	if (bSeparateObservers)
+	{
+		TMap<FString, FString> Files;
+		TArray<FString> Warnings;
+		FString Error;
+		const FText Original = Step->NodeLabel;
+		Step->NodeLabel = INVTEXT("Renamed");
+		auto& Module = ISimpleQuestEditorModule::Get();
+		const bool bExported = Module.ExportQuestline(Fixture.Graph, TEXT("TSV"), nullptr, Files, Warnings, Error);
+		Step->NodeLabel = Original;
+		FQuestInPlacePlan Reviewed, Applied;
+		if (!bExported || !Module.PlanInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, false, Reviewed, Error)) return false;
+		{
+			const FScopedTransaction Transaction(INVTEXT("Migrate an observer subscription"));
+			if (!TestTrue(TEXT("Each observer can independently subscribe to the new name"),
+				Module.ApplyInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, false, false, Reviewed, Applied, Error))) return false;
+		}
+		const auto KeysMatch = [&](FGameplayTag Key)
+		{
+			return Component->GetObservedFacts().Num() == 1 && HasSettings(Component, Key, Added)
+				&& Sibling->GetObservedFacts().Num() == 1 && HasSettings(Sibling, New, Removed);
+		};
+		return TestTrue(TEXT("Apply preserves both independently authored settings and routing"), KeysMatch(New))
+			&& TestTrue(TEXT("Native Undo restores only the moved observer key"), GEditor->UndoTransaction() && KeysMatch(Old))
+			&& TestTrue(TEXT("Native Redo reapplies only that key"), GEditor->RedoTransaction() && KeysMatch(New));
+	}
 	Step->NodeLabel = INVTEXT("Renamed");
-	AddExpectedMessagePlain(TEXT("Cannot publish this rename: ObservedTags"), EAutomationExpectedMessageFlags::Contains, 1);
+	AddExpectedMessagePlain(bCheckFacts ? TEXT("Cannot publish this rename: ObservedFacts") : TEXT("Cannot publish this rename: ObservedTags"),
+		EAutomationExpectedMessageFlags::Contains, 1);
 	if (!TestTrue(TEXT("Compilation refuses the conflicting tag migration before publication"), !Compiler.Compile(Fixture.Graph)
 		&& Fixture.Graph->GetCompiledNodes().Contains(Old.GetTagName()) && Compiler.GetDetectedRenames().IsEmpty())) return false;
 	if (!Component)
@@ -1899,12 +1962,27 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 		if (Blueprint && Blueprint->SimpleConstructionScript)
 		{
 			Node = Blueprint->SimpleConstructionScript->FindSCSNode(TEXT("QuestObserver"));
-			if (Node) Component = Cast<UQuestObserverComponent>(Node->ComponentTemplate);
+			if (Node) Component = Cast<USimpleCoreObserverComponent>(Node->ComponentTemplate);
 		}
 	}
 	if (!Component) return false;
-	const FObservedQuestEventSettings* A = Component->GetObservedTags().Find(Old);
-	const FObservedQuestEventSettings* B = Component->GetObservedTags().Find(New);
+	if (bCheckFacts)
+	{
+		if (bMixed)
+		{
+			AddExpectedMessagePlain(TEXT("Cannot rename ObservedFacts"), EAutomationExpectedMessageFlags::Contains, 1);
+			if (!TestEqual(TEXT("The direct rename rejects a collision before modifying either map"),
+				Component->ApplyTagRenames({{Old.GetTagName(), New.GetTagName()}}), 0)) return false;
+			const auto* QuestObserver = CastChecked<UQuestObserverComponent>(Component);
+			if (!TestTrue(TEXT("The other map remains untouched"), QuestObserver->GetObservedTags().Num() == 1
+				&& QuestObserver->GetObservedTags().Contains(Old))) return false;
+		}
+		return TestTrue(TEXT("Both fact subscriptions keep their flags and routing"), Component->GetObservedFacts().Num() == 2
+			&& HasSettings(Component, Old, Added) && HasSettings(Component, New, Removed));
+	}
+	const auto* QuestObserver = CastChecked<UQuestObserverComponent>(Component);
+	const FObservedQuestEventSettings* A = QuestObserver->GetObservedTags().Find(Old);
+	const FObservedQuestEventSettings* B = QuestObserver->GetObservedTags().Find(New);
 	return TestTrue(TEXT("Both authored subscriptions still have their original flags"), A && B
 		&& A->bObserveStarted && !A->bObserveCompleted && !B->bObserveStarted && B->bObserveCompleted);
 }

@@ -232,52 +232,17 @@ void UQuestObserverComponent::BroadcastAnyQuestEvent(FGameplayTag QuestTag, FGam
 	OnAnyQuestEvent.Broadcast(Report);
 }
 
-bool UQuestObserverComponent::FindObservedTagRenameConflict(const TMap<FName, FName>& Renames, FName& First, FName& Second, FName& Target) const
+bool UQuestObserverComponent::FindTagRenameConflict(const TMap<FName, FName>& Renames,
+	FObservedTagRenameConflict& OutConflict) const
 {
-	TMap<FName, FName> SourceByTarget;
-	for (const auto& Entry : ObservedTags)
-	{
-		const FName Source = Entry.Key.GetTagName();
-		const FName* Destination = Renames.Find(Source);
-		const FName Final = Destination ? *Destination : Source;
-		if (const FName* Prior = SourceByTarget.Find(Final))
-		{
-			First = *Prior;
-			Second = Source;
-			Target = Final;
-			return true;
-		}
-		SourceByTarget.Add(Final, Source);
-	}
-	return false;
+	return Super::FindTagRenameConflict(Renames, OutConflict) || FindTagRenameConflictIn(ObservedTags, Renames,
+		GET_MEMBER_NAME_CHECKED(UQuestObserverComponent, ObservedTags), OutConflict);
 }
 
-int32 UQuestObserverComponent::ApplyTagRenames(const TMap<FName, FName>& Renames)
+int32 UQuestObserverComponent::ApplyValidatedTagRenames(const TMap<FName, FName>& Renames, bool& bModified)
 {
-	// Stage the rekey before modifying either map. A chain can legally free a key another entry is moving into.
-	TMap<FGameplayTag, FObservedQuestEventSettings> Rekeyed;
-	int32 Moved = 0;
-	for (const auto& [Key, Settings] : ObservedTags)
-	{
-		const FName* Name = Renames.Find(Key.GetTagName());
-		const FGameplayTag NewTag = Name ? FGameplayTag::RequestGameplayTag(*Name, false) : FGameplayTag();
-		const FGameplayTag Final = NewTag.IsValid() ? NewTag : Key;
-		if (Rekeyed.Contains(Final))
-		{
-			UE_LOG(LogSimpleQuestSubscription, Warning, TEXT("Cannot rename ObservedTags on '%s': more than one subscription would use '%s'."),
-				*GetPathName(), *Final.ToString());
-			return 0;
-		}
-		Moved += Final != Key;
-		Rekeyed.Add(Final, Settings);
-	}
-	const int32 BaseCount = Super::ApplyTagRenames(Renames);
-	if (Moved > 0)
-	{
-		if (BaseCount == 0) Modify(false);
-		ObservedTags = MoveTemp(Rekeyed);
-	}
-	return BaseCount + Moved;
+	const int32 BaseCount = Super::ApplyValidatedTagRenames(Renames, bModified);
+	return BaseCount + RekeyObservedTags(ObservedTags, Renames, bModified);
 }
 
 int32 UQuestObserverComponent::RemoveTags(const TArray<FGameplayTag>& TagsToRemove)

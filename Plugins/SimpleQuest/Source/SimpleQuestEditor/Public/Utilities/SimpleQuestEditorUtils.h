@@ -327,6 +327,7 @@ public:
 	static TSharedPtr<FQuestTagRedirectTransaction> RecordTagRedirectTransaction(UObject& Owner);
 	static bool TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded,
 		const TSharedPtr<FQuestTagRedirectTransaction>& Transaction = nullptr);
+	/** Rejects duplicate destination keys in any authored observer subscription map before publication. */
 	static bool FindObserverTagRenameConflict(const TMap<FName, FName>& Renames, FString& OutError);
 	static int32 ApplyPublishedTagRenames(const TMap<FName, FName>& Renames,
 		const TSharedPtr<FQuestTagRedirectTransaction>& Owner, bool bDeferred);
@@ -360,7 +361,8 @@ public:
 	 * USTRUCTs, FInstancedStruct interiors, or TMap / TArray element types other than FGameplayTag - those fields heal naturally on
 	 * next BP load via UE's deserialization redirect.
 	 *
-	 * Returns the number of UBlueprint assets modified (and marked dirty).
+	 * Authored observer maps on native default components, SCS templates and inherited overrides are rekeyed through
+	 * the component's API. Returns the number of modified Blueprint assets.
 	 */
 	static int32 ApplyTagRenamesToLoadedBlueprintCDOs(const TMap<FName, FName>& Renames);
 	

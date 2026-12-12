@@ -1248,15 +1248,16 @@ bool FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()
 bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName, FName>& Renames, FString& OutError)
 {
 	if (Renames.IsEmpty()) return false;
-	const auto CheckObserver = [&Renames, &OutError](const UQuestObserverComponent& Observer, const FString& PackageName)
+	const auto CheckObserver = [&Renames, &OutError](const USimpleCoreObserverComponent& Observer, const FString& PackageName)
 	{
-		FName First, Second, Target;
-		if (!Observer.FindObservedTagRenameConflict(Renames, First, Second, Target)) return false;
-		OutError = FString::Printf(TEXT("Cannot publish this rename: ObservedTags in '%s' (%s) maps '%s' and '%s' to '%s'. Resolve the two subscriptions before compiling."),
-			*PackageName, *Observer.GetName(), *First.ToString(), *Second.ToString(), *Target.ToString());
+		FObservedTagRenameConflict Conflict;
+		if (!Observer.FindTagRenameConflict(Renames, Conflict)) return false;
+		OutError = FString::Printf(TEXT("Cannot publish this rename: %s in '%s' (%s) maps '%s' and '%s' to '%s'. Resolve the two subscriptions before compiling."),
+			*Conflict.Property.ToString(), *PackageName, *Observer.GetPathName(Observer.GetPackage()),
+			*Conflict.First.ToString(), *Conflict.Second.ToString(), *Conflict.Target.ToString());
 		return true;
 	};
-	for (TObjectIterator<UQuestObserverComponent> It; It; ++It)
+	for (TObjectIterator<USimpleCoreObserverComponent> It; It; ++It)
 	{
 		const UPackage* Package = It->GetPackage();
 		if (Package->HasAnyPackageFlags(PKG_PlayInEditor | PKG_ForDiffing)) continue;
@@ -1285,7 +1286,20 @@ bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName
 		return Names;
 	};
 	TSet<FName> Packages;
-	for (const auto& [Old, New] : Renames) Packages.Append(ReadPackages(Old).Intersect(ReadPackages(New)));
+	TMap<FName, TSet<FName>> ReferencersByDestination;
+	for (const auto& [Old, New] : Renames)
+	{
+		if (Old == New) continue;
+		TSet<FName> Referencers = ReadPackages(Old);
+		TSet<FName>& Previous = ReferencersByDestination.FindOrAdd(New);
+		Packages.Append(Previous.Intersect(Referencers));
+		Previous.Append(MoveTemp(Referencers));
+	}
+	for (const auto& [Destination, Referencers] : ReferencersByDestination)
+	{
+		const FName* MovedTo = Renames.Find(Destination);
+		if (!MovedTo || *MovedTo == Destination) Packages.Append(Referencers.Intersect(ReadPackages(Destination)));
+	}
 	for (FName Name : Packages)
 	{
 		const FString SourceName = Name.ToString();
@@ -1301,7 +1315,7 @@ bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName
 			FPaths::CreateTempFilename(*DiffDirectory, TEXT("SimpleQuestObserverRename_"), *Extension));
 		if (Files.Copy(*DiffFile, *SourceFile, false) != COPY_OK)
 		{
-			OutError = FString::Printf(TEXT("Cannot check ObservedTags in '%s' before publishing this rename: the saved package could not be copied for inspection."), *SourceName);
+			OutError = FString::Printf(TEXT("Cannot check observer subscriptions in '%s' before publishing this rename: the saved package could not be copied for inspection."), *SourceName);
 			return true;
 		}
 		ON_SCOPE_EXIT { Files.Delete(*DiffFile); };
@@ -1309,13 +1323,13 @@ bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName
 		UPackage* Inspection = DiffUtils::LoadPackageForDiff(FPackagePath::FromLocalPath(DiffFile), Source);
 		if (!Inspection)
 		{
-			OutError = FString::Printf(TEXT("Cannot check ObservedTags in '%s' before publishing this rename: the saved package could not be read."), *SourceName);
+			OutError = FString::Printf(TEXT("Cannot check observer subscriptions in '%s' before publishing this rename: the saved package could not be read."), *SourceName);
 			return true;
 		}
 		bool bConflict = false;
 		ForEachObjectWithOuter(Inspection, [&](UObject* Object)
 		{
-			if (const auto* Observer = Cast<UQuestObserverComponent>(Object); Observer && !bConflict)
+			if (const auto* Observer = Cast<USimpleCoreObserverComponent>(Object); Observer && !bConflict)
 				bConflict = CheckObserver(*Observer, SourceName);
 			Object->ClearFlags(RF_Standalone);
 		});
@@ -1606,6 +1620,31 @@ int32 FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects(const TSet<FName>&
 	return Removed;
 }
 
+namespace
+{
+	void CollectActorBlueprintComponents(UBlueprintGeneratedClass& BlueprintClass, const AActor* DefaultActor,
+		TArray<UActorComponent*>& Components)
+	{
+		if (DefaultActor) DefaultActor->GetComponents(Components);
+		if (USimpleConstructionScript* Script = BlueprintClass.SimpleConstructionScript)
+		{
+			for (USCS_Node* Node : Script->GetAllNodes())
+			{
+				if (Node && Node->ComponentTemplate) Components.AddUnique(Node->ComponentTemplate);
+			}
+		}
+		if (UInheritableComponentHandler* Handler = BlueprintClass.GetInheritableComponentHandler())
+		{
+			TArray<UActorComponent*> Templates;
+			Handler->GetAllTemplates(Templates);
+			for (UActorComponent* Component : Templates)
+			{
+				if (Component) Components.AddUnique(Component);
+			}
+		}
+	}
+}
+
 int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(const TMap<FName, FName>& Renames)
 {
 	if (Renames.Num() == 0) return 0;
@@ -1616,16 +1655,28 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(const TM
 	{
 		UBlueprint* BP = *BPIt;
 		if (!BP || !BP->GeneratedClass) continue;
+		const UPackage* Package = BP->GetPackage();
+		if (Package->HasAnyPackageFlags(PKG_ForDiffing | PKG_PlayInEditor)) continue;
 
 		UObject* CDO = BP->GeneratedClass->GetDefaultObject(/*bCreateIfNeeded*/ false);
 		if (!CDO) continue;
 
-		const int32 SwapsInBP = ApplyTagRenamesToObject(CDO, Renames);
+		int32 SwapsInBP = ApplyTagRenamesToObject(CDO, Renames);
+		if (auto* BlueprintClass = Cast<UBlueprintGeneratedClass>(BP->GeneratedClass))
+		{
+			TArray<UActorComponent*> Components;
+			CollectActorBlueprintComponents(*BlueprintClass, Cast<AActor>(CDO), Components);
+			for (UActorComponent* Component : Components)
+			{
+				if (auto* Observer = Cast<USimpleCoreObserverComponent>(Component); Observer && Observer->GetPackage() == Package)
+					SwapsInBP += Observer->ApplyTagRenames(Renames);
+			}
+		}
 		if (SwapsInBP > 0)
 		{
 			BP->MarkPackageDirty();
 			++ModifiedBPs;
-			UE_LOG(LogSimpleQuestCompiler, Log, TEXT("ApplyTagRenamesToLoadedBlueprintCDOs: '%s' - %d field(s) updated on CDO"),
+			UE_LOG(LogSimpleQuestCompiler, Log, TEXT("ApplyTagRenamesToLoadedBlueprintCDOs: '%s' - %d field(s) updated"),
 				*BP->GetName(), SwapsInBP);
 		}
 	}
@@ -2906,32 +2957,7 @@ namespace
 			// Gather components from all three authoring surfaces, AddUnique-deduped (a single component reachable
 			// via two paths only gets scanned once).
 			TArray<UActorComponent*> Components;
-
-			if (CDOActor)
-			{
-				CDOActor->GetComponents(Components);  // native + (potentially) SCS-resolved on the CDO
-			}
-
-			if (USimpleConstructionScript* SCS = BPGC->SimpleConstructionScript)
-			{
-				for (USCS_Node* Node : SCS->GetAllNodes())
-				{
-					if (Node && Node->ComponentTemplate)
-					{
-						Components.AddUnique(Node->ComponentTemplate);
-					}
-				}
-			}
-
-			if (UInheritableComponentHandler* ICH = BPGC->GetInheritableComponentHandler())
-			{
-				TArray<UActorComponent*> ICHTemplates;
-				ICH->GetAllTemplates(ICHTemplates);
-				for (UActorComponent* Template : ICHTemplates)
-				{
-					if (Template) Components.AddUnique(Template);
-				}
-			}
+			CollectActorBlueprintComponents(*BPGC, CDOActor, Components);
 
 			if (Components.Num() == 0) continue;
 
