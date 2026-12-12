@@ -5,7 +5,7 @@
 
 #include "SimpleQuestLog.h"
 #include "Events/QuestActivationGroupTriggeredEvent.h"
-#include "Subsystems/SignalSubsystem.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 
 void UActivationGroupSetterNode::ActivateInternal(FGameplayTag InContextualTag)
 {
@@ -18,7 +18,7 @@ void UActivationGroupSetterNode::ActivateInternal(FGameplayTag InContextualTag)
         return;
     }
 
-    if (USignalSubsystem* Signals = GI->GetSubsystem<USignalSubsystem>())
+    if (UQuestManagerSubsystem* Manager = GI->GetSubsystem<UQuestManagerSubsystem>())
     {
         const auto& Context = ExecutingActivation ? *ExecutingActivation : PendingActivationContext;
         const auto& Incoming = Context.IncomingParams;
@@ -27,7 +27,7 @@ void UActivationGroupSetterNode::ActivateInternal(FGameplayTag InContextualTag)
             : NAME_None;
 
         const FQuestActivationGroupTriggeredEvent Event(GroupTag, Context, ProvenanceSource);
-        Signals->PublishMessage(GroupTag, Event);
+        if (!Manager->PublishActivationGroup(*this, Event)) return;
 
         UE_LOG(LogSimpleQuestActivation, Verbose,
             TEXT("ActivationGroupSetter '%s' published transient signal — source='%s' chain-depth=%d eventGuid=%s"),

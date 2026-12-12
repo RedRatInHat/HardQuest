@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestBundleTransforms.h"
+#include "Resolver/QuestRowRestore.h"
 #include "Resolver/QuestEdgeVerbs.h"
 
 #include "Resolver/QuestDataBundle.h"
@@ -158,7 +159,7 @@ bool QuestBundle_ApplyMapping(FQuestDataBundle& Bundle, const UQuestImportMappin
 				continue;
 			}
 			UClass* RowClass = *Found;
-			Row.Cells.Add(TEXT("class"), FQuestDataValue::MakeString(RowClass->GetName()));   // short name (TryFindTypeSlow form)
+			Row.Cells.Add(TEXT("class"), FQuestDataValue::MakeString(GetQuestBundleClassName(*RowClass)));
 			Row.Cells.Remove(DiscCol);   // the discriminator column isn't a node property
 			const TSet<FName>& RowProps = PropsByClass[RowClass];
 
@@ -311,7 +312,7 @@ void QuestBundle_ApplyReverseMapping(FQuestDataBundle& Bundle, const UQuestImpor
 	{
 		const UClass* Cls = Entry.NodeClass.LoadSynchronous();
 		if (!Cls || Entry.Values.Num() == 0) continue;
-		ValueByClassName.Add(Cls->GetName(), Entry.PrimaryValue.IsEmpty() ? Entry.Values[0] : Entry.PrimaryValue);
+		ValueByClassName.Add(GetQuestBundleClassName(*Cls), Entry.PrimaryValue.IsEmpty() ? Entry.Values[0] : Entry.PrimaryValue);
 	}
 
 	const FString DiscCol = Mapping.DiscriminatorColumn.ToString();

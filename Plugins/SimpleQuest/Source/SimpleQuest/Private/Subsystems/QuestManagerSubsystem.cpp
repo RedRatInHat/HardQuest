@@ -6,6 +6,7 @@
 #include "SimpleQuestLog.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
+#include "Events/QuestActivationGroupTriggeredEvent.h"
 #include "Display/QuestDisplayData.h"
 #include "Events/QuestEndedEvent.h"
 #include "Events/QuestTriggerFiredEvent.h"
@@ -4106,10 +4107,12 @@ void UQuestManagerSubsystem::BuildListenerGroupIndex()
         Assets.Num(),
         IndexedAssetCount,
         IndexedTagCount);
+    bListenerGroupIndexReady = true;
 }
 
 void UQuestManagerSubsystem::OnAssetRegistryReady()
 {
+    if (bListenerGroupIndexReady) return;
     BuildListenerGroupIndex();
     PreloadCompiledRelations();
 }
@@ -4189,50 +4192,68 @@ void UQuestManagerSubsystem::WarmReachableGraphs(UQuestlineGraph* Graph)
 {
     if (!Graph) return;
 
-    // Mark this graph as loaded BEFORE walking - guards against the (rare) case where a listener graph's own setters
-    // loop back to this graph, which would otherwise re-trigger an async-load for an already-resident asset.
     KnownLoadedGraphPaths.Add(FSoftObjectPath(Graph));
 
+    TArray<FSoftObjectPath> ListenerPaths;
     for (const FGameplayTag& SetterTag : Graph->OutwardSetterGroupTags)
     {
-        const TArray<FSoftObjectPath>* ListenerGraphs = GraphsByListenerGroupTag.Find(SetterTag);
-        if (!ListenerGraphs) continue;
+        GetActivationGroupListeners(SetterTag, ListenerPaths);
+    }
+    for (const FSoftObjectPath& ListenerPath : ListenerPaths)
+    {
+        if (KnownLoadedGraphPaths.Contains(ListenerPath) || WarmingListenerPaths.Contains(ListenerPath)) continue;
+        WarmingListenerPaths.Add(ListenerPath);
+        AsyncLoadAndActivate<UQuestlineGraph>(this, TSoftObjectPtr<UQuestlineGraph>(ListenerPath),
+            [this, ListenerPath](UQuestlineGraph* ListenerGraph)
+            {
+                WarmingListenerPaths.Remove(ListenerPath);
+                RegisterQuestlineGraph(ListenerGraph);
+            });
+    }
+}
 
-        for (const FSoftObjectPath& ListenerPath : *ListenerGraphs)
+void UQuestManagerSubsystem::GetActivationGroupListeners(FGameplayTag GroupTag, TArray<FSoftObjectPath>& Paths) const
+{
+    // The signal bus delivers to the exact group and subscribers on its ancestors.
+    for (FGameplayTag Channel = GroupTag; Channel.IsValid(); Channel = Channel.RequestDirectParent())
+    {
+        if (const auto* ListenerGraphs = GraphsByListenerGroupTag.Find(Channel))
         {
-            if (KnownLoadedGraphPaths.Contains(ListenerPath)) continue;
-
-            // Pre-mark to prevent a parallel fan-in (multiple WarmReachableGraphs invocations during the same cascade
-            // tick triggering N async-loads for the same target). The actual load + RegisterQuestlineGraph happens in
-            // the completion callback; subsequent WarmReachableGraphs walks see the path already in the set and skip.
-            KnownLoadedGraphPaths.Add(ListenerPath);
-
-            UE_LOG(LogSimpleQuestActivation, Log,
-                TEXT("WarmReachableGraphs: '%s' setter on '%s' targets listener graph '%s' - async-loading"),
-                *Graph->GetName(),
-                *SetterTag.ToString(),
-                *ListenerPath.ToString());
-
-            const TSoftObjectPtr<UQuestlineGraph> SoftListener(ListenerPath);
-            AsyncLoadAndActivate<UQuestlineGraph>(this, SoftListener,
-                [this, ListenerPath](UQuestlineGraph* ListenerGraph)
-                {
-                    if (ListenerGraph)
-                    {
-                        UE_LOG(LogSimpleQuestActivation, Log,
-                            TEXT("WarmReachableGraphs: load complete for '%s' - registering"),
-                            *ListenerGraph->GetName());
-                        RegisterQuestlineGraph(ListenerGraph);  // Recursively cascades via its own WarmReachableGraphs.
-                    }
-                    else
-                    {
-                        UE_LOG(LogSimpleQuestActivation, Warning,
-                            TEXT("WarmReachableGraphs: load returned null for '%s'"),
-                            *ListenerPath.ToString());
-                    }
-                });
+            for (const FSoftObjectPath& Path : *ListenerGraphs) Paths.AddUnique(Path);
         }
     }
+}
+
+bool UQuestManagerSubsystem::PublishActivationGroup(const UQuestNodeBase& Setter, const FQuestActivationGroupTriggeredEvent& Event)
+{
+    UQuestlineGraph* Root = GetRunRoot(Setter);
+    const uint64 Run = GetRunGeneration(Root);
+    const uint64 Session = GetSessionGeneration();
+    const auto IsCurrent = [this, Root, Run, Session]
+    {
+        return Session == GetSessionGeneration() && Run == GetRunGeneration(Root);
+    };
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
+    if (!bListenerGroupIndexReady)
+    {
+        FAssetRegistryModule::GetRegistry().WaitForCompletion();
+        OnAssetRegistryReady();
+        if (!IsCurrent()) return false;
+    }
+    TArray<FSoftObjectPath> ListenerPaths;
+    GetActivationGroupListeners(Event.GroupTag, ListenerPaths);
+    for (const FSoftObjectPath& Path : ListenerPaths)
+    {
+        if (KnownLoadedGraphPaths.Contains(Path)) continue;
+        // Join a pending warmup, or load the matching graph now. Publish is synchronous and must see its subscribers.
+        UQuestlineGraph* Listener = TSoftObjectPtr<UQuestlineGraph>(Path).LoadSynchronous();
+        if (!IsCurrent()) return false;
+        if (Listener) RegisterQuestlineGraph(Listener);
+        else UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Could not load activation group listener graph '%s'"), *Path.ToString());
+        if (!IsCurrent()) return false;
+    }
+    if (QuestSignalSubsystem) QuestSignalSubsystem->PublishMessage(Event.GroupTag, Event);
+    return IsCurrent();
 }
 
 void UQuestManagerSubsystem::CheckClassObjectives(FGameplayTag Channel, const FInstancedStruct& RawEvent)

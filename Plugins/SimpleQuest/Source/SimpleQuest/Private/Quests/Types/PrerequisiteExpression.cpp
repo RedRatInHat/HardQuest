@@ -122,8 +122,8 @@ FQuestPrereqStatus FPrerequisiteExpression::EvaluateWithLeafStatus(const UWorldS
 		if (Node.Type == EPrerequisiteExpressionType::Leaf)
 		{
 			FQuestPrereqLeafStatus LeafStatus;
-			LeafStatus.LeafTag = Node.LeafTag;
-			LeafStatus.bSatisfied = WorldState && Node.LeafTag.IsValid() && WorldState->HasFact(Node.LeafTag);
+			LeafStatus.LeafTag = FQuestTagComposer::ResolveStateFactRedirect(Node.LeafTag);
+			LeafStatus.bSatisfied = WorldState && LeafStatus.LeafTag.IsValid() && WorldState->HasFact(LeafStatus.LeafTag);
 			Status.Leaves.Add(LeafStatus);
 		}
 		else if (Node.Type == EPrerequisiteExpressionType::Leaf_Resolution)
@@ -151,13 +151,13 @@ FQuestPrereqStatus FPrerequisiteExpression::EvaluateWithLeafStatus(const UWorldS
 		else if (Node.Type == EPrerequisiteExpressionType::Leaf_Path)
 		{
 			FQuestPrereqLeafStatus LeafStatus;
-			LeafStatus.LeafTag = Node.LeafTag;  // bridge fact tag: preserves blocker-display API shape
+			LeafStatus.LeafTag = FQuestTagComposer::ResolveStateFactRedirect(Node.LeafTag);
 			LeafStatus.SourceQuestTag    = Node.LeafQuestTag;
 			LeafStatus.SourcePathIdentity = Node.LeafPathIdentity;
 			// Match EvaluateNode: resettable path leaves report against the per-run mirror fact, permanent ones
 			// against the resolution registry, so display tracks the re-gated state after a reset.
 			LeafStatus.bSatisfied = Node.bResettableRead
-				? (WorldState && Node.LeafTag.IsValid() && WorldState->HasFact(Node.LeafTag))
+				? (WorldState && LeafStatus.LeafTag.IsValid() && WorldState->HasFact(LeafStatus.LeafTag))
 				: (StateSubsystem && Node.LeafQuestTag.IsValid() && !Node.LeafPathIdentity.IsNone()
 					&& StateSubsystem->HasResolvedAtPath(Node.LeafQuestTag, Node.LeafPathIdentity));
 			Status.Leaves.Add(LeafStatus);
@@ -191,7 +191,7 @@ bool FPrerequisiteExpression::EvaluateNode(int32 NodeIndex, const UWorldStateSub
 
 	case EPrerequisiteExpressionType::Leaf:
 		{
-			const bool bHas = WorldState && WorldState->HasFact(Node.LeafTag);
+			const bool bHas = WorldState && WorldState->HasFact(FQuestTagComposer::ResolveStateFactRedirect(Node.LeafTag));
 			UE_LOG(LogSimpleQuestActivation, VeryVerbose, TEXT("Prereq leaf [Fact]: '%s' (valid=%d) → HasFact=%d"),
 				*Node.LeafTag.ToString(), Node.LeafTag.IsValid(), bHas);
 			return bHas;
@@ -222,7 +222,7 @@ bool FPrerequisiteExpression::EvaluateNode(int32 NodeIndex, const UWorldStateSub
 			// the append-only resolution registry. The two agree until a reset clears the mirror - that gap is
 			// exactly what re-gates a replayed chapter.
 			const bool bSatisfied = Node.bResettableRead
-				? (WorldState && Node.LeafTag.IsValid() && WorldState->HasFact(Node.LeafTag))
+				? (WorldState && Node.LeafTag.IsValid() && WorldState->HasFact(FQuestTagComposer::ResolveStateFactRedirect(Node.LeafTag)))
 				: (StateSubsystem && Node.LeafQuestTag.IsValid() && !Node.LeafPathIdentity.IsNone()
 					&& StateSubsystem->HasResolvedAtPath(Node.LeafQuestTag, Node.LeafPathIdentity));
 			UE_LOG(LogSimpleQuestActivation, VeryVerbose, TEXT("Prereq leaf [Path]: quest='%s' path='%s' read=%s → %d"),
@@ -384,7 +384,7 @@ void FPrerequisiteExpression::CollectLeavesFromNode(int32 NodeIndex, TArray<FPre
 	{
 		FPrereqLeafDescriptor Desc;
 		Desc.Type = EPrerequisiteExpressionType::Leaf;
-		Desc.FactTag = Node.LeafTag;
+		Desc.FactTag = FQuestTagComposer::ResolveStateFactRedirect(Node.LeafTag);
 		OutLeaves.Add(Desc);
 		return;
 	}
@@ -413,6 +413,11 @@ void FPrerequisiteExpression::CollectLeavesFromNode(int32 NodeIndex, TArray<FPre
 		Desc.LeafQuestTag = Node.LeafQuestTag;
 		Desc.LeafPathIdentity = Node.LeafPathIdentity;
 		Desc.bResettableRead = Node.bResettableRead;
+		if (Node.bResettableRead)
+		{
+			Desc.FactTag = FQuestTagComposer::ResolveStateFactRedirect(Node.LeafTag.IsValid() ? Node.LeafTag
+				: FQuestTagComposer::ResolvePathFactTag(Node.LeafQuestTag, Node.LeafPathIdentity));
+		}
 		OutLeaves.Add(Desc);
 		return;
 	}

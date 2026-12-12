@@ -27,6 +27,7 @@ struct FQuestGiveBlockedEvent;
 struct FQuestProgressRefusedEvent;
 struct FQuestGraphResolution;
 struct FQuestActivationRequestEvent;
+struct FQuestActivationGroupTriggeredEvent;
 struct FQuestBlockRequestEvent;
 struct FQuestBoundaryCompletion;
 struct FQuestClearBlockRequestEvent;
@@ -152,6 +153,7 @@ class SIMPLEQUEST_API UQuestManagerSubsystem : public UGameInstanceSubsystem
 	/** Deferred activations ask whether a hold applies before going live. */
 	friend class UQuestNodeBase;
 	friend class UQuestObjective;
+	friend class UActivationGroupSetterNode;
 	
 protected:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
@@ -974,13 +976,10 @@ private:
 	 */
 	TMap<FGameplayTag, TArray<FSoftObjectPath>> GraphsByListenerGroupTag;
 
-	/**
-	 * Cycle / deduplication guard for the reachability cascade. Marked at WarmReachableGraphs entry (before async dispatch)
-	 * so recursive RegisterQuestlineGraph → WarmReachableGraphs chains can detect already-in-flight loads and skip.
-	 * Tracks SoftObjectPaths rather than UQuestlineGraph* pointers so a graph counts as loaded the moment its load is
-	 * scheduled, not just when it finishes - prevents N parallel async-loads for the same target during a fan-in.
-	 */
+	/** Registered graphs are included in snapshots. In-flight warmups do not yet have live listeners. */
 	TSet<FSoftObjectPath> KnownLoadedGraphPaths;
+	TSet<FSoftObjectPath> WarmingListenerPaths;
+	bool bListenerGroupIndexReady = false;
 
 	/**
 	 * Pending-restore stash for a level-transition load: set by USimpleQuestBlueprintLibrary::ApplyQuestSnapshot before
@@ -1044,6 +1043,8 @@ private:
 	 * KnownLoadedGraphPaths prevents cycles and parallel-fan-in over-loads.
 	 */
 	void WarmReachableGraphs(UQuestlineGraph* Graph);
+	void GetActivationGroupListeners(FGameplayTag GroupTag, TArray<FSoftObjectPath>& Paths) const;
+	bool PublishActivationGroup(const UQuestNodeBase& Setter, const FQuestActivationGroupTriggeredEvent& Event);
 	
 
 	/*------------------------------------------------------------------------------------------------------------------

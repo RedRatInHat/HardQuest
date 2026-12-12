@@ -326,7 +326,9 @@ public:
 	/** True when the redirects are available on disk, including when they were already present. */
 	static TSharedPtr<FQuestTagRedirectTransaction> RecordTagRedirectTransaction(UObject& Owner);
 	static bool TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded,
-		const TSharedPtr<FQuestTagRedirectTransaction>& Transaction = nullptr, bool bLate = false);
+		const TSharedPtr<FQuestTagRedirectTransaction>& Transaction = nullptr);
+	static int32 ApplyPublishedTagRenames(const TMap<FName, FName>& Renames,
+		const TSharedPtr<FQuestTagRedirectTransaction>& DeferredOwner);
 	static void ApplyRestoredTagReferences();
 	static bool HasPendingTagRedirectUndo();
 	static bool FlushPendingTagRedirectUndo();

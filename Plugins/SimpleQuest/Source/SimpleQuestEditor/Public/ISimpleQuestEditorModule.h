@@ -86,6 +86,9 @@ public:
     /** Whether a preview, save, or retry still needs this canonical tag as a redirect source. */
     virtual bool HasPendingTagRenameSource(FName Tag) const { return false; }
 
+    /** A previous publication still needs this node at its current name before another rename can publish. */
+    virtual bool IsTagRenameAwaitingPublication(const UQuestlineGraph& Graph, FName CurrentName) const { return false; }
+
     /**
      * Collects every UQuestlineGraph asset connected to Primary via LinkedQuestline references - both forward
      * (assets Primary references) and backward (assets that reference Primary), transitively closed with a

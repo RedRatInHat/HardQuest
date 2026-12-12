@@ -974,6 +974,12 @@ bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
 	for (const auto& [Tag, Node] : Pending->CompiledNodes)
 	{
 		if (!Node) continue;
+		if (const FName* OldTag = OldTagsByGuid.Find(Node->GetQuestGuid()); OldTag && *OldTag != Tag
+			&& Editor.IsTagRenameAwaitingPublication(*InGraph, *OldTag))
+		{
+			AddError(FString::Printf(TEXT("Cannot publish '%s': the previous rename to '%s' is still waiting for DefaultGameplayTags.ini. Restore write access and compile again."),
+				*Tag.ToString(), *OldTag->ToString()), Pending->CompiledEditorNodes.FindRef(Tag));
+		}
 		const UQuestNodeBase* Previous = InGraph->GetCompiledNodes().FindRef(Tag).Get();
 		if (Previous && Previous->GetQuestGuid() == Node->GetQuestGuid()) continue;
 		if ((Previous && Previous->GetQuestGuid().IsValid()) || FSimpleQuestEditorUtilities::IsReservedTagRenameSource(Tag))

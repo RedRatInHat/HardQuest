@@ -31,6 +31,7 @@ public:
 	virtual void RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames) override;
 	virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames) override;
 	virtual bool HasPendingTagRenameSource(FName Tag) const override;
+	virtual bool IsTagRenameAwaitingPublication(const UQuestlineGraph& Graph, FName CurrentName) const override;
 	virtual void BeginCompileBatch() override;
 	virtual bool BeginStandaloneCompileBatch() override;
 	virtual void BeginSaveCompileBatch() override;
@@ -116,6 +117,7 @@ private:
 	};
 	TMap<FName, FPendingTagRename> PendingRedirectWrites;
 	TSet<FName> BatchTagRenameSources;
+	TSet<FName> AttemptedTagRenameRetries;
 	TSharedPtr<struct FQuestTagRedirectTransaction> BatchRenameTransaction;
 	void QueueTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames, bool bPartOfCompile);
 	void PublishTagRenames(const TMap<FName, FName>& Renames, const TSharedPtr<FQuestTagRedirectTransaction>& Transaction, bool bLate);
@@ -164,24 +166,6 @@ private:
 	 */
 	void ReconcileGeneratedDataAgainstAssets();
 	
-	/**
-	 * Bound to FCoreUObjectDelegates::OnAssetLoaded in StartupModule. When any asset loads, scans it for top-level FGameplayTag /
-	 * FGameplayTagContainer UPROPERTYs whose stored FName matches a NewTagName on the active redirect map. A match indicates the
-	 * field MAY have been transparently rewritten by FGameplayTag::PostSerialize during deserialization - the asset's disk bytes
-	 * still reference the OldTagName, and UE doesn't mark the asset dirty for that hidden rewrite. Marking dirty here surfaces the
-	 * asset in the Content Browser so Save All persists the healed value and the redirect can later be cleaned up without orphaning
-	 * unloaded-at-rename-time assets.
-	 *
-	 * Inspection target depends on asset class: UBlueprint loads expose their FGameplayTag fields on the generated-class CDO; other
-	 * asset types (UDataAsset, UDataTable, adopter custom asset classes) hold their fields on the asset object itself. The dirty
-	 * mark always goes on the loaded asset (the thing UE will serialize), regardless of where the matching field lived.
-	 *
-	 * Heuristic accepts false positives - an asset whose FGameplayTag was already at the redirect's NewTagName on disk gets a no-op
-	 * save, which UE handles cleanly.
-	 */
-	void MarkDirtyOnRedirectedTagLoad(UObject* LoadedAsset);
-	FDelegateHandle OnAssetLoadedHandle;
-
 	/**
 	 * Bound to USimpleQuestSettings::OnPickerCategoriesChanged in StartupModule. Walks every open Blueprint
 	 * editor and calls ReconstructNode on K2 nodes whose pickers consult the changed settings, so existing

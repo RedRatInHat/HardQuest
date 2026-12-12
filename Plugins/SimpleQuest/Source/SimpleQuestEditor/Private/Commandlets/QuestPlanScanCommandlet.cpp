@@ -184,7 +184,6 @@ int32 UQuestPlanScanCommandlet::Main(const FString& Params)
 		FQuestImportRequest Request;
 		Request.Endpoint = Endpoint;
 		Request.Mapping  = Mapping;
-		Request.Policies = QuestImport_ResolvePolicies(Mapping, /*bResetAbsent*/ false);
 
 		FQuestImportOutcome Outcome;
 		if (!QuestImport_RunInPlace(*Target, Request, /*bApply*/ false, Outcome))

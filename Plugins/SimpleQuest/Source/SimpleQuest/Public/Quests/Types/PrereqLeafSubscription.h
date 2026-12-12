@@ -116,7 +116,7 @@ namespace FPrereqLeafSubscription
 					// resolution-registry event never fires on reset, so subscribing there would miss the re-gate.
 					// The mirror channel is the same MakeNodePathFact tag the leaf carries; re-derive it from
 					// (quest, path) via the composer. Joins the Fact-channel dedupe set since it IS a fact channel.
-					const FGameplayTag Channel = FQuestTagComposer::ResolvePathFactTag(Leaf.LeafQuestTag, Leaf.LeafPathIdentity);
+					const FGameplayTag Channel = Leaf.FactTag;
 					if (!Channel.IsValid() || SubscribedFactChannels.Contains(Channel)) continue;
 
 					FPrereqLeafHandles Slot;

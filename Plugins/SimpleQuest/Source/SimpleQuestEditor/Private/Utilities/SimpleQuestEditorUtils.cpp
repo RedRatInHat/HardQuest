@@ -5,6 +5,7 @@
 #include "DataTableEditorUtils.h"
 #include "SimpleQuestLog.h"
 #include "Editor.h"
+#include "Editor/Transactor.h"
 #include "EditorWorldUtils.h"
 #include "EngineUtils.h"
 #include "GameplayTagsManager.h"
@@ -22,6 +23,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/ITransaction.h"
 #include "Misc/OutputDeviceNull.h"
+#include "Misc/PackagePath.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Nodes/QuestlineNode_Knot.h"
 #include "Nodes/Groups/QuestlineNode_ActivationGroupExit.h"
@@ -38,6 +40,7 @@
 #include "Nodes/QuestlineNode_Quest.h"
 #include "Nodes/QuestlineNode_Exit.h"
 #include "Nodes/Utility/QuestlineNode_PrereqGate.h"
+#include "UObject/LinkerInstancingContext.h"
 #include "Objectives/QuestObjective.h"
 #include "Quests/QuestlineGraph.h"
 #include "Quests/QuestNodeBase.h"
@@ -706,16 +709,161 @@ int32 FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(const TMap<FName, F
 	return Added;
 }
 
+struct FDeferredTagReferenceChange
+{
+	FTransaction Edit{TEXT("SimpleQuest"), INVTEXT("Publish quest tag references"), true};
+	TSet<FName> Sources;
+	bool bApplied = true;
+};
+
 struct FQuestTagRedirectTransaction
 {
 	TMap<FName, FName> Before;
 	TMap<FName, FName> After;
-	TMap<FName, FName> LateRenames;
+	TArray<TSharedRef<FDeferredTagReferenceChange>> LateEdits;
 };
 
 namespace
 {
-	TMap<FName, FName> RestoredTagReferences;
+	TArray<TPair<TSharedRef<FDeferredTagReferenceChange>, bool>> RestoredTagReferences;
+	TMap<FName, FName> TagLoadsBeforeUndo;
+
+	struct FTagLoadChanges
+	{
+		TMap<FName, TSet<FName>> PreviousByCurrent;
+
+		bool Changed(FGameplayTag Previous, FGameplayTag Current) const
+		{
+			const auto* Sources = PreviousByCurrent.Find(Current.GetTagName());
+			return Previous != Current && Sources && Sources->Contains(Previous.GetTagName());
+		}
+
+		bool Changed(const FGameplayTagContainer& Previous, const FGameplayTagContainer& Current) const
+		{
+			if (Previous == Current) return false;
+			for (const FGameplayTag& Tag : Previous)
+			{
+				if (Current.HasTagExact(Tag)) continue;
+				bool bMatches = false;
+				for (const FGameplayTag& Other : Current) bMatches |= Changed(Tag, Other);
+				if (!bMatches) return false;
+			}
+			for (const FGameplayTag& Tag : Current)
+			{
+				if (Previous.HasTagExact(Tag)) continue;
+				bool bMatches = false;
+				for (const FGameplayTag& Other : Previous) bMatches |= Changed(Other, Tag);
+				if (!bMatches) return false;
+			}
+			return true;
+		}
+
+		bool Reconcile(const UStruct& Layout, void* Data, const UStruct& SavedLayout, const void* SavedData) const
+		{
+			bool bChanged = false;
+			for (TFieldIterator<FStructProperty> It(&Layout); It; ++It)
+			{
+				const FStructProperty& Field = **It;
+				const auto* SavedField = FindFProperty<FStructProperty>(&SavedLayout, Field.GetFName());
+				if (!SavedField || Field.ArrayDim != SavedField->ArrayDim) continue;
+				for (int32 Index = 0; Index < Field.ArrayDim; ++Index)
+				{
+					void* Value = Field.ContainerPtrToValuePtr<void>(Data, Index);
+					const void* SavedValue = SavedField->ContainerPtrToValuePtr<void>(SavedData, Index);
+					if (Field.Struct == FGameplayTag::StaticStruct() && Field.Struct == SavedField->Struct)
+					{
+						auto& Live = *static_cast<FGameplayTag*>(Value);
+						const auto& Saved = *static_cast<const FGameplayTag*>(SavedValue);
+						if (Changed(Live, Saved)) { Live = Saved; bChanged = true; }
+					}
+					else if (Field.Struct == FGameplayTagContainer::StaticStruct() && Field.Struct == SavedField->Struct)
+					{
+						auto& Live = *static_cast<FGameplayTagContainer*>(Value);
+						const auto& Saved = *static_cast<const FGameplayTagContainer*>(SavedValue);
+						if (Changed(Live, Saved)) { Live = Saved; bChanged = true; }
+					}
+					else if (Field.Struct == SavedField->Struct && Field.Struct)
+					{
+						bChanged |= Reconcile(*Field.Struct, Value, *SavedField->Struct, SavedValue);
+					}
+				}
+			}
+			return bChanged;
+		}
+	};
+
+	FName GetLoadedTagName(FName SavedTag)
+	{
+		FGameplayTag Loaded;
+		return UGameplayTagsManager::Get().ImportSingleGameplayTag(Loaded, SavedTag) ? Loaded.GetTagName() : SavedTag;
+	}
+
+	UObject* GetTagAssetData(UObject* Asset)
+	{
+		if (const auto* Blueprint = Cast<UBlueprint>(Asset))
+			return Blueprint->GeneratedClass ? Blueprint->GeneratedClass->GetDefaultObject(false) : nullptr;
+		return Asset;
+	}
+
+	void ReconcileTagLoads()
+	{
+		const auto Before = MoveTemp(TagLoadsBeforeUndo);
+		FTagLoadChanges Changes;
+		TSet<UPackage*> Packages;
+		auto& Registry = FAssetRegistryModule::GetRegistry();
+		for (const auto& [SavedTag, Previous] : Before)
+		{
+			const FName Current = GetLoadedTagName(SavedTag);
+			if (Previous == Current) continue;
+			Changes.PreviousByCurrent.FindOrAdd(Current).Add(Previous);
+			TArray<FAssetIdentifier> Referencers;
+			Registry.GetReferencers(FAssetIdentifier(FGameplayTag::StaticStruct(), SavedTag), Referencers,
+				UE::AssetRegistry::EDependencyCategory::SearchableName);
+			for (const FAssetIdentifier& Asset : Referencers)
+			{
+				if (UPackage* Package = FindPackage(nullptr, *Asset.PackageName.ToString()); Package && Package->IsFullyLoaded())
+					Packages.Add(Package);
+			}
+		}
+		for (UPackage* Package : Packages)
+		{
+			const FPackagePath Source = Package->GetLoadedPath();
+			if (Source.IsEmpty() || Package->ContainsMap()) continue;
+			// Use UE's package instancing to read the saved revision without reloading the working asset or its undo history.
+			// Compare the same field in both instances, since a genuine reference to the destination must remain unchanged.
+			const FString SnapshotName = TEXT("/Temp/SimpleQuestTagUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+			UPackage* Snapshot = CreatePackage(*SnapshotName);
+			Snapshot->SetPackageFlags(PKG_ForDiffing);
+			FLinkerInstancingContext Instancing;
+			Instancing.AddPackageMapping(Package->GetFName(), Snapshot->GetFName());
+			if (!LoadPackage(Snapshot, Source, LOAD_DisableCompileOnLoad, nullptr, &Instancing)) continue;
+			ForEachObjectWithOuter(Package, [&](UObject* Asset)
+			{
+				if (!Asset->IsAsset()) return;
+				UObject* Live = GetTagAssetData(Asset);
+				UObject* Saved = GetTagAssetData(FindObjectFast<UObject>(Snapshot, Asset->GetFName()));
+				if (!Live || !Saved) return;
+				if (Changes.Reconcile(*Live->GetClass(), Live, *Saved->GetClass(), Saved)) Asset->PostEditChange();
+				auto* LiveTable = Cast<UDataTable>(Live);
+				const auto* SavedTable = Cast<UDataTable>(Saved);
+				if (!LiveTable || !SavedTable || !LiveTable->RowStruct || LiveTable->RowStruct != SavedTable->RowStruct) return;
+				bool bRowsChanged = false;
+				for (const auto& [RowName, Row] : LiveTable->GetRowMap())
+				{
+					const uint8* SavedRow = SavedTable->GetRowMap().FindRef(RowName);
+					if (Row && SavedRow) bRowsChanged |= Changes.Reconcile(*LiveTable->RowStruct, Row, *SavedTable->RowStruct, SavedRow);
+				}
+				if (bRowsChanged)
+				{
+					LiveTable->HandleDataTableChanged(NAME_None);
+					FDataTableEditorUtils::BroadcastPostChange(LiveTable, FDataTableEditorUtils::EDataTableChangeInfo::RowList);
+				}
+			}, false);
+			ResetLoaders(Snapshot);
+			ForEachObjectWithOuter(Snapshot, [](UObject* Object) { Object->ClearFlags(RF_Standalone); });
+		}
+	}
+
 	struct FUnwrittenTagRedirect
 	{
 		FName Expected;
@@ -840,6 +988,10 @@ namespace
 		void Apply(UObject*) override { Restore(Changes->Before, Changes->After, true); }
 		void Revert(UObject*) override { Restore(Changes->After, Changes->Before, false); }
 		FString ToString() const override { return TEXT("Update SimpleQuest GameplayTag redirects"); }
+		void AddReferencedObjects(FReferenceCollector& Collector) override
+		{
+			for (const auto& Late : Changes->LateEdits) Late->Edit.AddReferencedObjects(Collector);
+		}
 
 	private:
 		void Restore(const TMap<FName, FName>& Expected, const TMap<FName, FName>& Desired, bool bRedo)
@@ -874,13 +1026,22 @@ namespace
 			}
 			// UE has already committed to undoing the asset. Keep the live tag projection consistent even if the INI
 			// is temporarily read-only. The next publication retries the same compare-and-write on disk.
-			FTagRedirectConfig::RefreshSettings(Restored);
-			for (const auto& [Old, New] : Changes->LateRenames)
+			if (!Restored.IsEmpty())
 			{
-				// The original Modify records already own immediate changes. A retry moved references after that
-				// transaction, so redo or undo those when the restored graph has registered the destination.
-				if (!Restored.Contains(Old)) continue;
-				RestoredTagReferences.Add(bRedo ? Old : New, bRedo ? New : Old);
+				// A predecessor can resolve differently even when only its successor's INI line changed.
+				for (const auto& Redirect : GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects)
+					TagLoadsBeforeUndo.FindOrAdd(Redirect.OldTagName, GetLoadedTagName(Redirect.OldTagName));
+				for (const auto& Entry : Restored) TagLoadsBeforeUndo.FindOrAdd(Entry.Key, GetLoadedTagName(Entry.Key));
+			}
+			FTagRedirectConfig::RefreshSettings(Restored);
+			// Retried writes have their own native object records. Replay only those records, in the same order as
+			// the publication on Redo and in reverse on Undo. In particular, a genuine destination is not a source.
+			for (int32 Index = 0; Index < Changes->LateEdits.Num(); ++Index)
+			{
+				const auto& Late = Changes->LateEdits[bRedo ? Index : Changes->LateEdits.Num() - 1 - Index];
+				bool bCanRestore = true;
+				for (FName Source : Late->Sources) bCanRestore &= Restored.Contains(Source);
+				if (bCanRestore) RestoredTagReferences.Emplace(Late, bRedo);
 			}
 		}
 
@@ -898,18 +1059,16 @@ TSharedPtr<FQuestTagRedirectTransaction> FSimpleQuestEditorUtilities::RecordTagR
 
 void FSimpleQuestEditorUtilities::ApplyRestoredTagReferences()
 {
-	TMap<FName, FName> Ready;
-	for (auto It = RestoredTagReferences.CreateIterator(); It; ++It)
+	const auto Changes = MoveTemp(RestoredTagReferences);
+	for (const auto& [Late, bRedo] : Changes)
 	{
-		if (!FGameplayTag::RequestGameplayTag(It.Value(), false).IsValid()) continue;
-		Ready.Add(It.Key(), It.Value());
-		It.RemoveCurrent();
+		if (Late->bApplied == bRedo) continue;
+		Late->Edit.BeginOperation();
+		Late->Edit.Apply();
+		Late->Edit.EndOperation();
+		Late->bApplied = bRedo;
 	}
-	if (Ready.IsEmpty()) return;
-	const TGuardValue<ITransaction*> OutsideCurrentTransaction(GUndo, nullptr);
-	ApplyTagRenamesToLoadedWorlds(Ready);
-	ApplyTagRenamesToLoadedBlueprintCDOs(Ready);
-	ApplyTagRenamesToLoadedAssets(Ready);
+	ReconcileTagLoads();
 }
 
 bool FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo()
@@ -950,7 +1109,7 @@ bool FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()
 }
 
 bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded,
-	const TSharedPtr<FQuestTagRedirectTransaction>& Transaction, bool bLate)
+	const TSharedPtr<FQuestTagRedirectTransaction>& Transaction)
 {
 	OutAdded = 0;
 	if (Renames.IsEmpty()) return true;
@@ -1089,6 +1248,35 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 			Predecessors.Num());
 	}
 
+	// When a canonical target is renamed again, keep its older aliases direct. The same command records each
+	// previous destination so Undo restores the entire preceding publication, including the older aliases.
+	for (const auto& Entry : ExistingRedirects)
+	{
+		const FName Source = Entry.Key;
+		if (RedirectsToAdd.Contains(Source) || RedirectsToRemove.Contains(Source)) continue;
+		FName Target = Entry.Value;
+		TSet<FName> Visited{Source};
+		bool bUsesNewRedirect = false;
+		while (!Visited.Contains(Target))
+		{
+			Visited.Add(Target);
+			if (const FName* Added = RedirectsToAdd.Find(Target))
+			{
+				Target = *Added;
+				bUsesNewRedirect = true;
+			}
+			else if (const FName* Prior = ExistingRedirects.Find(Target); Prior && !RedirectsToRemove.Contains(Target))
+			{
+				Target = *Prior;
+			}
+			else
+			{
+				if (bUsesNewRedirect && Target != Entry.Value) RedirectsToAdd.Add(Source, Target);
+				break;
+			}
+		}
+	}
+
 	TMap<FName, FName> Changes;
 	for (FName Old : RedirectsToRemove) Changes.Add(Old, NAME_None);
 	for (const auto& [Old, New] : RedirectsToAdd) Changes.Add(Old, New);
@@ -1106,10 +1294,38 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 			Transaction->Before.FindOrAdd(Old, ExistingRedirects.FindRef(Old));
 			Transaction->After.Add(Old, New);
 		}
-		if (bLate) Transaction->LateRenames.Append(Renames);
 	}
 	OutAdded = RedirectsToAdd.Num();
 	return true;
+}
+
+int32 FSimpleQuestEditorUtilities::ApplyPublishedTagRenames(const TMap<FName, FName>& Renames,
+	const TSharedPtr<FQuestTagRedirectTransaction>& DeferredOwner)
+{
+	const auto Apply = [&]
+	{
+		const int32 UpdatedActors = ApplyTagRenamesToLoadedWorlds(Renames);
+		ApplyTagRenamesToLoadedBlueprintCDOs(Renames);
+		ApplyTagRenamesToLoadedAssets(Renames);
+		return UpdatedActors;
+	};
+	if (!DeferredOwner) return Apply();
+
+	const auto Late = MakeShared<FDeferredTagReferenceChange>();
+	Late->Edit.BeginOperation();
+	int32 UpdatedActors;
+	{
+		const TGuardValue<ITransaction*> Capture(GUndo, &Late->Edit);
+		UpdatedActors = Apply();
+	}
+	Late->Edit.Finalize();
+	Late->Edit.EndOperation();
+	if (Late->Edit.GetRecordCount() > 0)
+	{
+		for (const auto& Entry : Renames) Late->Sources.Add(Entry.Key);
+		DeferredOwner->LateEdits.Add(Late);
+	}
+	return UpdatedActors;
 }
 
 int32 FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects(const TSet<FName>& OldTagNames)

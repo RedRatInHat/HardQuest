@@ -167,8 +167,8 @@ public:
 	/** Resolves a state-fact name to a registered FGameplayTag. Returns invalid tag if not registered. */
 	static FGameplayTag ResolveStateFactTag(FGameplayTag IdentityTag, EQuestStateLeaf Leaf);
 
-	/** Uses the owning quest's GameplayTag redirect to migrate a saved state or path fact. */
-	static FGameplayTag ResolveSavedStateFact(FGameplayTag SavedFact);
+	/** Resolves a state or path fact through the owning quest's GameplayTag redirect. */
+	static FGameplayTag ResolveStateFactRedirect(FGameplayTag Fact);
 	
 	/**
 	 * Resolves a per-node path-fact name (MakeNodePathFact) to a registered FGameplayTag. Returns invalid tag

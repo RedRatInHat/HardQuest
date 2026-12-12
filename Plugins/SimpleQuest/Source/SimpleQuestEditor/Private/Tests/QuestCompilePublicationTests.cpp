@@ -23,6 +23,8 @@
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "Nodes/Groups/QuestlineNode_ActivationGroupEntry.h"
+#include "Nodes/Groups/QuestlineNode_ActivationGroupExit.h"
 #include "Nodes/QuestlineNode_Entry.h"
 #include "Nodes/QuestlineNode_Exit.h"
 #include "Nodes/QuestlineNode_LinkedQuestline.h"
@@ -60,6 +62,7 @@
 #include "UObject/UnrealType.h"
 #include "Utilities/QuestlineGraphCompiler.h"
 #include "Utilities/QuestTagComposer.h"
+#include "Utilities/ScopedFixtureGameplayTags.h"
 #include "Utilities/SimpleQuestEditorUtils.h"
 
 namespace QuestCompilePublicationTests
@@ -2117,6 +2120,131 @@ bool FQuestApplyRewardOrder::RunTest(const FString&)
 	if (!CheckGrants(TEXT("The refused Apply leaves the original reward and clamp intact"), {20, 10})) return false;
 	return TestTrue(TEXT("The refused Apply preserves Redo"), GEditor->RedoTransaction())
 		&& CheckGrants(TEXT("Redo grants in the authored order with the working clamp"), {10, 20});
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestGroupFirstSignalReachesColdListener, "SimpleQuest.Runtime.ActivationGroup.FirstSignalReachesColdListener",
+	QuestCompilePublicationTests::Flags)
+bool FQuestGroupFirstSignalReachesColdListener::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	const FString Root = TEXT("/Game/SimpleQuestAutomation/") + UniqueName();
+	QuestTestFixtures::FCompileFixture Source(*(Root / TEXT("QL_Sender")));
+	QuestTestFixtures::FCompileFixture Receiver(*(Root / TEXT("QL_Listener")));
+	Source.Graph->SetQuestlineID(UniqueName());
+	Receiver.Graph->SetQuestlineID(UniqueName());
+	const FSoftObjectPath ReceiverPath(Receiver.Graph);
+	const FString ReceiverPackage = Receiver.Package->GetName();
+	const FString Filename = FPackageName::LongPackageNameToFilename(ReceiverPackage, FPackageName::GetAssetPackageExtension());
+	const FString GroupName = FQuestTagComposer::ActivationGroupNamespace + UniqueName();
+	const FString SenderGroupName = GroupName + TEXT(".Child");
+	FGameplayTag Group, SenderGroup;
+	const FScopedFixtureGameplayTags GroupTags(TEXT("SimpleQuest"), TEXT("SimpleQuest"), {{Group, *GroupName}, {SenderGroup, *SenderGroupName}});
+	auto* Work = StartFirst(*Source.Graph);
+	if (!Work) return false;
+	Work->EnsureDeactivationPinsForAutowire();
+	auto* Sender = AddNode<UQuestlineNode_ActivationGroupEntry>(*Source.Graph->QuestlineEdGraph);
+	Sender->SetGroupTag(SenderGroup);
+	const auto ConnectListener = [&](UQuestlineGraph& Graph, int32 Index)
+	{
+		TArray<UQuestlineNode_Step*> Steps;
+		Graph.QuestlineEdGraph->GetNodesOfClass(Steps);
+		auto* Listener = AddNode<UQuestlineNode_ActivationGroupExit>(*Graph.QuestlineEdGraph);
+		Listener->SetGroupTag(Group);
+		return Steps.IsValidIndex(Index) && Wire(Listener, TEXT("Exit"), Steps[Index], TEXT("Activate"));
+	};
+	if (!Wire(Work, TEXT("Deactivated"), Sender, TEXT("Enter")) || !ConnectListener(*Source.Graph, 1)
+		|| !ConnectListener(*Receiver.Graph, 0)) return false;
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Source.Graph) || !Compiler.Compile(Receiver.Graph)) return false;
+	const FGameplayTag ReceiverTag = StepTag(*Receiver.Graph, TEXT("First"));
+	ON_SCOPE_EXIT
+	{
+		if (UPackage* Loaded = FindPackage(nullptr, *ReceiverPackage))
+		{
+			ResetLoaders(Loaded);
+			FAssetRegistryModule::PackageDeleted(Loaded);
+		}
+		ISimpleQuestEditorModule::Get().RegisterCompiledTags(ReceiverPackage, {});
+		IFileManager::Get().Delete(*Filename);
+		IFileManager::Get().DeleteDirectory(*FPaths::GetPath(Filename));
+	};
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(Filename), true);
+	FAssetRegistryModule::AssetCreated(Receiver.Graph);
+	FSavePackageArgs Args;
+	Args.TopLevelFlags = RF_Public | RF_Standalone;
+	if (!UPackage::SavePackage(Receiver.Package, Receiver.Graph, *Filename, Args)) return false;
+	FAssetRegistryModule::GetRegistry().ScanFilesSynchronous({FPaths::ConvertRelativePathToFull(Filename)}, true);
+	{
+		Receiver.Package->SetDirtyFlag(false);
+		const TStrongObjectPtr<UQuestlineGraph> KeepSource(Source.Graph);
+		const TArray<UPackage*> Packages{Receiver.Package};
+		UPackageTools::FUnloadPackageParams Unload(Packages);
+		Unload.bResetTransBuffer = false;
+		Receiver.Graph = nullptr;
+		Receiver.Package = nullptr;
+		if (!TestTrue(TEXT("The matching listener begins unloaded in the first game session"),
+			UPackageTools::UnloadPackages(Unload) && ReceiverPath.ResolveObject() == nullptr)) return false;
+	}
+	const auto CheckDelivery = [&]
+	{
+		const FQuestWorld Game;
+		if (!Game.World) return false;
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Source.Graph);
+		USimpleQuestBlueprintLibrary::DeactivateQuest(Game.World, StepTag(*Source.Graph, TEXT("First")));
+		const auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+		return Game.IsActive(*Source.Graph, TEXT("Second"))
+			&& USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Game.World, ReceiverTag) != nullptr
+			&& State->GetEntryCount(ReceiverTag) == 1 && State->GetEntryCount(StepTag(*Source.Graph, TEXT("Second"))) == 1;
+	};
+	return TestTrue(TEXT("The first delivery reaches both the local and cold listener in the same call"), CheckDelivery())
+		&& TestTrue(TEXT("A fresh session with the package resident has the same delivery"), CheckDelivery());
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestCrossAssetFactFollowsRename, "SimpleQuest.Runtime.CrossAssetFactFollowsRename",
+	QuestCompilePublicationTests::Flags)
+bool FQuestCrossAssetFactFollowsRename::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Game/SimpleQuestAutomation/") + UniqueName() + TEXT("/QL_Publisher")));
+	QuestTestFixtures::FCompileFixture Receiver(*(TEXT("/Temp/") + UniqueName()));
+	Source.Graph->SetQuestlineID(UniqueName());
+	Receiver.Graph->SetQuestlineID(UniqueName());
+	auto* Work = StartFirst(*Source.Graph);
+	FQuestlineGraphCompiler Compiler;
+	if (!Work) return false;
+	Work->QuestGuid = FGuid::NewGuid();
+	Work->ObjectiveClass = UQuestCompileSolvedObjective::StaticClass();
+	Work->RefreshOutcomePins();
+	if (!Compiler.Compile(Source.Graph)) return false;
+	const FGameplayTag Original = StepTag(*Source.Graph, TEXT("First"));
+	ON_SCOPE_EXIT { FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({Original.GetTagName()}); };
+	TArray<UQuestlineNode_Step*> Steps;
+	UEdGraph& Level = *Receiver.Graph->QuestlineEdGraph;
+	Level.GetNodesOfClass(Steps);
+	auto* Condition = AddNode<UQuestlineNode_PrerequisiteFactTag>(Level);
+	Condition->FactTag = FQuestTagComposer::ResolveStateFactTag(Original, EQuestStateLeaf::Completed);
+	if (!TestTrue(TEXT("The consumer references the original fact before the publisher is renamed"), Condition->FactTag.IsValid())) return false;
+	auto* Gate = AddNode<UQuestlineNode_PrereqGate>(Level);
+	if (!Wire(EntryOf(Level), TEXT("Entered"), Gate, TEXT("Enter")) || !Wire(Condition, TEXT("Exit"), Gate, TEXT("Prerequisites"))
+		|| !Wire(Gate, TEXT("Forward"), Steps[0], TEXT("Activate")) || !Compiler.Compile(Receiver.Graph)) return false;
+	const uint32 ConsumerHash = Receiver.Graph->GetCompiledSourceHash();
+	Work->NodeLabel = INVTEXT("RenamedWork");
+	if (!Compiler.Compile(Source.Graph)) return false;
+	if (!TestTrue(TEXT("The rename publishes a redirect for the original owner"), Compiler.GetDetectedRenames().Contains(Original.GetTagName()))) return false;
+	const FGameplayTag Current = StepTag(*Source.Graph, TEXT("RenamedWork"));
+	const FGameplayTag CurrentFact = FQuestTagComposer::ResolveStateFactTag(Current, EQuestStateLeaf::Completed);
+	TestTrue(TEXT("The current owner's completed state fact exists"), CurrentFact.IsValid());
+	TestEqual(TEXT("The old fact is projected to the current owner"), FQuestTagComposer::ResolveStateFactRedirect(Condition->FactTag), CurrentFact);
+	const FQuestWorld Game;
+	if (!Game.World) return false;
+	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Receiver.Graph);
+	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Source.Graph);
+	TestFalse(TEXT("An already compiled consumer waits before the renamed step completes"), Game.IsActive(*Receiver.Graph, TEXT("First")));
+	const FGameplayTag Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	if (!Complete(Game, *Source.Graph, TEXT("RenamedWork"), Solved)) return false;
+	TestTrue(TEXT("The renamed step publishes its completed fact"), Game.Instance->GetSubsystem<UWorldStateSubsystem>()->HasFact(CurrentFact));
+	return TestTrue(TEXT("The direct fact wakes the already compiled consumer under the renamed owner"),
+		Receiver.Graph->GetCompiledSourceHash() == ConsumerHash && Game.IsActive(*Receiver.Graph, TEXT("First")));
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestSaveDuringColdStart, "SimpleQuest.Save.ColdStartUsesItsOwnSession",

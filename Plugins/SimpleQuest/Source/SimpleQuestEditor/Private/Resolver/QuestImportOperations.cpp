@@ -9,6 +9,7 @@
 #include "Factories/QuestlineGraphFactory.h"
 #include "IAssetTools.h"
 #include "ISimpleQuestEditorModule.h"
+#include "JsonQuestDataFormat.h"
 #include "Misc/PackageName.h"
 #include "QuestBundleTransforms.h"
 #include "QuestFlowConventions.h"
@@ -16,9 +17,11 @@
 #include "QuestInPlaceApply.h"
 #include "QuestInPlacePlanner.h"
 #include "QuestInstancedChildren.h"
+#include "QuestPlanReport.h"
 #include "QuestRowRestore.h"
 #include "Quests/QuestlineGraph.h"
 #include "Resolver/QuestDataBundle.h"
+#include "Resolver/QuestDataFormatIO.h"
 #include "Resolver/QuestImportMapping.h"
 #include "UObject/SavePackage.h"
 #include "Utilities/QuestlineGraphCompiler.h"
@@ -95,17 +98,28 @@ FQuestAbsentPolicyResolver QuestImport_ResolvePolicies(const UQuestImportMapping
 	return Policies;
 }
 
-bool QuestImport_RunInPlace(UQuestlineGraph& Target, const FQuestImportRequest& Request, bool bApply, FQuestImportOutcome& Out)
+bool QuestImport_PrepareInPlace(UQuestlineGraph& Target, const FQuestImportRequest& Request,
+	FQuestPreparedImport& Prepared, FQuestImportOutcome& Out)
 {
-	FQuestDataBundle Bundle;
-	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
 	TSet<FString> AllRowKeys;
-	if (!QuestImport_ReadAndValidate(Request.Endpoint, Request.Mapping, Bundle, NodeRowsByKey, AllRowKeys, Out.Warnings, Out.Error))
+	if (!QuestImport_ReadAndValidate(Request.Endpoint, Request.Mapping, Prepared.Bundle, Prepared.NodeRowsByKey, AllRowKeys, Out.Warnings, Out.Error))
 	{
 		return false;
 	}
 
-	return QuestImport_RunInPlaceFromBundle(Target, Bundle, NodeRowsByKey, AllRowKeys, Request.Mapping, Request.Policies, Request.bDeleteOrphans, bApply, Out);
+	const FQuestAbsentPolicyResolver Policies = QuestImport_ResolvePolicies(Request.Mapping, Request.bResetAbsent);
+	const bool bPlanned = QuestImport_RunInPlaceFromBundle(Target, Prepared.Bundle, Prepared.NodeRowsByKey, AllRowKeys,
+		Request.Mapping, Policies, Request.bDeleteOrphans, false, Out);
+	Out.Plan.bResetAbsentRequested = Request.bResetAbsent;
+	return bPlanned;
+}
+
+bool QuestImport_RunInPlace(UQuestlineGraph& Target, const FQuestImportRequest& Request, bool bApply, FQuestImportOutcome& Out)
+{
+	FQuestPreparedImport Prepared;
+	if (!QuestImport_PrepareInPlace(Target, Request, Prepared, Out)) return false;
+	if (bApply) QuestImport_ApplyInPlace(Target, Prepared.Bundle, Prepared.NodeRowsByKey, Out);
+	return true;
 }
 
 bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
@@ -123,6 +137,13 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 	// the only way "what was reviewed is what executes" survives having two entry points.
 
 	PlanQuestInPlace(Target, Bundle, NodeRowsByKey, Out.Warnings, Out.Plan, Policies);
+	Out.Plan.ImportPolicies = Policies;
+	Out.Plan.bDeleteOrphansRequested = bDeleteOrphans;
+	Out.Plan.bDeleteOrphans = bDeleteOrphans || (Mapping && Mapping->bDeleteOrphanedNodes);
+	Out.Plan.ImportTargetFingerprint = FQuestlineGraphCompiler::ComputeSourceHash(&Target);
+	TMap<FString, FString> Files;
+	FJsonQuestDataFormat Format;
+	if (Format.WriteBundle(Bundle, Files)) Out.Plan.ImportBundleFingerprint = QuestDataFormatIO::FingerprintFiles(Files);
 	Out.bPlanned = true;
 
 	// A plan EXISTS now, so the warnings that produced it belong ON it. They are collected separately because a read can
@@ -132,11 +153,30 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 	Out.Plan.Warnings.Append(Out.Warnings);
 	Out.Warnings.Reset();
 
-	if (!bApply) { return true; }
+	if (bApply) QuestImport_ApplyInPlace(Target, Bundle, NodeRowsByKey, Out);
+	return true;
+}
 
+bool QuestImport_MatchesPreview(const FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current)
+{
+	if (Reviewed.ImportBundleFingerprint == 0 || Reviewed.ImportBundleFingerprint != Current.ImportBundleFingerprint
+		|| Reviewed.ImportTargetFingerprint != Current.ImportTargetFingerprint || Reviewed.bDeleteOrphans != Current.bDeleteOrphans)
+		return false;
+	// A class's defaults can change without an edit to the source or target. Compare the resolved preview too.
+	FQuestPlanRunItem ReviewedItem;
+	ReviewedItem.bPlanned = true;
+	ReviewedItem.Plan = Reviewed;
+	FQuestPlanRunItem CurrentItem;
+	CurrentItem.bPlanned = true;
+	CurrentItem.Plan = Current;
+	return BuildQuestPlanRunJson({MoveTemp(ReviewedItem)}, {}, {}) == BuildQuestPlanRunJson({MoveTemp(CurrentItem)}, {}, {});
+}
+
+void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& Bundle,
+	const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestImportOutcome& Out)
+{
 	FQuestApplyOptions Options;
-	if (Mapping) { Options.bDeleteOrphanedNodes = Mapping->bDeleteOrphanedNodes; }
-	if (bDeleteOrphans) { Options.bDeleteOrphanedNodes = true; }
+	Options.bDeleteOrphanedNodes = Out.Plan.bDeleteOrphans;
 
 	ApplyQuestPlan(Target, Out.Plan, Bundle, NodeRowsByKey, Out.ApplyResult, Options);
 	if (Out.ApplyResult.bRefused) Out.Plan.Refusals.Append(Out.ApplyResult.Skipped);
@@ -151,7 +191,6 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 	}
 	
 	Out.bApplied = !Out.ApplyResult.bRefused;
-	return true;
 }
 
 bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,

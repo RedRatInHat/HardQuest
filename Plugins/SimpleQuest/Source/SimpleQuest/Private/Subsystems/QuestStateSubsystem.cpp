@@ -1019,7 +1019,7 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 			Facts.Reserve(Snapshot.WorldFacts.Num());
 			for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
 			{
-				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveSavedStateFact(SavedTag));
+				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
 				RestoredCount = FMath::Max(RestoredCount, Count);
 			}
 			WorldState->RestoreFacts(Facts);   // Layer 1 - fires OnAnyFactChanged

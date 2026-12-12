@@ -84,19 +84,15 @@ void DiffQuestContainerAgainstRow(const UStruct* Layout, const void* Container, 
 		const void* SeedPtr = LivePtr;
 		if (bAbsent && Policy == EQuestAbsentFieldPolicy::Reset)
 		{
-			// Defaults come from the layout the property was RESOLVED on, not the one passed in - a property offset is
-			// only meaningful against the layout that declares it. The two layout kinds differ in exactly one way and
-			// nowhere else: a class HAS a default object to read from, a struct has to be constructed to produce one.
-			if (const UClass* OwnerClass = Prop->GetOwnerClass())
+			// Export omits values matching the concrete type's defaults. An inherited editable property may
+			// have a Blueprint default different from the default on the class that declared it.
+			if (const UClass* RowClass = Cast<UClass>(Layout))
 			{
-				SeedPtr = Prop->ContainerPtrToValuePtr<void>(OwnerClass->GetDefaultObject());
+				SeedPtr = Prop->ContainerPtrToValuePtr<void>(RowClass->GetDefaultObject());
 			}
-			else if (const UScriptStruct* OwnerStruct = Cast<UScriptStruct>(Prop->GetOwnerStruct()))
+			else if (const UScriptStruct* RowStruct = Cast<UScriptStruct>(Layout))
 			{
-				// Rebuilt per use rather than cached across the loop: properties on one row struct can be declared by
-				// different owners up an inheritance chain, and a single cached instance would quietly serve the wrong
-				// layout to the second one. It outlives SeedPtr's use below, which is all it has to do.
-				StructDefaults = MakeUnique<FStructOnScope>(OwnerStruct);
+				if (!StructDefaults) StructDefaults = MakeUnique<FStructOnScope>(RowStruct);
 				SeedPtr = Prop->ContainerPtrToValuePtr<void>(StructDefaults->GetStructMemory());
 			}
 		}

@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026 Greg Bussell
+// Copyright (c) 2026 Greg Bussell
 // SPDX-License-Identifier: MIT
 
 #include "SimpleQuestEditor.h"
@@ -317,11 +317,6 @@ void FSimpleQuestEditor::StartupModule()
 	{
 		RegisterTagsFromAssetRegistry();
 	}
-
-	// On UBlueprint load, marks the asset dirty if any FGameplayTag UPROPERTY's value matches a redirect target - a heuristic for
-	// "PostSerialize transparently healed this field during load." Save All then writes the healed name to disk, so the asset stops
-	// depending on the redirect entry to resolve correctly on future loads.
-	OnAssetLoadedHandle = FCoreUObjectDelegates::OnAssetLoaded.AddRaw(this, &FSimpleQuestEditor::MarkDirtyOnRedirectedTagLoad);
 
 	// When changing the filter categories for a tag picker, walks all open blueprints and rebuilds their tag picker trees immediately
 	PickerCategoriesChangedHandle = USimpleQuestSettings::OnPickerCategoriesChanged.AddRaw(this, &FSimpleQuestEditor::HandlePickerCategoriesChanged);
@@ -711,7 +706,6 @@ void FSimpleQuestEditor::ShutdownModule()
 		FModuleManager::GetModuleChecked<FAssetRegistryModule>("AssetRegistry").Get().OnAssetRemoved().RemoveAll(this);
 	}
 
-	FCoreUObjectDelegates::OnAssetLoaded.Remove(OnAssetLoadedHandle);
 
 	USimpleQuestSettings::OnPickerCategoriesChanged.Remove(PickerCategoriesChangedHandle);
 	
@@ -853,9 +847,12 @@ void FSimpleQuestEditor::BeginCompileBatch()
 	bBatchAddedNewTag = false;
 	BatchStaleNames.Reset();
 	BatchTagRenameSources.Reset();
+	AttemptedTagRenameRetries.Reset();
 	BatchRenameTransaction.Reset();
 	// A previous Save may have queued an older snapshot before this explicit Compile or Apply began.
 	ApplySavedCompilations();
+	// Retry against the still-published node names. A subsequent compile can rename one of those nodes again.
+	FlushTagRenames();
 }
 
 void FSimpleQuestEditor::BeginSaveCompileBatch()
@@ -903,6 +900,15 @@ bool FSimpleQuestEditor::FPendingTagRename::IsCurrent(FName Source) const
 	return Current && Current->GetQuestGuid() == PlacementGuid;
 }
 
+bool FSimpleQuestEditor::IsTagRenameAwaitingPublication(const UQuestlineGraph& Graph, FName CurrentName) const
+{
+	for (const auto& [Source, Pending] : PendingRedirectWrites)
+	{
+		if (Pending.Graph.Get() == &Graph && Pending.Destination == CurrentName && Pending.IsCurrent(Source)) return true;
+	}
+	return false;
+}
+
 void FSimpleQuestEditor::QueueTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames, bool bPartOfCompile)
 {
 	if (GUndo && bPartOfCompile && !Renames.IsEmpty() && !BatchRenameTransaction.IsValid())
@@ -914,21 +920,7 @@ void FSimpleQuestEditor::QueueTagRenames(UQuestlineGraph& Graph, const TMap<FNam
 	const auto& Nodes = Graph.GetCompiledNodes();
 	for (auto It = PendingRedirectWrites.CreateIterator(); It; ++It)
 	{
-		FPendingTagRename& Pending = It.Value();
-		if (!Pending.Graph.IsValid()) { It.RemoveCurrent(); continue; }
-		if (Pending.Graph.Get() != &Graph) continue;
-		if (const FName* New = Renames.Find(Pending.Destination))
-		{
-			const UQuestNodeBase* Node = Nodes.FindRef(*New);
-			if (!Node || Node->GetQuestGuid() != Pending.PlacementGuid) continue;
-			if (*New == It.Key()) { It.RemoveCurrent(); continue; }
-			Pending.Destination = *New;
-			if (bPartOfCompile)
-			{
-				Pending.Transaction = Transaction;
-				BatchTagRenameSources.Add(It.Key());
-			}
-		}
+		if (!It.Value().Graph.IsValid()) It.RemoveCurrent();
 	}
 	for (const auto& [Old, New] : Renames)
 	{
@@ -1093,8 +1085,12 @@ void FSimpleQuestEditor::FlushTagRenames()
 	for (const auto& [Old, Pending] : PendingRedirectWrites)
 	{
 		if (!Pending.IsCurrent(Old)) continue;
-		auto& Renames = BatchTagRenameSources.Contains(Old) ? Current : Previous.FindOrAdd(Pending.Transaction);
-		Renames.Add(Old, Pending.Destination);
+		if (BatchTagRenameSources.Contains(Old)) Current.Add(Old, Pending.Destination);
+		else if (!AttemptedTagRenameRetries.Contains(Old))
+		{
+			Previous.FindOrAdd(Pending.Transaction).Add(Old, Pending.Destination);
+			AttemptedTagRenameRetries.Add(Old);
+		}
 	}
 	if (!Previous.IsEmpty())
 	{
@@ -1109,11 +1105,9 @@ void FSimpleQuestEditor::PublishTagRenames(const TMap<FName, FName>& Renames,
 	const TSharedPtr<FQuestTagRedirectTransaction>& Transaction, bool bLate)
 {
 	int32 Added = 0;
-	if (Renames.IsEmpty() || !FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(Renames, Added, Transaction, bLate)) return;
+	if (Renames.IsEmpty() || !FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(Renames, Added, Transaction)) return;
 	for (const auto& [Old, New] : Renames) PendingRedirectWrites.Remove(Old);
-	const int32 UpdatedActors = FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(Renames);
-	FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(Renames);
-	FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedAssets(Renames);
+	const int32 UpdatedActors = FSimpleQuestEditorUtilities::ApplyPublishedTagRenames(Renames, bLate ? Transaction : nullptr);
 	FNotificationInfo Info(FText::Format(NSLOCTEXT("SimpleQuestEditor", "SavedTagRenames",
 		"{0} tag(s) renamed. {1} actor(s) updated in loaded levels."), Renames.Num(), UpdatedActors));
 	Info.ExpireDuration = 5.f;
@@ -1652,139 +1646,6 @@ void FSimpleQuestEditor::RebuildNativeTags(bool bRefreshTree)
 	UE_LOG(LogSimpleQuestCompiler, Display, TEXT("FSimpleQuestEditor::RebuildNativeTags - registered %d native tag(s)%s"),
 		CompiledNativeTags.Num(),
 		bRefreshTree ? TEXT(" (tree refreshed)") : TEXT(""));
-}
-
-namespace
-{
-	// Recursive detection walk - returns true on the first field whose value is in RedirectTargets, and reports WHICH tag on which
-	// field so the log can name it. Recurses into nested USTRUCT fields. Cycle-free (no by-value struct self-references in UE).
-	// Mirrors ApplyTagRenamesToStructLayout in shape - the apply path and the detect path walk the same structural territory.
-	bool HasFieldMatchingRedirectTarget(const UStruct* Struct, const void* ContainerPtr, const TSet<FName>& RedirectTargets, FName& OutMatchedTag, FString& OutMatchedField)
-	{
-		if (!Struct || !ContainerPtr) return false;
-
-		for (TFieldIterator<FStructProperty> PropIt(Struct); PropIt; ++PropIt)
-		{
-			FStructProperty* StructProp = *PropIt;
-
-			if (StructProp->Struct == FGameplayTag::StaticStruct())
-			{
-				const FGameplayTag* TagPtr = StructProp->ContainerPtrToValuePtr<FGameplayTag>(ContainerPtr);
-				if (TagPtr && RedirectTargets.Contains(TagPtr->GetTagName()))
-				{
-					OutMatchedTag = TagPtr->GetTagName();
-					OutMatchedField = StructProp->GetName();
-					return true;
-				}
-			}
-			else if (StructProp->Struct == FGameplayTagContainer::StaticStruct())
-			{
-				const FGameplayTagContainer* ContainerProp = StructProp->ContainerPtrToValuePtr<FGameplayTagContainer>(ContainerPtr);
-				if (ContainerProp)
-				{
-					for (const FGameplayTag& Tag : *ContainerProp)
-					{
-						if (RedirectTargets.Contains(Tag.GetTagName()))
-						{
-							OutMatchedTag = Tag.GetTagName();
-							OutMatchedField = StructProp->GetName();
-							return true;
-						}
-					}
-				}
-			}
-			else
-			{
-				const void* NestedPtr = StructProp->ContainerPtrToValuePtr<void>(ContainerPtr);
-				if (HasFieldMatchingRedirectTarget(StructProp->Struct, NestedPtr, RedirectTargets, OutMatchedTag, OutMatchedField))
-				{
-					OutMatchedField = StructProp->GetName() + TEXT(".") + OutMatchedField;   // build the path as the stack unwinds
-					return true;
-				}
-			}
-		}
-		return false;
-	}
-}
-
-void FSimpleQuestEditor::MarkDirtyOnRedirectedTagLoad(UObject* LoadedAsset)
-{
-	if (!LoadedAsset) return;
-
-	UGameplayTagsSettings* Settings = GetMutableDefault<UGameplayTagsSettings>();
-	if (!Settings || Settings->GameplayTagRedirects.Num() == 0) return;
-
-	// Decide where the FGameplayTag fields live. UBlueprint loads expose them on the generated-class CDO; other asset types
-	// (UDataAsset / UDataTable / adopter custom asset classes) hold them on the asset object itself.
-	UObject* InspectionTarget = LoadedAsset;
-	if (UBlueprint* BP = Cast<UBlueprint>(LoadedAsset))
-	{
-		if (!BP->GeneratedClass) return;
-		UObject* CDO = BP->GeneratedClass->GetDefaultObject(/*bCreateIfNeeded*/ false);
-		if (!CDO) return;
-		InspectionTarget = CDO;
-	}
-
-	// Build a set of every NewTagName in the active redirect map. A field that holds one of these names AFTER deserialization
-	// MAY have been transparently rewritten by FGameplayTag::PostSerialize from a corresponding OldTagName on disk. We can't
-	// distinguish "redirected on load" from "always had this name" without comparing to the on-disk bytes - the heuristic accepts
-	// occasional no-op saves in exchange for catching the real cases.
-	TSet<FName> RedirectTargets;
-	RedirectTargets.Reserve(Settings->GameplayTagRedirects.Num());
-	for (const FGameplayTagRedirect& Entry : Settings->GameplayTagRedirects)
-	{
-		RedirectTargets.Add(Entry.NewTagName);
-	}
-
-	FName MatchedTag = NAME_None;
-	FString MatchedField;
-	bool bMatched = HasFieldMatchingRedirectTarget(InspectionTarget->GetClass(), InspectionTarget, RedirectTargets, MatchedTag, MatchedField);
-	
-	// UDataTable special case: rows live in TMap<FName, uint8*> RowMap with layout described by RowStruct. The walk above
-	// only sees UDataTable's own UPROPERTYs, not the row data behind the map.
-	if (!bMatched)
-	{
-		if (UDataTable* DataTable = Cast<UDataTable>(InspectionTarget))
-		{
-			if (const UScriptStruct* RowStruct = DataTable->RowStruct)
-			{
-				for (const TPair<FName, uint8*>& RowPair : DataTable->GetRowMap())
-				{
-					if (!RowPair.Value) continue;
-					if (HasFieldMatchingRedirectTarget(RowStruct, RowPair.Value, RedirectTargets, MatchedTag, MatchedField))
-					{
-						// Name the row as well - a row match is otherwise indistinguishable from a match on the table's own fields.
-						MatchedField = FString::Printf(TEXT("Row[%s].%s"), *RowPair.Key.ToString(), *MatchedField);
-						bMatched = true;
-						break;
-					}
-				}
-			}
-		}
-	}
-
-	if (bMatched)
-	{
-		// UPackage::MarkPackageDirty silently no-ops while UE is routing PostLoad calls - OnAssetLoaded fires from inside that phase,
-		// so a direct mark here is suppressed by design (UE doesn't want load-time changes to flag assets as user-modified). Defer to
-		// the next tick to escape the routing context. The mark goes on the loaded asset (what UE will serialize), regardless of
-		// whether the matching field lived on the asset directly or on its generated-class CDO.
-		TWeakObjectPtr<UObject> WeakAsset(LoadedAsset);
-		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([WeakAsset, MatchedTag, MatchedField](float)
-		{
-			if (UObject* DeferredAsset = WeakAsset.Get())
-			{
-				DeferredAsset->MarkPackageDirty();
-				// Display, not Verbose: this is the only account of why an asset the designer never touched is asking to be saved.
-				// Naming the tag AND the field is what separates "a rename landed here" from the known false positive.
-				UE_LOG(LogSimpleQuestCompiler, Display,
-					TEXT("MarkDirtyOnRedirectedTagLoad: '%s' (%s) holds redirect TARGET '%s' on field '%s' - marked dirty so a save persists the "
-						"healed value. If that asset never held the OLD name, this is the known false positive and only retiring the redirect ends it."),
-					*DeferredAsset->GetName(), *DeferredAsset->GetClass()->GetName(), *MatchedTag.ToString(), *MatchedField);
-			}
-			return false; // one-shot - unregister after firing
-		}), 0.0f);
-	}
 }
 
 TSharedRef<SDockTab> FSimpleQuestEditor::SpawnStaleQuestTagsTab(const FSpawnTabArgs& Args)

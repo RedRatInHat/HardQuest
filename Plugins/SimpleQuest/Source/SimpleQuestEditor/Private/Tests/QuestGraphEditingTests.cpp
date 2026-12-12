@@ -1310,7 +1310,7 @@ void FQuestEntryKeepsSourceWire::GetTests(TArray<FString>& Names, TArray<FString
 		TEXT("ReentrantDeferredEntry"), TEXT("CaptureReplaysHeldEntryOnce"), TEXT("RefusedActivationKeepsProgressContext"), TEXT("GiveStartsWithFreshContext"),
 		TEXT("DeferredOwnerRemovedDuringPublish"), TEXT("DeferredOwnerCancelledDuringPublish"), TEXT("StepCancelledInStarted"), TEXT("CaptureWhileStartedAddsHold"),
 		TEXT("RefusalCallbackCanCancel"), TEXT("CaptureWaitsForRelease"), TEXT("CaptureWaitsForRestore"),
-		TEXT("DeferredCompletionSave"), TEXT("DeferredCompletionAfterRename"),
+		TEXT("DeferredCompletionSave"), TEXT("DeferredCompletionAfterRename"), TEXT("DeferredCompletionAfterRenameInQuestlinePath"),
 		TEXT("EndRunCancelsReplayBatch"), TEXT("EndRunCancelsRootEntry"), TEXT("EndRunCancelsContainerEntry"),
 		TEXT("EndRunCancelsContainerEntryFromTarget"),
 		TEXT("CaptureWaitsForBlockAndDeactivate"), TEXT("DeferredCompletionAfterFinalProgress"),
@@ -1323,7 +1323,7 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 	const FString UniqueID = TEXT("EntryRouting_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	const FString PackageName = TEXT("/Game/SimpleQuestAutomation/") + UniqueID + TEXT("/QL_EntryRouting");
 	FCompileFixture Fixture(*PackageName);
-	Fixture.Graph->SetQuestlineID(UniqueID);
+	Fixture.Graph->SetQuestlineID(Scenario.EndsWith(TEXT("InQuestlinePath")) ? TEXT("Path") : UniqueID);
 	const bool bApply = Scenario.StartsWith(TEXT("Apply"));
 	const bool bAmbiguousCreate = Scenario.EndsWith(TEXT("AmbiguousCreate"));
 	const bool bEntered = Scenario == TEXT("EnteredRoundTrip");
@@ -1341,7 +1341,7 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 	const bool bCaptureDuringRelease = Scenario == TEXT("CaptureWaitsForRelease");
 	const bool bCaptureDuringRestore = Scenario == TEXT("CaptureWaitsForRestore");
 	const bool bSaveDeferredCompletion = Scenario.StartsWith(TEXT("DeferredCompletion"));
-	const bool bRenameSavedCompletion = Scenario == TEXT("DeferredCompletionAfterRename");
+	const bool bRenameSavedCompletion = Scenario.StartsWith(TEXT("DeferredCompletionAfterRename"));
 	const bool bSaveFromFinalProgress = Scenario == TEXT("DeferredCompletionAfterFinalProgress");
 	const bool bEndDuringReplay = Scenario == TEXT("EndRunCancelsReplayBatch");
 	const bool bEndAtRootEntry = Scenario == TEXT("EndRunCancelsRootEntry");

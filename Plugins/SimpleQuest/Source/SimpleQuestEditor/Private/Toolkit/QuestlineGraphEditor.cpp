@@ -1090,7 +1090,7 @@ namespace
     }
 }
 
-bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, bool bApply)
+bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, const FQuestInPlacePlan* ReviewedPlan)
 {
     if (!QuestlineGraph || !QuestlineGraph->QuestlineEdGraph) { return false; }
 
@@ -1103,7 +1103,8 @@ bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, bool bAp
     // un-runnable from this editor even when the record it came from named the table perfectly well.
     Request.Endpoint = QuestEndpointFromPlanSource(Source);
     Request.Mapping = Mapping;
-    Request.Policies = QuestImport_ResolvePolicies(Mapping, false);
+    Request.bResetAbsent = ReviewedPlan && ReviewedPlan->bResetAbsentRequested;
+    Request.bDeleteOrphans = ReviewedPlan && ReviewedPlan->bDeleteOrphansRequested;
 
     // Defaulted at the USE site as well as at init, because a format is only ever absent by accident - and the error it
     // produces names the folder, which is the one thing the user did supply.
@@ -1112,26 +1113,16 @@ bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, bool bAp
         Request.Endpoint.FormatName = TEXT("TSV");
     }
 
-    // The caller owns the transaction, so an apply driven from the toolbar is ONE undo step covering everything the
-    // plan performs - the same guarantee the console gives. Held by SCOPE, not by use: constructing it opens the
-    // transaction and this pointer's destruction closes it, which is why nothing below refers to it again. Conditional,
-    // so a read-only plan opens no transaction at all.
-    TUniquePtr<FScopedTransaction> Transaction;
-    if (bApply)
-    {
-        Transaction = MakeUnique<FScopedTransaction>(
-            NSLOCTEXT("SimpleQuestEditor", "ApplyImportPlanTransaction", "Apply Import Plan"));
-    }
-
     FQuestImportOutcome Outcome;
-    if (!QuestImport_RunInPlace(*QuestlineGraph, Request, bApply, Outcome))
+    FQuestPreparedImport Prepared;
+    if (!QuestImport_PrepareInPlace(*QuestlineGraph, Request, Prepared, Outcome))
     {
         UE_LOG(LogSimpleQuestResolver, Error, TEXT("Build Plan: %s. Nothing was modified."), *Outcome.Error);
 
         // Published as well as logged. Picking the wrong format is now one click, and a failure that only reaches the
         // log leaves the panel saying "no plan has been computed" - which reads as "try again" for the thing that just
         // failed. The notification catches the eye; the panel is where the reason stays.
-        FQuestPlanBroker::Get().PublishFailure(QuestlineGraph->GetPathName(), Outcome.Error, LastImportSource);
+        FQuestPlanBroker::Get().PublishFailure(QuestlineGraph->GetPathName(), Outcome.Error, Source);
 
         FNotificationInfo Info(FText::Format(
             NSLOCTEXT("SimpleQuestEditor", "ImportReadFailed", "Could not read the source — {0}"),
@@ -1143,6 +1134,20 @@ bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, bool bAp
     }
 
     Outcome.Plan.TargetAssetPath = QuestlineGraph->GetPathName();
+
+    const bool bApply = ReviewedPlan && QuestImport_MatchesPreview(*ReviewedPlan, Outcome.Plan);
+    if (bApply)
+    {
+        const FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestEditor", "ApplyImportPlanTransaction", "Apply Import Plan"));
+        QuestImport_ApplyInPlace(*QuestlineGraph, Prepared.Bundle, Prepared.NodeRowsByKey, Outcome);
+    }
+    else if (ReviewedPlan)
+    {
+        FNotificationInfo Info(NSLOCTEXT("SimpleQuestEditor", "ImportPreviewChanged",
+            "The source or graph changed. Review the updated plan and apply it again."));
+        Info.ExpireDuration = 6.f;
+        FSlateNotificationManager::Get().AddNotification(Info);
+    }
 
     UE_LOG(LogSimpleQuestResolver, Log, TEXT("%s: %s"),
         bApply ? TEXT("Apply Plan") : TEXT("Build Plan"),
@@ -1448,7 +1453,9 @@ void FQuestlineGraphEditor::ApplyImportPlan()
         ApplyRowPlan(Record->Provenance);
         return;
     }
-    RunImport(Record->Provenance, true);
+    const FQuestPlanEndpoint Source = Record->Provenance;
+    const FQuestInPlacePlan ReviewedPlan = Record->Plan;
+    RunImport(Source, &ReviewedPlan);
 }
 
 /**
@@ -1645,7 +1652,7 @@ void FQuestlineGraphEditor::BuildImportPlan()
         LastImportSource.Table.IsValid() ? TEXT("") : *FString::Printf(TEXT(" as %s"), *LastImportSource.FormatName),
         *QuestlineGraph->GetPathName());
 
-    RunImport(LastImportSource, false);
+    RunImport(LastImportSource);
 }
 
 bool FQuestlineGraphEditor::CanBuildImportPlan() const
@@ -1665,6 +1672,7 @@ bool FQuestlineGraphEditor::CanApplyImportPlan() const
     if (!QuestlineGraph) { return false; }
     const FQuestPlanRecord* Record = FQuestPlanBroker::Get().Find(QuestlineGraph->GetPathName());
     return Record
+        && Record->Error.IsEmpty()
         && Record->Provenance.IsValid()
         && (Record->Plan.Direction != EQuestPlanDirection::IntoGraph ||
             (GetOpenMethod() == EAssetOpenMethod::Edit && QuestlineGraph->QuestlineEdGraph && QuestlineGraph->QuestlineEdGraph->bEditable))

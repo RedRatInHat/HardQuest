@@ -10,6 +10,7 @@
 #include "CoreMinimal.h"
 #include "QuestDataBundle.h"
 #include "QuestDataValue.h"
+#include "QuestImportMapping.h"
 
 /** What happens to one node when the plan is applied. */
 enum class EQuestNodePlanAction : uint8
@@ -132,6 +133,14 @@ struct FQuestInPlacePlan
 	 * who passes a different map gets a refusal naming the mismatch, rather than an apply of data nobody reviewed.
 	 */
 	uint32 SourceFingerprint = 0;
+
+	/** Inbound preview inputs and options. A changed source or graph needs a fresh preview before executing. */
+	FQuestAbsentPolicyResolver ImportPolicies;
+	bool bResetAbsentRequested = false;
+	uint32 ImportBundleFingerprint = 0;
+	uint32 ImportTargetFingerprint = 0;
+	bool bDeleteOrphansRequested = false;
+	bool bDeleteOrphans = false;
 
 	TArray<FQuestNodePlanEntry> Entries;
 	TArray<FString> Warnings;

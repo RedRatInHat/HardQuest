@@ -3,6 +3,9 @@
 
 #include "Resolver/QuestRowRestore.h"
 
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "Blueprint/BlueprintSupport.h"
+#include "Engine/Blueprint.h"
 #include "GameplayTagContainer.h"
 #include "Internationalization/Text.h"
 #include "Misc/PackageName.h"
@@ -10,6 +13,7 @@
 #include "Resolver/QuestDataValueBuilder.h"
 #include "SimpleQuestLog.h"
 #include "UObject/TextProperty.h"
+#include "UObject/UObjectIterator.h"
 #include "UObject/UnrealType.h"
 
 // Declared ahead of RestoreQuestCell because the two are mutually recursive: a cell whose Kind is Array dispatches here,
@@ -207,12 +211,37 @@ void RestoreQuestRowProperties(UObject* Target, const FQuestDataRow& Row)
 	RestoreQuestRowProperties(Target->GetClass(), Target, Row);
 }
 
-// Resolve a class named by a bundle cell. The file carries SHORT names deliberately - they are what a studio reads and
-// diffs, and qualifying them would trade the format's legibility for the reader's convenience. But UClass::TryFindTypeSlow
-// captures AND SYMBOLICATES a ten-frame stack walk for every short name it is handed (CoreUObject's deprecation nudge),
-// which on a corpus import is a per-row cost rather than a one-off. Try the qualified form against the packages our own
-// types live in first; anything else - an adopter's module, a Blueprint-generated "<Name>_C", a full /Game/... path -
-// falls through to exactly the behaviour that was there before.
+FString GetQuestBundleClassName(const UClass& Class)
+{
+	return Class.HasAnyClassFlags(CLASS_CompiledFromBlueprint) ? Class.GetPathName() : Class.GetName();
+}
+
+// Old Blueprint exports identified classes by their generated name alone. Include unloaded assets in the
+// unambiguity check, so opening a different Blueprint does not change which class an old row imports.
+static UClass* ResolveLegacyBlueprintClass(const FString& ClassName)
+{
+	IAssetRegistry& Registry = FAssetRegistryModule::GetRegistry();
+	if (Registry.IsLoadingAssets()) return nullptr;
+
+	TSet<FString> Candidates;
+	TArray<FAssetData> Blueprints;
+	Registry.GetAssetsByClass(UBlueprint::StaticClass()->GetClassPathName(), Blueprints, true);
+	for (const auto& Blueprint : Blueprints)
+	{
+		FString GeneratedPath;
+		if (!Blueprint.GetTagValue(FBlueprintTags::GeneratedClassPath, GeneratedPath)) continue;
+		const FString ObjectPath = FPackageName::ExportTextPathToObjectPath(GeneratedPath);
+		if (FPackageName::ObjectPathToObjectName(ObjectPath) == ClassName) Candidates.Add(ObjectPath);
+	}
+	for (TObjectIterator<UClass> It; It; ++It)
+	{
+		if (It->GetName() == ClassName && It->HasAnyClassFlags(CLASS_CompiledFromBlueprint))
+			Candidates.Add(It->GetPathName());
+	}
+	if (Candidates.Num() != 1) return nullptr;
+	return FSoftClassPath(*Candidates.CreateConstIterator()).TryLoadClass<UObject>();
+}
+
 UClass* ResolveQuestBundleClass(const FString& ClassName)
 {
 	if (ClassName.IsEmpty()) return nullptr;
@@ -229,6 +258,7 @@ UClass* ResolveQuestBundleClass(const FString& ClassName)
 		if (UClass* Found = FindObject<UClass>(nullptr, *FString::Printf(TEXT("%s.%s"), Package, *ClassName))) return Found;
 	}
 
+	if (ClassName.EndsWith(TEXT("_C"))) return ResolveLegacyBlueprintClass(ClassName);
 	if (UClass* Found = UClass::TryFindTypeSlow<UClass>(ClassName, EFindFirstObjectOptions::EnsureIfAmbiguous)) return Found;
 	return LoadObject<UClass>(nullptr, *ClassName);
 }

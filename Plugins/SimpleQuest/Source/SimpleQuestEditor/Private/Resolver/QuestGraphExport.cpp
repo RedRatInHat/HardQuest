@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestGraphExport.h"
+#include "Resolver/QuestRowRestore.h"
 
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
@@ -106,7 +107,7 @@ void CollectQuestEntityRow(const UObject* Entity, const FString& Key, const TMap
 	{
 		FQuestDataValue ClassCell;
 		ClassCell.Kind = EQuestDataValueKind::String;
-		ClassCell.StringForm = Class->GetName();
+		ClassCell.StringForm = GetQuestBundleClassName(*Class);
 		Row.Cells.Add(TEXT("class"), ClassCell);
 	}
 	for (const TPair<FString, FString>& Extra : ExtraCells)

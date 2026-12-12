@@ -23,8 +23,8 @@ struct FQuestImportRequest
 	/** Optional studio-shape translation. Absent means the source is already in our own shape. */
 	const UQuestImportMapping* Mapping = nullptr;
 
-	/** Resolved by the caller via QuestImport_ResolvePolicies, so it can report the mode before the run starts. */
-	FQuestAbsentPolicyResolver Policies;
+	/** Whether the caller explicitly requested Reset independently of the mapping asset. */
+	bool bResetAbsent = false;
 
 	/** Permit deletion of nodes the source no longer mentions. Ignored while planning; only an apply can delete. */
 	bool bDeleteOrphans = false;
@@ -52,6 +52,18 @@ struct FQuestImportOutcome
 	/** True when the run was asked to apply AND the plan permitted it. */
 	bool bApplied = false;
 };
+
+struct FQuestPreparedImport
+{
+	FQuestDataBundle Bundle;
+	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
+};
+
+bool QuestImport_PrepareInPlace(UQuestlineGraph& Target, const FQuestImportRequest& Request,
+	FQuestPreparedImport& Prepared, FQuestImportOutcome& Out);
+bool QuestImport_MatchesPreview(const FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current);
+void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& Bundle,
+	const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestImportOutcome& Out);
 
 /**
  * Read a source into a validated bundle. Shared by the in-place and fresh-create paths so the read pipeline - provider,

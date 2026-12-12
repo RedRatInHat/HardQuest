@@ -151,7 +151,7 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 		// which orphans the old node and creates a new one with a new identity - already supported, and the honest
 		// expression of the intent. Refused after the match above is recorded, so a refused row does not ALSO report
 		// its node as an orphan.
-		if (Entry.ClassName != Entry.CurrentClassName)
+		if (ResolveQuestBundleClass(Entry.ClassName) != Node->GetClass())
 		{
 			OutPlan.Refusals.Add(FString::Printf(TEXT("row '%s' names class '%s' but matches a node of class '%s'. A node "
 				"cannot change class - to replace it, give the row a new key so the old node orphans and a new one is created"),

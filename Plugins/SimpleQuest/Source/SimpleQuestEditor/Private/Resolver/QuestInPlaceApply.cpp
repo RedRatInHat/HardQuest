@@ -700,7 +700,7 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 		// Property notifications can reconstruct pins or re-enable orphaned wires. The same planner reads the complete
 		// effective edges and reachable graph levels after staging, including edges absent from the original delta.
 		FQuestInPlacePlan Remaining;
-		PlanQuestInPlace(*Preview, Bundle, NodeRowsByKey, {}, Remaining);
+		PlanQuestInPlace(*Preview, Bundle, NodeRowsByKey, {}, Remaining, Plan.ImportPolicies);
 		OutResult.Skipped.Append(Remaining.Refusals);
 		auto ReportProtectedWire = [&OutResult](const FQuestInPlacePlan& Owner, const FQuestDataEdge& Edge)
 		{
