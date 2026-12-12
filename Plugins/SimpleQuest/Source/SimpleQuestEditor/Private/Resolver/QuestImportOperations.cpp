@@ -72,7 +72,7 @@ bool QuestImport_ReadAndValidate(const FQuestDataEndpoint& Endpoint,
 	TArray<FString>& OutWarnings,
 	FString& OutError)
 {
-	if (!ReadEndpointBundle(Endpoint, OutBundle, OutError)) { return false; }
+	if (!ReadEndpointBundle(Endpoint, OutBundle, OutError, Mapping ? Mapping->KeyColumn : NAME_None)) { return false; }
 	return QuestImport_ValidateBundle(Mapping, OutBundle, OutNodeRowsByKey, OutAllRowKeys, OutWarnings, OutError);
 }
 

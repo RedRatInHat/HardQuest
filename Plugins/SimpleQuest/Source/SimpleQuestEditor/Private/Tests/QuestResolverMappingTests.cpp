@@ -4342,6 +4342,48 @@ bool FQuestResolver_RowPlanRefusesUnwritableAndAmbiguous::RunTest(const FString&
 				[](const auto& Entry) { return Entry.DestinationRowName == FName(TEXT("boss")); }));
 	}
 
+	// The physical row names deliberately coincide with the OTHER row's semantic identity.
+	auto* Source = NewObject<UDataTable>();
+	Source->RowStruct = FQuestKeyedTestRow::StaticStruct();
+	FQuestKeyedTestRow Record;
+	Record.type = TEXT("step");
+	Record.id = TEXT("B");
+	Record.amount = 3;
+	Source->AddRow(TEXT("A"), Record);
+	Record.id = TEXT("A");
+	Record.amount = 5;
+	Source->AddRow(TEXT("B"), Record);
+	auto* Recipe = MakeMapping();
+	Recipe->KeyColumn = TEXT("id");
+	AddKind(*Recipe, UQuestlineNode_Step::StaticClass(), {TEXT("step")});
+	AddBinding(*Recipe, TEXT("amount"), TEXT("NumberOfElements"));
+	FQuestDataEndpoint Endpoint;
+	Endpoint.Kind = EQuestEndpointKind::DataTable;
+	Endpoint.Table = TSoftObjectPtr<UDataTable>(Source);
+	FQuestDataBundle Imported;
+	TMap<FString, const FQuestDataRow*> Nodes;
+	TSet<FString> AllKeys;
+	TArray<FString> Warnings;
+	FString Error;
+	if (QuestImport_ReadAndValidate(Endpoint, Recipe, Imported, Nodes, AllKeys, Warnings, Error))
+	{
+		QuestBundle_ApplyReverseMapping(Imported, *Recipe, {}, {}, Warnings);
+		FQuestInPlacePlan ReturnPlan;
+		PlanQuestRowsIntoTable(Imported, *Source, *Recipe, ReturnPlan);
+		TestTrue(TEXT("Returning unchanged rows matches both original physical destinations"),
+			ReturnPlan.Refusals.IsEmpty() && ReturnPlan.Entries.Num() == 2 && !ReturnPlan.Entries.ContainsByPredicate(
+				[](const auto& Entry) { return Entry.Action != EQuestNodePlanAction::Update || !Entry.Changes.IsEmpty(); }));
+	}
+	else AddError(Error);
+	Record.id = TEXT("Boss");
+	Source->AddRow(TEXT("Row_7"), Record);
+	FQuestDataBundle Lower;
+	AddRow(Lower.TablesByType.Add(TEXT("content")), TEXT("boss"), {{TEXT("type"), TEXT("step")}});
+	FQuestInPlacePlan NamePlan;
+	PlanQuestRowsIntoTable(Lower, *Source, *Recipe, NamePlan);
+	TestTrue(TEXT("FName identity resolves a case variant to its existing row"),
+		NamePlan.Entries.Num() == 1 && NamePlan.Entries[0].DestinationRowName == TEXT("Row_7") && NamePlan.UnclaimedRowCount == 2);
+
 	// A table with no row struct has no layout to write into at all - refused before any row is examined.
 	UDataTable* NoStruct = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanNoStruct"));
 	NoStruct->AddToRoot();
