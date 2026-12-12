@@ -6,6 +6,7 @@
 #include "Events/QuestProgressEvent.h"
 #include "Events/QuestResolutionRecordedEvent.h"
 #include "Events/QuestStartedEvent.h"
+#include "GameplayTagContainer.h"
 #include "Objectives/CountingQuestObjective.h"
 #include "Nodes/QuestlineNode_Step.h"
 #include "QuestEditingTestNode.generated.h"
@@ -47,6 +48,14 @@ class UQuestEditingStartObserver : public UObject
 public:
 	TFunction<void()> FirstStart;
 	int32 Starts = 0;
+	TArray<FGameplayTag> AddedFacts;
+	TArray<FGameplayTag> RemovedFacts;
+
+	UFUNCTION()
+	void OnFactAdded(FGameplayTag Fact, bool bCatchUp) { AddedFacts.Add(Fact); }
+
+	UFUNCTION()
+	void OnFactRemoved(FGameplayTag Fact) { RemovedFacts.Add(Fact); }
 
 	void Observe(FGameplayTag, const FQuestStartedEvent&)
 	{

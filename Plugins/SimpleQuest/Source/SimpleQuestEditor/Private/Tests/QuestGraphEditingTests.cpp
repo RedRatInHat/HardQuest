@@ -471,6 +471,19 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 		const auto Node = Panel->GetNodeWidgetFromGuid(Output->GetOwningNode()->NodeGuid);
 		const auto Pin = Node ? Node->FindWidgetForPin(Output) : nullptr;
 		if (!TestTrue(TEXT("Live output pin widget"), Pin.IsValid())) return;
+		UEdGraphNode* Source = Output->GetOwningNode();
+		const FVector2f OriginalPosition(Source->NodePosX, Source->NodePosY);
+		const FVector2f MovedPosition = OriginalPosition + FVector2f(64, 32);
+		{
+			const FScopedTransaction Move(INVTEXT("Move a graph node before disconnecting its wire"));
+			SGraphNode::FNodeSet MovedNodes;
+			Node->MoveTo(MovedPosition, MovedNodes);
+		}
+		const auto At = [Source](const FVector2f& Position)
+		{
+			return Source->NodePosX == Position.X && Source->NodePosY == Position.Y;
+		};
+		if (!TestTrue(TEXT("Moving through the native graph widget changes the model"), At(MovedPosition))) return;
 		const FPointerEvent AltClick(0, Where, Where, {EKeys::LeftMouseButton}, EKeys::LeftMouseButton, 0.f,
 			FModifierKeysState(false, false, false, false, true, false, false, false, false));
 		Pin->OnPinMouseDown(Pin->GetCachedGeometry(), AltClick);
@@ -478,10 +491,14 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 		const auto Disconnected = [&] { return !Output->LinkedTo.Contains(Input) && !Input->LinkedTo.Contains(Output); };
 		TestTrue(TEXT("Alt+click disconnects both ends"), Disconnected());
 		TestFalse(TEXT("The schema refuses an invalid wire without adding an undo step"), Graph->GetSchema()->TryCreateConnection(Output, Output));
-		TestTrue(TEXT("Undo disconnect restores both ends"), GEditor->UndoTransaction() && Connected());
-		TestTrue(TEXT("Redo disconnect leaves both ends detached"), GEditor->RedoTransaction() && Disconnected());
-		if (!TestTrue(TEXT("Restore the original wire for reroute"), GEditor->UndoTransaction() && Connected())) return;
 		const int32 Before = Graph->Nodes.Num();
+		TestTrue(TEXT("The first Undo restores the wire only"), GEditor->UndoTransaction() && Connected() && At(MovedPosition));
+		TestTrue(TEXT("The second Undo restores the position only"), GEditor->UndoTransaction() && Connected() && At(OriginalPosition));
+		TestTrue(TEXT("The first Redo repeats the move only"), GEditor->RedoTransaction() && Connected() && At(MovedPosition));
+		TestTrue(TEXT("The second Redo detaches both ends without moving the node"), GEditor->RedoTransaction()
+			&& Disconnected() && At(MovedPosition) && Graph->Nodes.Num() == Before);
+		if (!TestTrue(TEXT("Restore the original wire and position for reroute"), GEditor->UndoTransaction()
+			&& GEditor->UndoTransaction() && Connected() && At(OriginalPosition))) return;
 		Graph->GetSchema()->OnPinConnectionDoubleCicked(Output, Input, Where);
 		const auto ViaReroute = [&]
 		{
@@ -494,9 +511,9 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Redo reconstructs both parts of the reroute"), GEditor->RedoTransaction() && ViaReroute());
 		TestTrue(TEXT("Restore the original wire after the comparison"), GEditor->UndoTransaction() && Connected());
 		View.ClearSelectionSet();
-		View.SetNodeSelection(Output->GetOwningNode(), true);
+		View.SetNodeSelection(Source, true);
 		FMenuSnapshot Menu;
-		if (!TestTrue(TEXT("The node menu can disconnect the wire"), Menu.Read(View, Output->GetOwningNode()) && Menu.Commands
+		if (!TestTrue(TEXT("The node menu can disconnect the wire"), Menu.Read(View, Source) && Menu.Commands
 			&& Menu.Commands->TryExecuteAction(FGraphEditorCommands::Get().BreakNodeLinks.ToSharedRef()))) return;
 		TestTrue(TEXT("The menu command detaches both ends"), Disconnected());
 		TestTrue(TEXT("Undo the menu command restores both ends"), GEditor->UndoTransaction() && Connected());

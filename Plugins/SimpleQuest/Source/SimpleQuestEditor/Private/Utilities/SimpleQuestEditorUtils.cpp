@@ -46,6 +46,7 @@
 #include "UObject/ObjectSaveContext.h"
 #include "UObject/SavePackage.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/UnrealType.h"
 #include "Objectives/QuestObjective.h"
 #include "Quests/QuestlineGraph.h"
 #include "Quests/QuestNodeBase.h"
@@ -606,6 +607,8 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(UObject* Object, cons
 	{
 		if (bRecorded) return;
 		bRecorded = true;
+		// A loaded asset can be edited in memory without having opened its editor. Record actual writes in UE Undo.
+		if (GUndo) Object->SetFlags(RF_Transactional);
 		if (Object->Modify(false)) RecordNativeTagReferenceUndo(*Object);
 	};
 	int32 Swaps = ApplyTagRenamesToStructLayout(Object->GetClass(), Object, Renames, RecordObject);
@@ -745,6 +748,7 @@ struct FQuestTagRedirectTransaction
 	TArray<TSharedRef<FDeferredTagReferenceChange>> LateEdits;
 	TMap<FName, TSharedPtr<FTagReferencePackageRevision>> PackageRevisions;
 	TSet<TWeakObjectPtr<UObject>> NativeReferences;
+	TSet<TWeakObjectPtr<UObject>> ResidentAssets;
 	bool bApplied = true;
 };
 
@@ -754,13 +758,16 @@ namespace
 	TMap<FName, FName> TagLoadsBeforeUndo;
 	TArray<TWeakPtr<FQuestTagRedirectTransaction>> TagRedirectHistory;
 	TMap<FName, TSharedPtr<FTagReferencePackageRevision>> RestoredPackageRevisions;
-	TSet<TWeakObjectPtr<UObject>> RestoredNativeTagReferences;
+	TSet<TWeakObjectPtr<UObject>> TransactionOwnedConsumers;
 	FQuestTagRedirectTransaction* CapturingTagReferenceUndo = nullptr;
 
 	void RecordNativeTagReferenceUndo(UObject& Object)
 	{
 		if (CapturingTagReferenceUndo) CapturingTagReferenceUndo->NativeReferences.Add(&Object);
 	}
+
+	void CollectActorBlueprintComponents(UBlueprintGeneratedClass& BlueprintClass, const AActor* DefaultActor,
+		TArray<UActorComponent*>& Components);
 
 	struct FTagLoadChanges
 	{
@@ -824,6 +831,48 @@ namespace
 			}
 			return bChanged;
 		}
+
+		bool ReconcileObserverMap(USimpleCoreObserverComponent& Live, const USimpleCoreObserverComponent& Saved,
+			FName PropertyName) const
+		{
+			const auto* LiveProperty = FindFProperty<FMapProperty>(Live.GetClass(), PropertyName);
+			const auto* SavedProperty = FindFProperty<FMapProperty>(Saved.GetClass(), PropertyName);
+			if (!LiveProperty || !SavedProperty || !LiveProperty->SameType(SavedProperty)) return false;
+			const auto* KeyProperty = CastField<FStructProperty>(LiveProperty->KeyProp);
+			if (!KeyProperty || KeyProperty->Struct != FGameplayTag::StaticStruct()) return false;
+
+			FScriptMapHelper LiveMap(LiveProperty, LiveProperty->ContainerPtrToValuePtr<void>(&Live));
+			FScriptMapHelper SavedMap(SavedProperty, SavedProperty->ContainerPtrToValuePtr<void>(&Saved));
+			TMap<FGameplayTag, int32> LiveKeys;
+			TSet<FGameplayTag> SavedKeys;
+			for (int32 Index = 0; Index < LiveMap.GetMaxIndex(); ++Index)
+			{
+				if (LiveMap.IsValidIndex(Index)) LiveKeys.Add(*reinterpret_cast<const FGameplayTag*>(LiveMap.GetKeyPtr(Index)), Index);
+			}
+			for (int32 Index = 0; Index < SavedMap.GetMaxIndex(); ++Index)
+			{
+				if (SavedMap.IsValidIndex(Index)) SavedKeys.Add(*reinterpret_cast<const FGameplayTag*>(SavedMap.GetKeyPtr(Index)));
+			}
+			TMap<int32, FGameplayTag> MissingKeys;
+			for (FGameplayTag Key : SavedKeys)
+			{
+				if (LiveKeys.Contains(Key)) continue;
+				int32 Source = INDEX_NONE;
+				for (const auto& [Candidate, Index] : LiveKeys)
+				{
+					if (SavedKeys.Contains(Candidate) || !Changed(Candidate, Key)) continue;
+					if (Source != INDEX_NONE || MissingKeys.Contains(Index)) return false;
+					Source = Index;
+				}
+				if (Source != INDEX_NONE) MissingKeys.Add(Source, Key);
+			}
+			if (MissingKeys.IsEmpty()) return false;
+			// Keys are matched against the saved owner. The live value at each slot retains its authored settings.
+			for (const auto& [Index, Key] : MissingKeys)
+				*reinterpret_cast<FGameplayTag*>(LiveMap.GetKeyPtr(Index)) = Key;
+			LiveMap.Rehash();
+			return true;
+		}
 	};
 
 	FName GetLoadedTagName(FName SavedTag)
@@ -839,27 +888,76 @@ namespace
 		return Asset;
 	}
 
+	void AppendTagReferencingPackages(FName Tag, TSet<FName>& Packages)
+	{
+		TArray<FAssetIdentifier> Referencers;
+		FAssetRegistryModule::GetRegistry().GetReferencers(FAssetIdentifier(FGameplayTag::StaticStruct(), Tag), Referencers,
+			UE::AssetRegistry::EDependencyCategory::SearchableName);
+		for (const FAssetIdentifier& Asset : Referencers)
+		{
+			if (!Asset.PackageName.IsNone()) Packages.Add(Asset.PackageName);
+		}
+	}
+
+	void RememberResidentTagConsumers(FQuestTagRedirectTransaction& Transaction, const TMap<FName, FName>& PublishedChanges)
+	{
+		TSet<FName> Packages;
+		for (const auto& Entry : PublishedChanges) AppendTagReferencingPackages(Entry.Key, Packages);
+		for (FName Name : Packages)
+		{
+			UPackage* Package = FindPackage(nullptr, *Name.ToString());
+			if (!Package || Package->HasAnyPackageFlags(PKG_ForDiffing | PKG_PlayInEditor)) continue;
+			ForEachObjectWithOuter(Package, [&](UObject* Asset)
+			{
+				if (Asset->GetOuter() == Package && Asset->IsAsset()) Transaction.ResidentAssets.Add(Asset);
+			});
+		}
+	}
+
+	bool ReconcileBlueprintObserverTags(const UBlueprint& Live, const UBlueprint& Saved, const FTagLoadChanges& Changes)
+	{
+		const auto CollectObservers = [](const UBlueprint& Blueprint)
+		{
+			TMap<FString, USimpleCoreObserverComponent*> Observers;
+			if (auto* Class = Cast<UBlueprintGeneratedClass>(Blueprint.GeneratedClass))
+			{
+				TArray<UActorComponent*> Components;
+				CollectActorBlueprintComponents(*Class, Cast<AActor>(Class->GetDefaultObject(false)), Components);
+				const UPackage* Package = Blueprint.GetPackage();
+				for (UActorComponent* Component : Components)
+				{
+					if (auto* Observer = Cast<USimpleCoreObserverComponent>(Component); Observer && Observer->GetPackage() == Package)
+						Observers.Add(Observer->GetPathName(Package), Observer);
+				}
+			}
+			return Observers;
+		};
+		const auto SavedObservers = CollectObservers(Saved);
+		bool bChanged = false;
+		for (const auto& [Path, Observer] : CollectObservers(Live))
+		{
+			if (const auto* Original = SavedObservers.FindRef(Path))
+			{
+				bChanged |= Changes.ReconcileObserverMap(*Observer, *Original, TEXT("ObservedFacts"));
+				bChanged |= Changes.ReconcileObserverMap(*Observer, *Original, TEXT("ObservedTags"));
+			}
+		}
+		return bChanged;
+	}
+
 	void ReconcileTagLoads()
 	{
 		const auto Before = MoveTemp(TagLoadsBeforeUndo);
 		const auto Revisions = MoveTemp(RestoredPackageRevisions);
-		const auto NativeReferences = MoveTemp(RestoredNativeTagReferences);
+		const auto NativeConsumers = MoveTemp(TransactionOwnedConsumers);
 		FTagLoadChanges Changes;
 		TSet<FName> PackageNames;
-		auto& Registry = FAssetRegistryModule::GetRegistry();
 		for (const auto& [SavedTag, Previous] : Before)
 		{
 			const FName Current = GetLoadedTagName(SavedTag);
 			if (Previous == Current) continue;
 			Changes.PreviousByCurrent.FindOrAdd(Current).Add(Previous);
-			TArray<FAssetIdentifier> Referencers;
-			Registry.GetReferencers(FAssetIdentifier(FGameplayTag::StaticStruct(), SavedTag), Referencers,
-				UE::AssetRegistry::EDependencyCategory::SearchableName);
-			for (const FAssetIdentifier& Asset : Referencers)
-			{
-				if (UPackage* Package = FindPackage(nullptr, *Asset.PackageName.ToString()); Package && Package->IsFullyLoaded())
-					PackageNames.Add(Asset.PackageName);
-			}
+			AppendTagReferencingPackages(SavedTag, PackageNames);
 		}
 		if (Changes.PreviousByCurrent.IsEmpty()) return;
 		for (const auto& Entry : Revisions) PackageNames.Add(Entry.Key);
@@ -868,7 +966,7 @@ namespace
 			const auto Revision = Revisions.FindRef(PackageName);
 			UPackage* Package = FindPackage(nullptr, *PackageName.ToString());
 			if (!Package && Revision) Package = LoadPackage(nullptr, *PackageName.ToString(), LOAD_None);
-			if (!Package || Package->ContainsMap()) continue;
+			if (!Package || (!Revision && !Package->IsFullyLoaded()) || Package->ContainsMap()) continue;
 			// Use UE's package instancing to read the saved revision without reloading the working asset or its undo history.
 			// Compare the same field in both instances, since a genuine reference to the destination must remain unchanged.
 			const FPackagePath Source = Revision ? FPackagePath::FromLocalPath(Revision->Filename) : Package->GetLoadedPath();
@@ -882,12 +980,20 @@ namespace
 			Snapshot = LoadPackage(Snapshot, Source, Flags, nullptr, &Instancing);
 			if (!Snapshot) continue;
 			bool bChanged = false;
-			ForEachObjectWithOuter(Package, [&](UObject* Asset)
+			TArray<UObject*> Objects;
+			GetObjectsWithOuter(Package, Objects);
+			for (UObject* Asset : Objects)
 			{
-				if (!Asset->IsAsset()) return;
+				if (Asset->GetOuter() != Package || !Asset->IsAsset() || NativeConsumers.Contains(Asset)) continue;
+				UObject* SavedAsset = FindObjectFast<UObject>(Snapshot, Asset->GetFName());
+				if (auto* LiveBlueprint = Cast<UBlueprint>(Asset))
+				{
+					if (const auto* SavedBlueprint = Cast<UBlueprint>(SavedAsset))
+						bChanged |= ReconcileBlueprintObserverTags(*LiveBlueprint, *SavedBlueprint, Changes);
+				}
 				UObject* Live = GetTagAssetData(Asset);
-				UObject* Saved = GetTagAssetData(FindObjectFast<UObject>(Snapshot, Asset->GetFName()));
-				if (!Live || !Saved || NativeReferences.Contains(Live)) return;
+				UObject* Saved = GetTagAssetData(SavedAsset);
+				if (!Live || !Saved || NativeConsumers.Contains(Live)) continue;
 				if (Changes.Reconcile(*Live->GetClass(), Live, *Saved->GetClass(), Saved))
 				{
 					bChanged = true;
@@ -895,7 +1001,7 @@ namespace
 				}
 				auto* LiveTable = Cast<UDataTable>(Live);
 				const auto* SavedTable = Cast<UDataTable>(Saved);
-				if (!LiveTable || !SavedTable || !LiveTable->RowStruct || LiveTable->RowStruct != SavedTable->RowStruct) return;
+				if (!LiveTable || !SavedTable || !LiveTable->RowStruct || LiveTable->RowStruct != SavedTable->RowStruct) continue;
 				bool bRowsChanged = false;
 				for (const auto& [RowName, Row] : LiveTable->GetRowMap())
 				{
@@ -908,7 +1014,7 @@ namespace
 					LiveTable->HandleDataTableChanged(NAME_None);
 					FDataTableEditorUtils::BroadcastPostChange(LiveTable, FDataTableEditorUtils::EDataTableChangeInfo::RowList);
 				}
-			}, false);
+			}
 			if (bChanged && Revision)
 			{
 				// The transaction restored content older than the last explicit save. Use the same dirty-state
@@ -1100,7 +1206,8 @@ namespace
 			// is temporarily read-only. The next publication retries the same compare-and-write on disk.
 			if (!Restored.IsEmpty())
 			{
-				RestoredNativeTagReferences.Append(Changes->NativeReferences);
+				TransactionOwnedConsumers.Append(Changes->NativeReferences);
+				TransactionOwnedConsumers.Append(Changes->ResidentAssets);
 				// A predecessor can resolve differently even when only its successor's INI line changed.
 				for (const auto& Redirect : GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects)
 					TagLoadsBeforeUndo.FindOrAdd(Redirect.OldTagName, GetLoadedTagName(Redirect.OldTagName));
@@ -1162,7 +1269,8 @@ void FSimpleQuestEditorUtilities::PreserveTagReferenceRevision(UObject* Asset, F
 	for (const auto& WeakChange : TagRedirectHistory)
 	{
 		const auto Change = WeakChange.Pin();
-		if (!Change || !Change->bApplied || Change->NativeReferences.Contains(GetTagAssetData(Asset))
+		if (!Change || !Change->bApplied || Change->ResidentAssets.Contains(Asset)
+			|| Change->NativeReferences.Contains(GetTagAssetData(Asset))
 			|| Change->PackageRevisions.Contains(Package->GetFName())) continue;
 		bool bUsesRedirect = false;
 		for (FName Tag : SerializedTags) bUsesRedirect |= Change->After.Contains(Tag);
@@ -1278,10 +1386,7 @@ bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName
 		TSet<FName> Names;
 		for (FName Spelling : TagSpellings)
 		{
-			TArray<FAssetIdentifier> References;
-			FAssetRegistryModule::GetRegistry().GetReferencers(FAssetIdentifier(FGameplayTag::StaticStruct(), Spelling), References,
-				UE::AssetRegistry::EDependencyCategory::SearchableName);
-			for (const FAssetIdentifier& Asset : References) if (!Asset.PackageName.IsNone()) Names.Add(Asset.PackageName);
+			AppendTagReferencingPackages(Spelling, Names);
 		}
 		return Names;
 	};
@@ -1522,6 +1627,7 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 		if (ExistingRedirects.FindRef(It.Key()) == It.Value()) It.RemoveCurrent();
 	}
 	if (!Config.WriteDisk(Changes)) return false;
+	if (Transaction) RememberResidentTagConsumers(*Transaction, Changes);
 	FTagRedirectConfig::RefreshSettings(Changes);
 
 	if (Transaction)
