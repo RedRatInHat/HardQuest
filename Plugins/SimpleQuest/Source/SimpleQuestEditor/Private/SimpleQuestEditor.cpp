@@ -784,6 +784,17 @@ TUniquePtr<FQuestlineGraphCompiler> FSimpleQuestEditor::CreateCompiler() const
 
 void FSimpleQuestEditor::RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames)
 {
+	if (bWaitForPackageSave)
+	{
+		if (const auto* PreviousCandidate = UnpublishedTagsByPackage.Find(GraphPath))
+		{
+			BatchStaleNames.Append(*PreviousCandidate);
+		}
+		UnpublishedTagsByPackage.Add(GraphPath, TagNames);
+		AddNativeTagsForGraph(TagNames);
+		return;
+	}
+
 	// Collect the names this recompile DROPPED (present in the old registration, absent from the new) so removal can be
 	// surgical instead of a full teardown.
 	TArray<FName> StaleNames;
@@ -798,16 +809,6 @@ void FSimpleQuestEditor::RegisterCompiledTags(const FString& GraphPath, const TA
 				UE_LOG(LogSimpleQuestCompiler, Display, TEXT("  Stale tag removed: %s"), *OldTag.ToString());
 			}
 		}
-	}
-	if (bWaitForPackageSave)
-	{
-		if (const auto* PreviousCandidate = UnpublishedTagsByPackage.Find(GraphPath))
-		{
-			BatchStaleNames.Append(*PreviousCandidate);
-		}
-		UnpublishedTagsByPackage.Add(GraphPath, TagNames);
-		AddNativeTagsForGraph(TagNames);
-		return;
 	}
 	const bool bHasStaleTags = StaleNames.Num() > 0;
 

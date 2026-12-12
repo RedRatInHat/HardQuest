@@ -35,6 +35,7 @@
 #include "Quests/Types/QuestResolutionRecord.h"
 #include "Rewards/XPReward.h"
 #include "Rewards/RewardSetDataAsset.h"
+#include "SimpleQuestEditor.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
 #include "Subsystems/SignalSubsystem.h"
@@ -447,17 +448,24 @@ bool FQuestLinkedNeighborSave::RunTest(const FString&)
 		TestTrue(TEXT("Saving the parent did not write the child's package"), FFileHelper::LoadFileToArray(OnDisk, *Filenames[0]) && OnDisk == Previous);
 		FString Tags;
 		const FString TagsPath = FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
+		const auto& Module = static_cast<FSimpleQuestEditor&>(ISimpleQuestEditorModule::Get());
+		const auto* Published = Module.CompiledTagRegistry.Find(Child->Package->GetName());
 		TestTrue(TEXT("The published child keeps its old tags while its new model is still a draft"),
-			FFileHelper::LoadFileToString(Tags, *TagsPath) && Tags.Contains(TEXT("\"") + Old.ToString() + TEXT("\""))
-			&& !Tags.Contains(TEXT("\"") + New.ToString() + TEXT("\"")));
+			Published && Published->Contains(Old) && !Published->Contains(New));
+		// The saved parent can legitimately register the new alias for its embedded copy in the same INI.
+		TestTrue(TEXT("The old standalone tag is still on disk"),
+			FFileHelper::LoadFileToString(Tags, *TagsPath) && Tags.Contains(TEXT("\"") + Old.ToString() + TEXT("\"")));
 		TestTrue(TEXT("Now save the child"), SaveThroughEditor(*Editors, *Child->Graph));
 	}, 0.2f));
 	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Child, Parent, Filenames, Old, New, Editors]
 	{
 		FString Tags;
 		const FString TagsPath = FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
+		const auto& Module = static_cast<FSimpleQuestEditor&>(ISimpleQuestEditorModule::Get());
+		const auto* Published = Module.CompiledTagRegistry.Find(Child->Package->GetName());
 		TestTrue(TEXT("The child's own save publishes the new tags"),
-			FFileHelper::LoadFileToString(Tags, *TagsPath) && Tags.Contains(TEXT("\"") + New.ToString() + TEXT("\"")));
+			Published && Published->Contains(New) && !Published->Contains(Old)
+			&& FFileHelper::LoadFileToString(Tags, *TagsPath) && Tags.Contains(TEXT("\"") + New.ToString() + TEXT("\"")));
 		FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({Old});
 		for (const auto& Fixture : {Child, Parent})
 		{
