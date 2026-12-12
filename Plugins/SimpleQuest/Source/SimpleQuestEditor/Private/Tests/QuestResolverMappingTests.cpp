@@ -2403,14 +2403,29 @@ struct FReviewedRename
 	{
 		auto& Module = ISimpleQuestEditorModule::Get();
 		TArray<FString> Warnings;
+		const FString OtherFormat = Format == TEXT("JSON") ? TEXT("TSV") : TEXT("JSON");
+		TMap<FString, FString> Alternate;
 		{
 			const TGuardValue<FText> Proposed(Step.NodeLabel, Label);
 			const FText Original = Other ? Other->NodeLabel : FText::GetEmpty();
 			if (Other) Other->NodeLabel = INVTEXT("SecondRenamed");
 			ON_SCOPE_EXIT { if (Other) Other->NodeLabel = Original; };
-			if (!Module.ExportQuestline(&Graph, Format, nullptr, Files, Warnings, Error)) return false;
+			if (!Module.ExportQuestline(&Graph, Format, nullptr, Files, Warnings, Error)
+				|| !Module.ExportQuestline(&Graph, OtherFormat, nullptr, Alternate, Warnings, Error)) return false;
 		}
-		return Module.PlanInPlaceImport(Files, Format, &Graph, nullptr, false, Plan, Error);
+		// Exercise both real parsers on the same nodes. Compare the public semantic preview,
+		// not the fingerprint of the two intentionally different source files.
+		FQuestPlanRunItem A, B;
+		A.bPlanned = B.bPlanned = true;
+		if (!Module.PlanInPlaceImport(Files, Format, &Graph, nullptr, false, A.Plan, Error)
+			|| !Module.PlanInPlaceImport(Alternate, OtherFormat, &Graph, nullptr, false, B.Plan, Error)) return false;
+		if (BuildQuestPlanRunJson({A}, {}, {}) != BuildQuestPlanRunJson({B}, {}, {}))
+		{
+			Error = TEXT("JSON and TSV produced different rename plans for the same graph.");
+			return false;
+		}
+		Plan = MoveTemp(A.Plan);
+		return true;
 	}
 
 	bool Apply()
@@ -2443,26 +2458,55 @@ bool FQuestRedirectTerminal::RunTest(const FString&)
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_GroupedTagRenameUndo, "SimpleQuest.Resolver.Apply.GroupedTagRenameUndo", TestFlags)
+namespace QuestRenameUndo
+{
+enum class EConsumer { Late, Resident, Manual };
+enum class ETransaction { Group, Chain, Separate };
+enum class EBlocked { None, First, Second, Both };
+struct FGroup
+{
+	const TCHAR* Name;
+	EConsumer Consumer;
+	ETransaction Transaction = ETransaction::Group;
+	EBlocked Block = EBlocked::None;
+	const TCHAR* Format = TEXT("TSV");
+};
+constexpr FGroup Groups[] =
+{
+	{TEXT("LateJSON"), EConsumer::Late, ETransaction::Group, EBlocked::None, TEXT("JSON")},
+	{TEXT("ChainTSV"), EConsumer::Late, ETransaction::Chain},
+	{TEXT("ResidentTSV"), EConsumer::Resident},
+	{TEXT("ManualTSV"), EConsumer::Manual},
+	{TEXT("SeparateTSV"), EConsumer::Late, ETransaction::Separate},
+#if PLATFORM_WINDOWS
+	{TEXT("RetryChainTSV"), EConsumer::Resident, ETransaction::Chain, EBlocked::First},
+	{TEXT("RetryTwoTSV"), EConsumer::Resident, ETransaction::Group, EBlocked::First},
+	{TEXT("DeferredTSV"), EConsumer::Resident, ETransaction::Group, EBlocked::Second},
+	{TEXT("TwoPendingTSV"), EConsumer::Resident, ETransaction::Separate, EBlocked::Both},
+#endif
+};
+}
+
 void FQuestResolver_GroupedTagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Commands = {TEXT("LateJSON"), TEXT("LateTSV"), TEXT("ChainTSV"), TEXT("ResidentTSV"), TEXT("ManualTSV"), TEXT("SeparateTSV")};
-#if PLATFORM_WINDOWS
-	Commands.Append({TEXT("RetryChainTSV"), TEXT("RetryTwoTSV"), TEXT("DeferredJSON"), TEXT("DeferredTSV"), TEXT("TwoPendingTSV")});
-#endif
+	for (const auto& Case : QuestRenameUndo::Groups) Commands.Add(Case.Name);
 	Names = Commands;
 }
 
 bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 {
-	const bool bChain = Scenario.StartsWith(TEXT("Chain")) || Scenario == TEXT("RetryChainTSV");
-	const bool bPair = Scenario.StartsWith(TEXT("TwoPending"));
-	const bool bRetryFirst = bPair || Scenario.StartsWith(TEXT("Retry"));
-	const bool bRetrySecond = bPair || Scenario.StartsWith(TEXT("Deferred"));
+	using namespace QuestRenameUndo;
+	const auto* Case = MakeArrayView(Groups).FindByPredicate( [&](const FGroup& G) { return Scenario == G.Name; });
+	if (!Case) return false;
+	const bool bChain = Case->Transaction == ETransaction::Chain;
+	const bool bPair = Case->Block == EBlocked::Both;
+	const bool bRetryFirst = bPair || Case->Block == EBlocked::First;
+	const bool bRetrySecond = bPair || Case->Block == EBlocked::Second;
 	const bool bRetry = bRetryFirst || bRetrySecond;
-	const bool bManual = Scenario.StartsWith(TEXT("Manual"));
-	const bool bResident = bRetry || bManual || Scenario.StartsWith(TEXT("Resident"));
-	const bool bSeparate = bPair || Scenario.StartsWith(TEXT("Separate"));
-	const FString Format = Scenario.EndsWith(TEXT("JSON")) ? TEXT("JSON") : TEXT("TSV");
+	const bool bManual = Case->Consumer == EConsumer::Manual;
+	const bool bResident = Case->Consumer != EConsumer::Late;
+	const bool bSeparate = Case->Transaction == ETransaction::Separate;
+	const FString Format = Case->Format;
 	const FString ID = TEXT("GroupedUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	QuestTestFixtures::FCompileFixture First(*(TEXT("/Temp/") + ID + TEXT("_First")));
 	QuestTestFixtures::FCompileFixture Other(*(TEXT("/Temp/") + ID + TEXT("_Other")));
@@ -2700,7 +2744,6 @@ constexpr FExample Cases[] =
 	{TEXT("RetryDirectOwnerBehindUndoJSON"), EIni::PendingUndo, EOpen::Resident, EEdit::Direct, ESave::No, TEXT("JSON")},
 	{TEXT("RetryDirectOwnerTSV"), EIni::Busy, EOpen::Resident, EEdit::Direct},
 	{TEXT("RetryExplicitOrderJSON"), EIni::Busy, EOpen::Resident, EEdit::Ordered, ESave::No, TEXT("JSON")},
-	{TEXT("RetryExplicitOrderTSV"), EIni::Busy, EOpen::Resident, EEdit::Ordered},
 	{TEXT("RetryThenUndo"), EIni::Busy},
 	{TEXT("UndoThenRetry"), EIni::Busy, EOpen::Resident, EEdit::UndoFirst},
 	{TEXT("ReadOnlyDuringUndo"), EIni::ReadOnlyUndo},
@@ -3026,7 +3069,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	auto& Module = ISimpleQuestEditorModule::Get();
 	const auto RetryPublication = [&Module] { Module.BeginCompileBatch(); Module.EndCompileBatch(); };
 	FReviewedRename Primary(*Fixture.Graph, Format);
-	if (!Primary.Prepare(*Step, Renamed, bPartialIni ? Steps[1] : nullptr)) return false;
+	if (!Primary.Prepare(*Step, Renamed, bPartialIni ? Steps[1] : nullptr)) { AddError(Primary.Error); return false; }
 	const bool bSecondRename = AuthorEdit == EEdit::RenameAgain;
 	const bool bRetry = WriteMode == EIni::Busy || bPartialIni || bBehindUndo;
 	const bool bUndoFileLocked = WriteMode == EIni::ReadOnlyUndo;
