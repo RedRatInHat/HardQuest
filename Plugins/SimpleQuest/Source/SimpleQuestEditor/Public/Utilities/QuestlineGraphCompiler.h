@@ -162,7 +162,7 @@ protected:
 	
 	virtual void RegisterCompiledTags(UQuestlineGraph* InGraph);
 
-	void ResolveEntryPrerequisiteTags(const UQuestlineGraph& Graph);
+	void ResolvePrerequisiteTags(const UQuestlineGraph& Graph);
 	
 private:
 	/**
@@ -208,6 +208,7 @@ private:
 	{
 		FName Identity;
 		FGameplayTag Outcome;
+		FName PlacementTagName;
 		bool operator==(const FNamedGraphResolution&) const = default;
 	};
 

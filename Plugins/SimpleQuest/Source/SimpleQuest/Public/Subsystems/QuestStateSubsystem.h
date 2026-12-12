@@ -536,6 +536,22 @@ private:
 	UPROPERTY()
 	TMap<FGameplayTag, FQuestResolutionRecord> QuestResolutions;
 
+	struct FGraphCompletion
+	{
+		FGameplayTag QuestTag;
+		FGameplayTag Outcome;
+		FName Scope;
+		FGuid Event;
+
+		bool operator==(const FGraphCompletion&) const = default;
+		friend uint32 GetTypeHash(const FGraphCompletion& Key)
+		{
+			return HashCombine(HashCombine(GetTypeHash(Key.QuestTag), GetTypeHash(Key.Outcome)),
+				HashCombine(GetTypeHash(Key.Scope), GetTypeHash(Key.Event)));
+		}
+	};
+	TSet<FGraphCompletion> PublishedGraphCompletions;
+
 	/** Refused activation attempts by perspective, written by RecordActivationRefusal. Session-scoped, not saved. */
 	UPROPERTY()
 	TMap<FGameplayTag, FQuestRefusalRecord> QuestRefusals;
@@ -593,7 +609,10 @@ private:
     	FName PathIdentity,
     	double ResolutionTime,
     	EQuestResolutionSource Source,
-    	const FOriginatingEventID& OriginatingEventID = {});
+		const FOriginatingEventID& OriginatingEventID = {}, FName PublicationScope = NAME_None);
+
+	bool TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, double ResolutionTime,
+		EQuestResolutionSource Source, const FOriginatingEventID& Event);
 
 	/** Records the originating event identity for a path-mirror fact as it is written. Paired with ClearPathFactWriteEventID. */
 	void StampPathFactWriteEventID(FGameplayTag PathFactTag, const FOriginatingEventID& EventID);

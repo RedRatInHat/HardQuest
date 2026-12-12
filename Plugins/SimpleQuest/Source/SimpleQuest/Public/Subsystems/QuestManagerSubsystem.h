@@ -364,7 +364,9 @@ protected:
 	virtual void StashPendingRestore(const TArray<FSoftObjectPath>& Graphs, const TMap<FGuid, FQuestObjectiveRuntimeContext>& Deferred,
 		const TMap<FGuid, FSimpleQuestObjectiveSaveState>& ObjectiveStates)
 	{
+		++RestoreGeneration;
 		PendingRestoreGraphs = Graphs;
+		AmbiguousLegacySaveKeys.Reset();
 		PendingDeferredActivations = Deferred;
 		PendingDeferredEntryQueues.Reset();
 		PendingObjectiveStates = ObjectiveStates;
@@ -544,8 +546,14 @@ private:
 	UPROPERTY()
 	TMap<FName, FQuestRegisteredRewards> RegisteredQuestlineRewards;
 
-	/** Every compiled node belongs to the root that registered it, including tagless utility nodes. */
-	TMap<TWeakObjectPtr<const UQuestNodeBase>, FName> RewardRootByNode;
+	struct FRegisteredNodeOwner
+	{
+		FName RewardRoot;
+		FSoftObjectPath SaveRoot;
+	};
+
+	TMap<TWeakObjectPtr<const UQuestNodeBase>, FRegisteredNodeOwner> RegisteredNodeOwners;
+	FGuid GetNodeSaveKey(const UQuestNodeBase& Node) const;
 	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
 
 	/**
@@ -958,6 +966,10 @@ private:
 	 * survives the transition between applying the data and rebuilding the graphs.
 	 */
 	TArray<FSoftObjectPath> PendingRestoreGraphs;
+	uint32 RestoreGeneration = 0;
+	const FSoftObjectPath* RestoringSaveRoot = nullptr;
+	TSet<FGuid> AmbiguousLegacySaveKeys;
+	void RestoreQuestlineFromSavePath(UQuestlineGraph* Graph, const FSoftObjectPath& SavedPath);
 	TMap<FGuid, FQuestObjectiveRuntimeContext> PendingDeferredActivations;
 	UPROPERTY(Transient)
 	TMap<FGuid, FSimpleQuestDeferredEntryQueue> PendingDeferredEntryQueues;

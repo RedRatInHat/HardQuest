@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "QuestImportOperations.h"
+#include "Misc/ScopeExit.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
@@ -237,11 +238,13 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	// instead of once PER compile pass. The batch's incremental AddNativeTagsForGraph keeps pass 2's RequestGameplayTag
 	// lookups valid against pass 1's registrations (that's exactly what the first-compile-identity double-compile needs),
 	// while the expensive tree rebuild + INI write defer to batch end. Same mechanism CompileAllQuestlineGraphs uses.
-	ISimpleQuestEditorModule::Get().BeginCompileBatch();
-	TUniquePtr<FQuestlineGraphCompiler> Compiler = ISimpleQuestEditorModule::Get().CreateCompiler();
-	Compiler->Compile(Graph);                          // pass 1: registers the identity + state tags
-	const bool bCompiled = Compiler->Compile(Graph);   // pass 2: identity now valid -> complete resolution records
-	ISimpleQuestEditorModule::Get().EndCompileBatch();
+	auto& EditorModule = ISimpleQuestEditorModule::Get();
+	EditorModule.BeginSaveCompileBatch();
+	ON_SCOPE_EXIT { EditorModule.EndCompileBatch(); };
+	TUniquePtr<FQuestlineGraphCompiler> Compiler = EditorModule.CreateCompiler();
+	Compiler->Compile(Graph);
+	const bool bCompiled = Compiler->Compile(Graph);
+	if (bCompiled) EditorModule.RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames());
 
 	UPackage* Package = Graph->GetPackage();
 	Package->MarkPackageDirty();
@@ -249,7 +252,12 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	const FString FileName = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
 	FSavePackageArgs SaveArgs;
 	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-	UPackage::SavePackage(Package, Graph, *FileName, SaveArgs);
+	SaveArgs.SaveFlags = SAVE_NoError;
+	if (!UPackage::SavePackage(Package, Graph, *FileName, SaveArgs))
+	{
+		OutError = FString::Printf(TEXT("'%s' was imported into the editor but could not be saved to its package."), *AssetName);
+		return false;
+	}
 
 	// A failed compile is a WARNING rather than a refusal: the asset exists and is saved by this point, so failing the
 	// call would report "nothing created" about something that was. The caller decides how loudly to say it.

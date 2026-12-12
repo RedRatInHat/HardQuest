@@ -390,7 +390,7 @@ protected:
     /** Snapshot for a synchronous activation. Nested signal delivery can replace the pending request. */
     const FQuestObjectiveRuntimeContext* ExecutingActivation = nullptr;
     void ExecuteActivation(FGameplayTag InContextualTag);
-    bool CanActivateWithPrerequisites() const;
+    EPrereqTriState EvaluateActivationPrerequisites() const;
 
 
     /**

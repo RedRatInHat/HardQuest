@@ -35,7 +35,7 @@ void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
         return;
     }
 
-    if (CanActivateWithPrerequisites())
+    if (EvaluateActivationPrerequisites() == EPrereqTriState::Satisfied)
     {
         ExecuteActivation(InContextualTag);
         return;
@@ -58,16 +58,16 @@ void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
     ActivateInternal(InContextualTag);
 }
 
-bool UQuestNodeBase::CanActivateWithPrerequisites() const
+EPrereqTriState UQuestNodeBase::EvaluateActivationPrerequisites() const
 {
-    if (PrerequisiteExpression.IsAlways()) return true;
+    if (PrerequisiteExpression.IsAlways()) return EPrereqTriState::Satisfied;
     UGameInstance* Instance = CachedGameInstance.Get();
-    if (!Instance) return false;
+    if (!Instance) return EPrereqTriState::Unsatisfied;
     const auto* State = Instance->GetSubsystem<UQuestStateSubsystem>();
     const auto* WorldState = Instance->GetSubsystem<UWorldStateSubsystem>();
     const auto* Manager = Instance->GetSubsystem<UQuestManagerSubsystem>();
     const auto IsSourceHeld = [Manager](FGameplayTag Source) { return Manager && Manager->IsQuestAdvancementHeld(Source); };
-    return PrerequisiteExpression.EvaluateWithHolds(WorldState, State, IsSourceHeld) == EPrereqTriState::Satisfied;
+    return PrerequisiteExpression.EvaluateWithHolds(WorldState, State, IsSourceHeld);
 }
 
 void UQuestNodeBase::ActivateInternal(FGameplayTag InContextualTag)
@@ -222,7 +222,7 @@ void UQuestNodeBase::TryActivateDeferred()
 {
     if (!CachedGameInstance.IsValid()) return;
 
-    const bool bSatisfied = CanActivateWithPrerequisites();
+    const bool bSatisfied = EvaluateActivationPrerequisites() == EPrereqTriState::Satisfied;
     UE_LOG(LogSimpleQuestActivation, Verbose,
         TEXT("TryActivateDeferred: subscriber='%s' expression %s - handles=%d"),
         DeferredContextualTag.IsValid() ? *DeferredContextualTag.ToString() : TEXT("(utility)"),

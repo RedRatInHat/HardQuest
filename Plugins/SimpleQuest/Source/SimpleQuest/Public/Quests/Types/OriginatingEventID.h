@@ -37,14 +37,19 @@ struct SIMPLEQUEST_API FOriginatingEventID
     UPROPERTY(BlueprintReadOnly, SaveGame)
     double ResolutionTimestamp = 0.0;
 
+    /** Distinguishes independent completions in the same frame. Existing saves have an empty value. */
+    UPROPERTY(BlueprintReadOnly, SaveGame)
+    FGuid CompletionGuid;
+
     bool operator==(const FOriginatingEventID& Other) const
     {
-        return AuthoredNodeGuid == Other.AuthoredNodeGuid && ResolutionTimestamp == Other.ResolutionTimestamp;
+        return AuthoredNodeGuid == Other.AuthoredNodeGuid && ResolutionTimestamp == Other.ResolutionTimestamp
+            && CompletionGuid == Other.CompletionGuid;
     }
 
     friend uint32 GetTypeHash(const FOriginatingEventID& Key)
     {
-        return HashCombine(GetTypeHash(Key.AuthoredNodeGuid), GetTypeHash(Key.ResolutionTimestamp));
+        return HashCombine(HashCombine(GetTypeHash(Key.AuthoredNodeGuid), GetTypeHash(Key.ResolutionTimestamp)), GetTypeHash(Key.CompletionGuid));
     }
 
     /**

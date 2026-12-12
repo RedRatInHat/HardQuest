@@ -52,6 +52,13 @@ struct SIMPLEQUEST_API FQuestResolutionEntry
 	/** Whether this resolution was fired through the graph or via an external call. */
 	UPROPERTY(BlueprintReadOnly, SaveGame)
 	EQuestResolutionSource Source = EQuestResolutionSource::Graph;
+
+	/** For an Exit publication, retain the actual originating completion for delayed routes and save/restore. */
+	UPROPERTY(SaveGame)
+	FGuid CompletionGuid;
+
+	UPROPERTY(SaveGame)
+	FName PublicationScope;
 };
 
 /**

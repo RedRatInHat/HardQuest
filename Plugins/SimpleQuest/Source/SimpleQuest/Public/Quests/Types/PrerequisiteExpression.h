@@ -119,7 +119,8 @@ struct SIMPLEQUEST_API FPrerequisiteExpressionNode
 
 #if WITH_EDITORONLY_DATA
 	/** The compiler binds this name with the candidate's registered tags before publication. */
-	UPROPERTY(Transient) FName PendingEntryTagName;
+	UPROPERTY(Transient) FName PendingQuestTagName;
+	UPROPERTY(Transient) FName PendingFactTagName;
 #endif
 
 	/**

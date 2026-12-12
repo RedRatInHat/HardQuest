@@ -7,6 +7,7 @@
 #include "AssetRegistry/IAssetRegistry.h"
 #include "BlueprintFunctionLibs/SimpleQuestBlueprintLibrary.h"
 #include "EdGraph/EdGraph.h"
+#include "EdGraphNode_Comment.h"
 #include "Editor.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
@@ -14,7 +15,10 @@
 #include "Framework/Commands/InputBindingManager.h"
 #include "Framework/Commands/UICommandList.h"
 #include "HAL/FileManager.h"
+#include "HAL/PlatformFileManager.h"
+#include "GameplayTagsSettings.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -45,6 +49,7 @@
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
 #include "Utilities/QuestlineGraphCompiler.h"
+#include "Utilities/SimpleQuestEditorUtils.h"
 
 namespace QuestCompilePublicationTests
 {
@@ -284,6 +289,182 @@ bool FQuestCompilePreservesPublication::RunTest(const FString& Parameters)
 		&& IsStepActive(*Fixture.Graph, TEXT("Second"), TEXT("First")));
 	TestTrue(TEXT("Successful compile clears the last error"), Fixture.Graph->LastCompileErrors.IsEmpty());
 	CheckReplay(*this, *Fixture.Graph, TEXT("Second"), !bInitiallyEnabled);
+	return true;
+}
+
+#if PLATFORM_WINDOWS
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestPublishRetriesDiskFailures, "SimpleQuest.Compile.PublicationRetriesDiskFailures",
+	QuestCompilePublicationTests::Flags)
+
+void FQuestPublishRetriesDiskFailures::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("Package"), TEXT("RedirectIni"), TEXT("RedirectIniThenApply")};
+}
+
+bool FQuestPublishRetriesDiskFailures::RunTest(const FString& Scenario)
+{
+	using namespace QuestCompilePublicationTests;
+	const FString PackageName = TEXT("/Game/SimpleQuestAutomation/") + UniqueName() + TEXT("/QL_SaveProbe");
+	auto Fixture = MakeShared<QuestTestFixtures::FCompileFixture>(*PackageName);
+	auto* Graph = Fixture->Graph;
+	Graph->SetQuestlineID(UniqueName());
+	auto* Step = StartFirst(*Graph);
+	if (!Step) return false;
+	Step->QuestGuid = FGuid::NewGuid();
+
+	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	const FString Filename = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension());
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(Filename), true);
+	FAssetRegistryModule::AssetCreated(Graph);
+	if (!TestTrue(TEXT("Save the working package"), Editors->OpenEditorForAsset(Graph)
+		&& SaveThroughEditor(*Editors, *Graph) && FPaths::FileExists(Filename))) return false;
+
+	const FName Old = StepTag(*Graph, TEXT("First")).GetTagName();
+	const FName New(*(Graph->GetCompiledIdentityTag().ToString() + TEXT(".AfterRetry")));
+	const auto HasRedirect = [Old, New]
+	{
+		return GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects.ContainsByPredicate([Old, New](const FGameplayTagRedirect& Redirect)
+		{
+			return Redirect.OldTagName == Old && Redirect.NewTagName == New;
+		});
+	};
+	const FString Generated = FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
+	const FString RedirectIni = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+	const bool bPackage = Scenario == TEXT("Package");
+	TUniquePtr<IFileHandle> Lock(FPlatformFileManager::Get().GetPlatformFile().OpenRead(*(bPackage ? Filename : RedirectIni), false));
+	if (!TestTrue(TEXT("Hold the target file without write sharing"), Lock.IsValid())) return false;
+
+	if (bPackage)
+	{
+		AddExpectedError(TEXT("Error moving file"), EAutomationExpectedErrorFlags::Contains, 0);
+		AddExpectedError(TEXT("Failed to move"), EAutomationExpectedErrorFlags::Contains, 0);
+		AddExpectedError(TEXT("Error saving"), EAutomationExpectedErrorFlags::Contains, 0);
+	}
+	else
+	{
+		AddExpectedMessagePlain(TEXT("failed to write"), EAutomationExpectedMessageFlags::Contains, 0);
+	}
+	TArray<uint8> Before, DuringLock;
+	if (!FFileHelper::LoadFileToArray(Before, *Filename)) return false;
+	Step->NodeLabel = FText::FromString(TEXT("AfterRetry"));
+	Graph->MarkPackageDirty();
+	SaveThroughEditor(*Editors, *Graph);
+	FFileHelper::LoadFileToArray(DuringLock, *Filename);
+	TestEqual(TEXT("Only a successful package write changes disk bytes"), Before == DuringLock, bPackage);
+	if (bPackage)
+	{
+		FString Tags;
+		TestTrue(TEXT("The old package still owns the persisted tags"),
+			FFileHelper::LoadFileToString(Tags, *Generated) && Tags.Contains(Old.ToString()) && !Tags.Contains(New.ToString()));
+		TestTrue(TEXT("The old tag still resolves for the published package"), FGameplayTag::RequestGameplayTag(Old, false).IsValid());
+	}
+
+	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand(
+		[this, HasRedirect, Guard = MakeShared<TUniquePtr<IFileHandle>>(MoveTemp(Lock))]
+		{
+			TestFalse(TEXT("A failed write does not publish a redirect"), HasRedirect());
+			Guard->Reset();
+		}, 0.2f));
+	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Fixture, Editors, Filename, Scenario, bPackage]
+	{
+		if (bPackage)
+		{
+			TestTrue(TEXT("Retry the ordinary editor Save command"), SaveThroughEditor(*Editors, *Fixture->Graph));
+		}
+		else if (Scenario == TEXT("RedirectIniThenApply"))
+		{
+			int32 Compiled = 0;
+			TestTrue(TEXT("Retry through the normal Apply compile batch"),
+				ISimpleQuestEditorModule::Get().CompileQuestlineAndNeighborhood(Fixture->Graph, Compiled) && Compiled > 0);
+		}
+		else
+		{
+			FSavePackageArgs Args;
+			Args.SaveFlags = SAVE_NoError;
+			TestTrue(TEXT("Retry through the normal package writer"), UPackage::SavePackage(Fixture->Package, Fixture->Graph, *Filename, Args));
+		}
+	}, 0.2f));
+	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Fixture, Editors, Filename, HasRedirect, Old]
+	{
+		TestTrue(TEXT("The successful retry publishes the original redirect"), HasRedirect());
+		FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({Old});
+		Editors->CloseAllEditorsForAsset(Fixture->Graph);
+		ResetLoaders(Fixture->Package);
+		FAssetRegistryModule::PackageDeleted(Fixture->Package);
+		IFileManager::Get().Delete(*Filename);
+		IFileManager::Get().DeleteDirectory(*FPaths::GetPath(Filename));
+	}, 0.2f));
+	return true;
+}
+#endif
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestLinkedNeighborSave, "SimpleQuest.Compile.SaveDoesNotPublishUnsavedNeighbor",
+	QuestCompilePublicationTests::Flags)
+bool FQuestLinkedNeighborSave::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	const FString Folder = TEXT("/Game/SimpleQuestAutomation/") + UniqueName();
+	auto Child = MakeShared<QuestTestFixtures::FCompileFixture>(*(Folder / TEXT("Child")));
+	auto Parent = MakeShared<QuestTestFixtures::FCompileFixture>(*(Folder / TEXT("Parent")));
+	Child->Graph->SetQuestlineID(UniqueName());
+	Parent->Graph->SetQuestlineID(UniqueName());
+	auto* Step = StartFirst(*Child->Graph);
+	if (!TestNotNull(TEXT("The linked child has a playable entry"), Step)) return false;
+	Step->QuestGuid = FGuid::NewGuid();
+	auto& ParentRoot = *Parent->Graph->QuestlineEdGraph;
+	auto* Placement = AddNode<UQuestlineNode_LinkedQuestline>(ParentRoot);
+	Placement->LinkedGraph = Child->Graph;
+	Placement->RebuildOutcomePinsFromLinkedGraph();
+	if (!TestTrue(TEXT("Link the parent to the child"), Wire(EntryOf(ParentRoot), TEXT("Entered"), Placement, TEXT("Activate")))) return false;
+
+	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	TArray<FString> Filenames;
+	for (const auto& Fixture : {Child, Parent})
+	{
+		const FString Filename = FPackageName::LongPackageNameToFilename(Fixture->Package->GetName(), FPackageName::GetAssetPackageExtension());
+		IFileManager::Get().MakeDirectory(*FPaths::GetPath(Filename), true);
+		FAssetRegistryModule::AssetCreated(Fixture->Graph);
+		if (!TestTrue(TEXT("Save each asset through its editor"), Editors->OpenEditorForAsset(Fixture->Graph)
+			&& SaveThroughEditor(*Editors, *Fixture->Graph) && FPaths::FileExists(Filename))) return false;
+		Filenames.Add(Filename);
+	}
+	FAssetRegistryModule::GetRegistry().ScanFilesSynchronous(Filenames, true);
+	const FName Old = StepTag(*Child->Graph, TEXT("First")).GetTagName();
+	const FName New(*(Child->Graph->GetCompiledIdentityTag().ToString() + TEXT(".UnsavedChild")));
+	TArray<uint8> Previous;
+	if (!FFileHelper::LoadFileToArray(Previous, *Filenames[0])) return false;
+	Step->NodeLabel = FText::FromString(TEXT("UnsavedChild"));
+	Child->Graph->MarkPackageDirty();
+	TestTrue(TEXT("Save only the parent"), SaveThroughEditor(*Editors, *Parent->Graph));
+	TestTrue(TEXT("The linked neighbor was recompiled in memory"), Child->Graph->GetCompiledQuestTags().Contains(New));
+
+	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Child, Previous = MoveTemp(Previous), Filenames, Old, New, Editors]
+	{
+		TArray<uint8> OnDisk;
+		TestTrue(TEXT("Saving the parent did not write the child's package"), FFileHelper::LoadFileToArray(OnDisk, *Filenames[0]) && OnDisk == Previous);
+		FString Tags;
+		const FString TagsPath = FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
+		TestTrue(TEXT("The published child keeps its old tags while its new model is still a draft"),
+			FFileHelper::LoadFileToString(Tags, *TagsPath) && Tags.Contains(TEXT("\"") + Old.ToString() + TEXT("\""))
+			&& !Tags.Contains(TEXT("\"") + New.ToString() + TEXT("\"")));
+		TestTrue(TEXT("Now save the child"), SaveThroughEditor(*Editors, *Child->Graph));
+	}, 0.2f));
+	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Child, Parent, Filenames, Old, New, Editors]
+	{
+		FString Tags;
+		const FString TagsPath = FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
+		TestTrue(TEXT("The child's own save publishes the new tags"),
+			FFileHelper::LoadFileToString(Tags, *TagsPath) && Tags.Contains(TEXT("\"") + New.ToString() + TEXT("\"")));
+		FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({Old});
+		for (const auto& Fixture : {Child, Parent})
+		{
+			Editors->CloseAllEditorsForAsset(Fixture->Graph);
+			ResetLoaders(Fixture->Package);
+			FAssetRegistryModule::PackageDeleted(Fixture->Package);
+		}
+		for (const FString& Filename : Filenames) IFileManager::Get().Delete(*Filename);
+		IFileManager::Get().DeleteDirectory(*FPaths::GetPath(Filenames[0]));
+	}, 0.2f));
 	return true;
 }
 
@@ -770,7 +951,7 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestLegacyPlacementOwner, "SimpleQuest.Compi
 	QuestCompilePublicationTests::Flags)
 void FQuestLegacyPlacementOwner::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("LoadedParent"), TEXT("ChildWithParentOnDisk")};
+	Names = Commands = {TEXT("LoadedParent"), TEXT("ChildWithParentOnDisk"), TEXT("DirtyLegacyParent"), TEXT("SavedDraftRetargetsLegacyParent")};
 }
 
 bool FQuestLegacyPlacementOwner::RunTest(const FString& Scenario)
@@ -784,7 +965,11 @@ bool FQuestLegacyPlacementOwner::RunTest(const FString& Scenario)
 	Child.Graph->SetQuestlineID(ChildID);
 	TArray<UQuestlineNode_Step*> ChildSteps;
 	Child.Graph->QuestlineEdGraph->GetNodesOfClass(ChildSteps);
-	for (auto* Step : ChildSteps) Step->DisplayData = nullptr;
+	for (auto* Step : ChildSteps)
+	{
+		Step->DisplayData = nullptr;
+		Step->QuestGuid = FGuid::NewGuid();
+	}
 	Parent.Graph->SetQuestlineID(UniqueName());
 	Applicant.Graph->SetQuestlineID(UniqueName());
 	auto* Placement = AddNode<UQuestlineNode_LinkedQuestline>(*Parent.Graph->QuestlineEdGraph);
@@ -846,6 +1031,23 @@ bool FQuestLegacyPlacementOwner::RunTest(const FString& Scenario)
 		TestTrue(TEXT("The child can publish with the old parent unloaded"), Compiler.Compile(Child.Graph));
 		Parent.Graph = Cast<UQuestlineGraph>(ParentPath.ResolveObject());
 		Parent.Package = Parent.Graph ? Parent.Graph->GetOutermost() : nullptr;
+	}
+	else if (Scenario == TEXT("DirtyLegacyParent"))
+	{
+		auto* Comment = NewObject<UEdGraphNode_Comment>(Parent.Graph->QuestlineEdGraph);
+		Parent.Graph->QuestlineEdGraph->AddNode(Comment);
+		Parent.Package->SetDirtyFlag(true);
+		TestTrue(TEXT("The published placement still belongs to the Child while Parent has a comment draft"), Compiler.Compile(Child.Graph));
+	}
+	else if (Scenario == TEXT("SavedDraftRetargetsLegacyParent"))
+	{
+		Child.Graph->SetQuestlineID(UniqueName());
+		Placement->LinkedGraph = Applicant.Graph;
+		Parent.Package->SetDirtyFlag(true);
+		if (!TestTrue(TEXT("Save an authored draft with a different link and the old compiled placement"),
+			UPackage::SavePackage(Parent.Package, Parent.Graph, *Filename, Args))) return false;
+		Parent.Package->SetDirtyFlag(false);
+		Registry.ScanFilesSynchronous({FPaths::ConvertRelativePathToFull(Filename)}, true);
 	}
 	else
 	{
@@ -1052,7 +1254,8 @@ bool FQuestCompileCompletionHold::RunTest(const FString& Scenario)
 	auto* Second = Steps[0] == First ? Steps[1] : Steps[0];
 	Second->PrerequisiteGateMode = EPrerequisiteGateMode::GatesCompletion;
 	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
-	First->ObjectiveClass = Second->ObjectiveClass = UQuestCompileSolvedObjective::StaticClass();
+	First->ObjectiveClass = UQuestCompileSolvedObjective::StaticClass();
+	Second->ObjectiveClass = UQuestCompileSolvedObjective::StaticClass();
 	First->RefreshOutcomePins();
 	Second->RefreshOutcomePins();
 	auto* Exit = AddNode<UQuestlineNode_Exit>(*Root);
@@ -1077,6 +1280,64 @@ bool FQuestCompileCompletionHold::RunTest(const FString& Scenario)
 		State->GetResolutionCount(RootTag), 0);
 	USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(Game.World, Hold);
 	return TestEqual(TEXT("Release finishes the questline without another fact event"), State->GetResolutionCount(RootTag), 1) && bWaited;
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestCompileRewardOnceThroughGate, "SimpleQuest.Compile.RewardsOnceThroughGate",
+	QuestCompilePublicationTests::Flags)
+
+void FQuestCompileRewardOnceThroughGate::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("Immediate"), TEXT("Deferred")};
+}
+
+bool FQuestCompileRewardOnceThroughGate::RunTest(const FString& Scenario)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + UniqueName()));
+	Fixture.Graph->SetQuestlineID(UniqueName());
+	auto* Root = Fixture.Graph->QuestlineEdGraph.Get();
+	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	auto* Step = StartFirst(*Fixture.Graph);
+	if (!Step) return false;
+	Step->ObjectiveClass = UQuestCompileSolvedObjective::StaticClass();
+	Step->RefreshOutcomePins();
+
+	auto* TestFact = AddNode<UQuestlineNode_PrerequisiteFactTag>(*Root);
+	TestFact->FactTag = Solved;
+	auto* Gate = AddNode<UQuestlineNode_PrereqGate>(*Root);
+	for (auto* From : {static_cast<UEdGraphNode*>(Step), static_cast<UEdGraphNode*>(Gate)})
+	{
+		auto* Exit = AddNode<UQuestlineNode_Exit>(*Root);
+		Exit->OutcomeTag = Solved;
+		if (!Wire(From, From == Step ? TEXT("Any Outcome") : TEXT("Forward"), Exit, TEXT("Outcome"))) return false;
+	}
+	if (!TestTrue(TEXT("The Gate receives the named output and checks a separate condition"),
+		Wire(Step, Solved.GetTagName(), Gate, TEXT("Enter"))
+		&& Wire(TestFact, TEXT("Exit"), Gate, TEXT("Prerequisites")))) return false;
+
+	const FGuid Reward = AddXP(*Fixture.Graph, Solved, 5);
+	FQuestlineGraphCompiler Compiler;
+	if (!TestTrue(TEXT("Compile direct and conditional routes to a single completion"), Compiler.Compile(Fixture.Graph))) return false;
+
+	const FQuestWorld Game;
+	TStrongObjectPtr<UQuestCompileRewardObserver> Observer(NewObject<UQuestCompileRewardObserver>());
+	ObserveXP(Game, *Observer, Reward);
+	auto* Facts = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+	auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	if (!Facts || !State) return false;
+	if (Scenario == TEXT("Immediate")) Facts->AddFact(Solved);
+	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Fixture.Graph);
+	if (!Complete(Game, *Fixture.Graph, TEXT("First"), Solved)) return false;
+	if (Scenario == TEXT("Deferred")) Facts->AddFact(Solved);
+	const auto RootTag = Fixture.Graph->GetIdentityTag();
+	const bool bRewardOnce = TestEqual(TEXT("Both routes award XP once"), Observer->Grants, 1);
+	const bool bResolveOnce = TestEqual(TEXT("Both routes record one completion"), State->GetResolutionCount(RootTag), 1);
+
+	USimpleQuestBlueprintLibrary::ActivateQuest(Game.World, StepTag(*Fixture.Graph, TEXT("First")));
+	if (!Complete(Game, *Fixture.Graph, TEXT("First"), Solved)) return false;
+	return TestEqual(TEXT("A second independent completion still earns its reward"), Observer->Grants, 2)
+		&& TestEqual(TEXT("Independent completions are distinct even in one frame"), State->GetResolutionCount(RootTag), 2)
+		&& bRewardOnce && bResolveOnce;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestEndAfterRecompile, "SimpleQuest.Compile.EndRunAfterRecompile",

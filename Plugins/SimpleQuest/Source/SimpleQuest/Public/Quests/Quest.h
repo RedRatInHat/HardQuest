@@ -62,6 +62,10 @@ protected:
 	 */
 	UPROPERTY(VisibleDefaultsOnly, BlueprintReadOnly)
 	TMap<FName, FQuestReachableSteps> ReachableStepsByActivatePin;
+
+	/** Reachability from each destination, shared by arrivals that select different routes. */
+	UPROPERTY()
+	TMap<FName, FQuestReachableSteps> ReachableStepsByEntryTarget;
 	
 	/**
 	 * Per-cascade activation snapshots. Each call to UQuestManagerSubsystem::ActivateNodeByTag for this Quest
@@ -103,6 +107,8 @@ protected:
 public:
 	FORCEINLINE const TArray<FName>& GetEntryStepTags() const { return EntryStepTags; }
 	const TArray<FName>& GetEntryDeactivateTags() const { return EntryDeactivateTags; }
+	void CollectEntryTargets(FGameplayTag Outcome, FName Source, TArray<FName>& Activate, TArray<FName>& Deactivate) const;
+	TArray<FGameplayTag> GetReachableStepsForEntry(FGameplayTag Outcome, FName Source) const;
 	FORCEINLINE const TMap<FName, FQuestEntryRouteList>& GetEntryStepTagsByPath() const { return EntryStepTagsByPath; }
 	FORCEINLINE const TArray<FGameplayTag>& GetInnerStepTags() const { return InnerStepTags; }
 	FORCEINLINE const TMap<FName, FQuestReachableSteps>& GetReachableStepsByActivatePin() const { return ReachableStepsByActivatePin; }

@@ -404,7 +404,22 @@ FQuestPrereqStatus UQuestStateSubsystem::GetQuestPrereqStatus(FGameplayTag Quest
 	return FQuestPrereqStatus();
 }
 
-void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, double ResolutionTime, EQuestResolutionSource Source, const FOriginatingEventID& OriginatingEventID)
+bool UQuestStateSubsystem::TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope,
+	double ResolutionTime, EQuestResolutionSource Source, const FOriginatingEventID& Event)
+{
+	if (Event.CompletionGuid.IsValid() && !Scope.IsNone())
+	{
+		bool bAlreadyPublished = false;
+		PublishedGraphCompletions.Add({QuestTag, Outcome, Scope, Event.CompletionGuid}, &bAlreadyPublished);
+		if (bAlreadyPublished) return false;
+	}
+
+	RecordResolution(QuestTag, Outcome, Outcome.GetTagName(), ResolutionTime, Source, Event, Scope);
+	return true;
+}
+
+void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, double ResolutionTime,
+	EQuestResolutionSource Source, const FOriginatingEventID& OriginatingEventID, FName PublicationScope)
 {
 	if (!QuestTag.IsValid()) return;
 
@@ -421,6 +436,8 @@ void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag 
 		Entry.PathIdentity = PathIdentity;
 		Entry.ResolutionTime = ResolutionTime;
 		Entry.Source = Source;
+		Entry.PublicationScope = PublicationScope;
+		if (!PublicationScope.IsNone()) Entry.CompletionGuid = OriginatingEventID.CompletionGuid;
 
 		// Index maintenance for HasResolvedWith (outcome-keyed). Skipped when OutcomeTag is invalid (the "resolve
 		// without specifying an outcome" case via the BP ResolveQuest helper). TSet handles deduplication so repeat
@@ -1031,10 +1048,13 @@ void UQuestStateSubsystem::RebuildRegistryIndices()
 	ResolvedOutcomesByQuest.Reset();
 	ResolvedPathsByQuest.Reset();
 	ResolvedOutcomes.Reset();
+	PublishedGraphCompletions.Reset();
 	for (const TPair<FGameplayTag, FQuestResolutionRecord>& Pair : QuestResolutions)
 	{
 		for (const FQuestResolutionEntry& Entry : Pair.Value.History)
 		{
+			if (Entry.CompletionGuid.IsValid() && !Entry.PublicationScope.IsNone())
+				PublishedGraphCompletions.Add({Pair.Key, Entry.OutcomeTag, Entry.PublicationScope, Entry.CompletionGuid});
 			if (Entry.OutcomeTag.IsValid())
 			{
 				ResolvedOutcomesByQuest.FindOrAdd(Pair.Key).Add(Entry.OutcomeTag);

@@ -60,13 +60,14 @@ public:
     /**
      * Begin / End a compile batch. Inside a batch, RegisterCompiledTags defers WriteCompiledTagsIni and the native-tag tree
      * rebuild to EndCompileBatch - incremental AddNativeTagsForGraph calls keep mid-batch RequestGameplayTag lookups working,
-     * then a single coalesced rebuild + refresh fires when the batch closes. Callers that need a redirect-map update to land
-     * between the per-graph compiles and the final native-tag rebuild (so rebuilt tags register under the new redirect map)
-     * should call WriteGameplayTagRedirects inside the batch scope, just before it closes.
+     * then one coalesced rebuild and redirect update occur when the batch closes.
      *
      * BeginCompileBatch must be paired with EndCompileBatch. Use ON_SCOPE_EXIT for cancel safety.
      */
     virtual void BeginCompileBatch() = 0;
+
+    /** Compile native preview tags now and persist them only after Unreal confirms a package save. */
+    virtual void BeginSaveCompileBatch() { BeginCompileBatch(); }
     virtual void EndCompileBatch() = 0;
 
     /**
@@ -76,9 +77,8 @@ public:
      */
     virtual void RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames) = 0;
 
-    /** Collect ordinary Compile renames, or pass nullptr to hold them until the asset saves. A pending rename stays deferred. */
-    virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames,
-        TMap<FName, FName>* ImmediateRenames) = 0;
+    /** Collect compiled renames for this batch. Save batches hold them until the asset saves. */
+    virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames) = 0;
 
     /**
      * Collects every UQuestlineGraph asset connected to Primary via LinkedQuestline references - both forward
@@ -101,8 +101,7 @@ public:
      * questline that LINKS this one embeds its compiled data (node aliases, entry-step tags), so compiling the target
      * alone would fix the asset and leave every linked parent describing a graph that no longer exists.
      *
-     * Reports nothing to the user - no message log, no notification. The caller decides how to say it, which is what
-     * lets the console command, the editor toolbar and a headless commandlet share one definition.
+     * The caller reports compile errors and the result. Redirect publication is reported by the containing batch.
      */
     virtual bool CompileQuestlineAndNeighborhood(UQuestlineGraph* Primary, int32& OutCompiledCount) = 0;
     

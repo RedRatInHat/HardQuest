@@ -84,9 +84,8 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	
 	/**
 	 * Nodes that were armed and WAITING on a prerequisite at capture time - a prereq-deferred activation that hasn't
-	 * fired yet (a chapter gated on the previous one, a standalone Prereq Gate, etc.). Keyed by QuestContentGuid (the
-	 * per-placement save key - see its contract on UQuestNodeBase; resolved to nodes via the compiled graph, not by
-	 * inverting the GUID), valid for content nodes AND tag-less utility nodes alike, mapping to the runtime context to
+	 * fired yet (a chapter gated on the previous one, a standalone Prereq Gate, etc.). Keyed by the root asset path and placement GUID, with support for older saves keyed by the placement GUID alone.
+	 * Valid for content nodes and tag-less utility nodes alike, mapping to the runtime context to
 	 * activate with. This "waiting" state is transient runtime state, not a fact, so without it a deferred node never
 	 * wakes on restore even when its prereq later satisfies. RestoreQuestlineGraph replays Activate for each entry,
 	 * which re-defers (or fires if the prereq is already met).
@@ -94,14 +93,13 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FQuestObjectiveRuntimeContext> DeferredActivations;
 
-	/** Ordered arrivals on deferred Quest containers, keyed by placement GUID. Older saves carry one context above. */
+	/** Ordered arrivals on deferred Quest containers, sharing the key in DeferredActivations. */
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FSimpleQuestDeferredEntryQueue> DeferredEntryQueues;
 	
 	/**
 	 * Per-instance objective progress (e.g. a counting objective's CurrentElements), keyed by the owning Step's
-	 * QuestContentGuid (the per-placement save key - see its contract on UQuestNodeBase; resolved via the compiled
-	 * graph, not by inverting the GUID). Captured from each live objective's CaptureObjectiveState; re-applied after
+	 * QuestContentGuid (the per-placement key combined with its root asset path). Captured from each live objective's CaptureObjectiveState; re-applied after
 	 * the objective is rebuilt on load. Only objectives that contributed state appear here.
 	 */
 	UPROPERTY(SaveGame)

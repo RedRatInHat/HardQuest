@@ -29,9 +29,9 @@ public:
 	virtual void UnregisterCompilerFactory() override;
 	virtual TUniquePtr<FQuestlineGraphCompiler> CreateCompiler() const override;
 	virtual void RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames) override;
-	virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames,
-		TMap<FName, FName>* ImmediateRenames) override;
+	virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames) override;
 	virtual void BeginCompileBatch() override;
+	virtual void BeginSaveCompileBatch() override;
 	virtual void EndCompileBatch() override;
 	TMap<FString, TArray<FName>> CompiledTagRegistry; // keyed by graph package path
 	
@@ -94,8 +94,17 @@ private:
 
 	/** Renames from an in-memory compile whose package has yet to save successfully. */
 	TMap<TWeakObjectPtr<UQuestlineGraph>, TMap<FName, FName>> UnsavedTagRenames;
-	TMap<TWeakObjectPtr<UQuestlineGraph>, TArray<FName>> SavedQuestCompilations;
-	TMap<FName, FName> SavedTagRenames;
+	struct FSavedQuestCompilation
+	{
+		TArray<FName> Tags;
+		FString DisplayID;
+		TArray<FString> DisplayRecords;
+	};
+	TMap<FString, FSavedQuestCompilation> SavedQuestCompilations;
+
+	/** Candidate tags needed by the working editor graph, excluded from the generated INI until save success. */
+	TMap<FString, TArray<FName>> UnpublishedTagsByPackage;
+	TMap<FName, FName> PendingRedirectWrites;
 	FTSTicker::FDelegateHandle SavedCompilationTicker;
 	void OnQuestPackageSaved(const FString& Filename, UPackage* Package, class FObjectPostSaveContext Context);
 	bool FlushSavedCompilations(float DeltaTime);
@@ -211,6 +220,7 @@ private:
 	TMap<FString, TArray<FString>> PendingDisplaySections;
 
 	bool bBatchActive = false;
+	bool bWaitForPackageSave = false;
 	bool bBatchHasStaleTags = false;
 	bool bBatchAddedNewTag = false;
 };

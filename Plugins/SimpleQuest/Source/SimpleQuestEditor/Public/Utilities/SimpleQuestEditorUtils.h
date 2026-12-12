@@ -317,6 +317,9 @@ public:
 	 * renames are written to rebuild the redirect map for subsequent FGameplayTag deserialization.
 	 */
 	static int32 WriteGameplayTagRedirects(const TMap<FName, FName>& Renames);
+
+	/** True when the redirects are available on disk, including when they were already present. */
+	static bool TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded);
 	
 	/**
 	 * Remove redirect entries by OldTagName, preserving every other line in the file verbatim. The inverse of

@@ -670,6 +670,9 @@ void FSimpleQuestEditor::OnAssetRemoved(const FAssetData& AssetData)
 
 	const FString RemovedPath = AssetData.PackageName.ToString();
 	TArray<FName> RemovedTags;
+	TArray<FName> Unpublished;
+	if (UnpublishedTagsByPackage.RemoveAndCopyValue(RemovedPath, Unpublished))
+		RemoveNativeTagsForGraph(Unpublished);
 	if (CompiledTagRegistry.RemoveAndCopyValue(RemovedPath, RemovedTags))
 	{
 		UE_LOG(LogSimpleQuestCompiler, Display, TEXT("FSimpleQuestEditor::OnAssetRemoved - removed %s from tag registry, rewriting INI"), *AssetData.AssetName.ToString());
@@ -796,6 +799,16 @@ void FSimpleQuestEditor::RegisterCompiledTags(const FString& GraphPath, const TA
 			}
 		}
 	}
+	if (bWaitForPackageSave)
+	{
+		if (const auto* PreviousCandidate = UnpublishedTagsByPackage.Find(GraphPath))
+		{
+			BatchStaleNames.Append(*PreviousCandidate);
+		}
+		UnpublishedTagsByPackage.Add(GraphPath, TagNames);
+		AddNativeTagsForGraph(TagNames);
+		return;
+	}
 	const bool bHasStaleTags = StaleNames.Num() > 0;
 
 	UE_LOG(LogSimpleQuestCompiler, Display, TEXT("FSimpleQuestEditor::RegisterCompiledTags - %s (%d tag(s)%s%s)"),
@@ -836,34 +849,39 @@ void FSimpleQuestEditor::BeginCompileBatch()
 	BatchStaleNames.Reset();
 }
 
-void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames,
-	TMap<FName, FName>* ImmediateRenames)
+void FSimpleQuestEditor::BeginSaveCompileBatch()
+{
+	BeginCompileBatch();
+	bWaitForPackageSave = true;
+}
+
+static void MergeTagRenames(TMap<FName, FName>& Pending, const TMap<FName, FName>& Renames)
+{
+	for (auto It = Pending.CreateIterator(); It; ++It)
+	{
+		if (const FName* Next = Renames.Find(It.Value())) It.Value() = *Next;
+		if (It.Key() == It.Value()) It.RemoveCurrent();
+	}
+	for (const auto& [Old, New] : Renames)
+	{
+		if (Old != New) Pending.FindOrAdd(Old, New);
+	}
+}
+
+void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames)
 {
 	for (auto It = UnsavedTagRenames.CreateIterator(); It; ++It)
 	{
 		if (!It.Key().IsValid()) It.RemoveCurrent();
 	}
-	if (ImmediateRenames && !UnsavedTagRenames.Contains(&Graph))
-	{
-		ImmediateRenames->Append(Renames);
-		return;
-	}
-
-	auto& Pending = UnsavedTagRenames.FindOrAdd(&Graph);
-	for (auto& [Original, Latest] : Pending)
-	{
-		if (const FName* Next = Renames.Find(Latest)) Latest = *Next;
-	}
-	for (const auto& [Old, New] : Renames)
-	{
-		if (!Pending.Contains(Old)) Pending.Add(Old, New);
-	}
+	TMap<FName, FName>& Destination = bWaitForPackageSave || UnsavedTagRenames.Contains(&Graph)
+		? UnsavedTagRenames.FindOrAdd(&Graph) : PendingRedirectWrites;
+	MergeTagRenames(Destination, Renames);
 }
 
 void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* Package, FObjectPostSaveContext Context)
 {
-	// Unreal broadcasts only on success. Ignore autosave, cooking and copies written to a different package path.
-	if (UnsavedTagRenames.IsEmpty() || !Context.IsUpdatingLoadedPath()
+	if ((UnsavedTagRenames.IsEmpty() && PendingRedirectWrites.IsEmpty()) || !Context.SaveSucceeded() || !Context.IsUpdatingLoadedPath()
 		|| (Context.GetSaveFlags() & SAVE_FromAutosave) != 0 || Context.IsProceduralSave()) return;
 	FString SavedPackageName;
 	if (!FPackageName::TryConvertFilenameToLongPackageName(Filename, SavedPackageName) || SavedPackageName != Package->GetName()) return;
@@ -877,16 +895,16 @@ void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* 
 			continue;
 		}
 		if (Graph->GetOutermost() != Package) continue;
-		SavedQuestCompilations.Add(Graph, Graph->GetCompiledQuestTags());
-		for (const auto& [Old, New] : It.Value())
-		{
-			if (Old != New) SavedTagRenames.Add(Old, New);
-		}
+		auto& Published = SavedQuestCompilations.FindOrAdd(SavedPackageName);
+		Published.Tags = Graph->GetCompiledQuestTags();
+		Published.DisplayID = Graph->GetEffectiveID();
+		Published.DisplayRecords = Graph->GetCompiledDisplayRecords();
+		MergeTagRenames(PendingRedirectWrites, It.Value());
 		It.RemoveCurrent();
 	}
 
 	// Tag swaps can dirty referencers. Run them outside the engine's package-save callback.
-	if (!bBatchActive && !SavedQuestCompilations.IsEmpty() && !SavedCompilationTicker.IsValid())
+	if (!bBatchActive && (!SavedQuestCompilations.IsEmpty() || !PendingRedirectWrites.IsEmpty()) && !SavedCompilationTicker.IsValid())
 	{
 		SavedCompilationTicker = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateRaw(this, &FSimpleQuestEditor::FlushSavedCompilations));
@@ -897,7 +915,7 @@ bool FSimpleQuestEditor::FlushSavedCompilations(float)
 {
 	if (bBatchActive) return true;
 	SavedCompilationTicker.Reset();
-	if (!SavedQuestCompilations.IsEmpty())
+	if (!SavedQuestCompilations.IsEmpty() || !PendingRedirectWrites.IsEmpty())
 	{
 		BeginCompileBatch();
 		EndCompileBatch();
@@ -908,18 +926,23 @@ bool FSimpleQuestEditor::FlushSavedCompilations(float)
 void FSimpleQuestEditor::EndCompileBatch()
 {
 	if (!bBatchActive) return;
-	for (const auto& [Asset, Tags] : SavedQuestCompilations)
+	bWaitForPackageSave = false;
+	for (auto& [PackageName, Saved] : SavedQuestCompilations)
 	{
-		const UQuestlineGraph* Graph = Asset.Get();
-		if (!Graph || Graph->GetCompiledQuestTags() != Tags) continue;
-		const FString PackageName = Graph->GetOutermost()->GetName();
+		if (const auto* Candidate = UnpublishedTagsByPackage.Find(PackageName); Candidate && *Candidate == Saved.Tags)
+			UnpublishedTagsByPackage.Remove(PackageName);
 		const TArray<FName>* RegisteredTags = CompiledTagRegistry.Find(PackageName);
-		if (!RegisteredTags || *RegisteredTags != Tags) RegisterCompiledTags(PackageName, Tags);
-		AccumulateCompiledDisplay(Graph);
+		if (!RegisteredTags || *RegisteredTags != Saved.Tags) RegisterCompiledTags(PackageName, Saved.Tags);
+		PendingDisplaySections.Add(MoveTemp(Saved.DisplayID), MoveTemp(Saved.DisplayRecords));
 	}
 	SavedQuestCompilations.Reset();
-	const TMap<FName, FName> ConfirmedRenames = MoveTemp(SavedTagRenames);
-	if (!ConfirmedRenames.IsEmpty()) FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(ConfirmedRenames);
+
+	TMap<FName, FName> ConfirmedRenames;
+	int32 Added = 0;
+	if (!PendingRedirectWrites.IsEmpty() && FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(PendingRedirectWrites, Added))
+	{
+		Swap(ConfirmedRenames, PendingRedirectWrites);
+	}
 	bBatchActive = false;
 
 	WriteCompiledTagsIni();
@@ -1006,7 +1029,7 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 
 	// Coalesce successful saves and publish their renames together at the end of the batch.
 	{
-		BeginCompileBatch();
+		BeginSaveCompileBatch();
 		ON_SCOPE_EXIT { EndCompileBatch(); };
 
 		for (const FAssetData& AssetData : QuestlineAssets)
@@ -1027,7 +1050,6 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 
 			UPackage* Package = Graph->GetOutermost();
 			const FString PackageName = Package->GetName();
-			const TArray<FName> PreviousTags = CompiledTagRegistry.FindRef(PackageName);
 			TUniquePtr<FQuestlineGraphCompiler> Compiler = CreateCompiler();
 			const bool bSuccess = Compiler->Compile(Graph);
 
@@ -1035,7 +1057,7 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 			{
 				++SuccessCount;
 
-				RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames(), nullptr);
+				RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames());
 				Package->MarkPackageDirty();
 
 				// SAVE_NoError is load-bearing, not defensive dressing. Without it SavePackage calls appError on any
@@ -1059,7 +1081,6 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 					--SuccessCount;
 					++FailCount;
 					++TotalErrors;
-					RegisterCompiledTags(PackageName, PreviousTags);
 					CompilerLog.Error(FText::Format(
 						NSLOCTEXT("SimpleQuestEditor", "CompileAll_SaveFailed",
 							"'{0}' compiled but could not be saved. It may be read-only, checked in to source control, or open in another program."),
@@ -1221,43 +1242,27 @@ bool FSimpleQuestEditor::CompileQuestlineAndNeighborhood(UQuestlineGraph* Primar
 	if (!Primary) { return false; }
 
 	bool bAllSucceeded = true;
-	TMap<FName, FName> AllRenames;
+	BeginCompileBatch();
+	ON_SCOPE_EXIT { EndCompileBatch(); };
 
-	// Single batch covers the primary + every linked neighbor + the coalesced WriteGameplayTagRedirects call, so the
-	// gameplay-tag tree rebuilds ONCE at EndCompileBatch rather than per graph. ON_SCOPE_EXIT so an early return can
-	// never leave the batch open. Same sequencing as the editor's Compile action and CompileAllQuestlineGraphs.
+	auto CompileOne = [&](UQuestlineGraph* Graph)
 	{
-		BeginCompileBatch();
-		ON_SCOPE_EXIT { EndCompileBatch(); };
-
-		auto CompileOne = [&](UQuestlineGraph* Graph)
+		if (!Graph) { return; }
+		TUniquePtr<FQuestlineGraphCompiler> Compiler = CreateCompiler();
+		if (Compiler->Compile(Graph))
 		{
-			if (!Graph) { return; }
-			TUniquePtr<FQuestlineGraphCompiler> Compiler = CreateCompiler();
-			const bool bSuccess = Compiler->Compile(Graph);
-
-			if (bSuccess)
-			{
-				RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames(), &AllRenames);
-				AccumulateCompiledDisplay(Graph);
-			}
-			else { bAllSucceeded = false; }
-			++OutCompiledCount;
-		};
-
-		CompileOne(Primary);
-
-		TArray<UQuestlineGraph*> Neighborhood;
-		CollectLinkedNeighborhood(Primary, Neighborhood);
-		for (UQuestlineGraph* Neighbor : Neighborhood) { CompileOne(Neighbor); }
-
-		// Inside the batch scope so EndCompileBatch's RebuildNativeTags fires AFTER the redirect map is written and
-		// rebuilt tags register under the new names rather than the pre-rename ones.
-		if (AllRenames.Num() > 0)
-		{
-			FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(AllRenames);
+			RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames());
+			AccumulateCompiledDisplay(Graph);
 		}
-	}
+		else { bAllSucceeded = false; }
+		++OutCompiledCount;
+	};
+
+	CompileOne(Primary);
+
+	TArray<UQuestlineGraph*> Neighborhood;
+	CollectLinkedNeighborhood(Primary, Neighborhood);
+	for (UQuestlineGraph* Neighbor : Neighborhood) { CompileOne(Neighbor); }
 
 	return bAllSucceeded;
 }
@@ -1436,8 +1441,11 @@ void FSimpleQuestEditor::ReconcileGeneratedDataAgainstAssets()
 	TSet<FString> LivePackagePaths;
 	for (const FAssetData& Asset : Questlines)
 	{
-		LivePackagePaths.Add(Asset.PackageName.ToString());
-		const FString EffectiveID = Asset.GetTagValueRef<FString>(TEXT("QuestlineEffectiveID"));
+		const FString PackageName = Asset.PackageName.ToString();
+		LivePackagePaths.Add(PackageName);
+		const FAssetData Published = UnpublishedTagsByPackage.Contains(PackageName)
+			? AssetRegistry.GetAssetByObjectPath(Asset.GetSoftObjectPath(), true) : Asset;
+		const FString EffectiveID = Published.GetTagValueRef<FString>(TEXT("QuestlineEffectiveID"));
 		if (!EffectiveID.IsEmpty()) LiveEffectiveIDs.Add(EffectiveID);
 	}
 
@@ -1498,6 +1506,11 @@ void FSimpleQuestEditor::RebuildNativeTags(bool bRefreshTree)
 	{
 		AddNativeTagsForGraph(Pair.Value);
 	}
+	for (const auto& Pair : UnpublishedTagsByPackage)
+	{
+		AddNativeTagsForGraph(Pair.Value);
+	}
+
 
 	if (bRefreshTree)
 	{
@@ -1713,20 +1726,25 @@ void FSimpleQuestEditor::RemoveNativeTagsForGraph(const TArray<FName>& RemovedTa
 	// Set of names STILL claimed by any remaining registered graph (incl. each identity tag's state-fact leaves, mirroring
 	// AddNativeTagsForGraph's expansion - a still-used identity tag keeps its derived state facts alive).
 	TSet<FName> StillClaimed;
-	for (const TPair<FString, TArray<FName>>& Pair : CompiledTagRegistry)
+	const auto AddClaims = [&StillClaimed](const TMap<FString, TArray<FName>>& Registry)
 	{
-		for (const FName& Tag : Pair.Value)
+		for (const auto& Pair : Registry)
 		{
-			StillClaimed.Add(Tag);
-			if (FQuestTagComposer::IsIdentityTag(Tag))
+			for (FName Tag : Pair.Value)
 			{
-				for (EQuestStateLeaf Leaf : FQuestTagComposer::AllStateLeaves)
+				StillClaimed.Add(Tag);
+				if (FQuestTagComposer::IsIdentityTag(Tag))
 				{
-					StillClaimed.Add(FQuestTagComposer::MakeStateFact(Tag, Leaf));
+					for (EQuestStateLeaf Leaf : FQuestTagComposer::AllStateLeaves)
+					{
+						StillClaimed.Add(FQuestTagComposer::MakeStateFact(Tag, Leaf));
+					}
 				}
 			}
 		}
-	}
+	};
+	AddClaims(CompiledTagRegistry);
+	AddClaims(UnpublishedTagsByPackage);
 
 	// Orphans = everything the removed set owned (incl. state-fact leaves) that no remaining graph still claims.
 	TSet<FName> Orphaned;

@@ -682,7 +682,15 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(const TMap<FNam
 
 int32 FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(const TMap<FName, FName>& Renames)
 {
-	if (Renames.Num() == 0) return 0;
+	int32 Added = 0;
+	TryWriteGameplayTagRedirects(Renames, Added);
+	return Added;
+}
+
+bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded)
+{
+	OutAdded = 0;
+	if (Renames.IsEmpty()) return true;
 
 	const FString ConfigFile = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
 	static const FString SectionHeader = TEXT("[/Script/GameplayTags.GameplayTagsSettings]");
@@ -701,7 +709,11 @@ int32 FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(const TMap<FName, F
 	};
 
 	FString FileContents;
-	FFileHelper::LoadFileToString(FileContents, *ConfigFile);
+	if (FPaths::FileExists(ConfigFile) && !FFileHelper::LoadFileToString(FileContents, *ConfigFile))
+	{
+		UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("WriteGameplayTagRedirects: failed to read '%s'"), *ConfigFile);
+		return false;
+	}
 
 	// Locate the section bounds. Section spans from its header to the next section header (or EOF).
 	const int32 SectionStart = FileContents.Find(SectionHeader);
@@ -842,7 +854,7 @@ int32 FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(const TMap<FName, F
 			Predecessors.Num());
 	}
 
-	if (RedirectsToRemove.IsEmpty() && RedirectsToAdd.IsEmpty()) return 0;
+	if (RedirectsToRemove.IsEmpty() && RedirectsToAdd.IsEmpty()) return true;
 
 	// Rebuild the section line-by-line. Drop redirect lines whose OldName is in the removal set; preserve every
 	// other line (comments, blanks, non-redirect keys) byte-for-byte so authored documentation survives.
@@ -912,7 +924,7 @@ int32 FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(const TMap<FName, F
 	if (!FFileHelper::SaveStringToFile(FileContents, *ConfigFile))
 	{
 		UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("WriteGameplayTagRedirects: failed to write '%s'"), *ConfigFile);
-		return 0;
+		return false;
 	}
 
 	// Mirror the file write into the in-memory CDO array directly. UE's LoadConfig path appends to TArray-typed
@@ -953,7 +965,8 @@ int32 FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(const TMap<FName, F
 			*ConfigFile);
 	}
 
-	return Added;
+	OutAdded = Added;
+	return true;
 }
 
 int32 FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects(const TSet<FName>& OldTagNames)
