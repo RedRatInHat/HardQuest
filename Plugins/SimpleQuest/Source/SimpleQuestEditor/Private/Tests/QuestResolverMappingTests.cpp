@@ -67,6 +67,7 @@
 #include "Tests/QuestGraphFixture.h"
 #include "Toolkit/QuestlineGraphEditor.h"
 #include "Toolkit/QuestlineGraphEditorCommands.h"
+#include "UObject/LinkerInstancingContext.h"
 #include "UObject/SavePackage.h"
 #include "Utilities/QuestlineGraphCompiler.h"
 #include "Utilities/ScopedFixtureGameplayTags.h"
@@ -1696,7 +1697,7 @@ bool FQuestResolver_ApplyReviewedBlueprintReward::RunTest(const FString& Format)
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_TagRenameUndo, "SimpleQuest.Resolver.Apply.TagRenameUndo", TestFlags)
 void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Commands = {TEXT("Immediate"), TEXT("LateLoadedPackage")};
+	Commands = {TEXT("Immediate"), TEXT("LateLoadedPackage"), TEXT("LateLoadedThenSaved")};
 #if PLATFORM_WINDOWS
 	Commands.Append({TEXT("RetryThenUndo"), TEXT("UndoThenRetry"), TEXT("ReadOnlyDuringUndo"),
 		TEXT("RetryBeforeNextRename"), TEXT("LateLoadedThroughRenameChain")});
@@ -1750,7 +1751,8 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		return Value ? Value->outcome : FGameplayTag();
 	};
 	const bool bChainedLateLoad = Scenario == TEXT("LateLoadedThroughRenameChain");
-	const bool bLateLoad = Scenario == TEXT("LateLoadedPackage") || bChainedLateLoad;
+	const bool bSaveLateAsset = Scenario == TEXT("LateLoadedThenSaved");
+	const bool bLateLoad = Scenario == TEXT("LateLoadedPackage") || bChainedLateLoad || bSaveLateAsset;
 	const FString LatePackageName = TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/DT_LateReference");
 	const FString LateFilename = FPackageName::LongPackageNameToFilename(LatePackageName, FPackageName::GetAssetPackageExtension());
 	const FSoftObjectPath LatePath(LatePackageName + TEXT(".DT_LateReference"));
@@ -1903,9 +1905,21 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	if (!TestTrue(TEXT("Apply renames the Step and its loaded DataTable reference"),
 		New.IsValid() && New != Old && Step->NodeLabel.EqualTo(Renamed) && TableTag() == New && HasCompiledExport(New))) return false;
 	TestEqual(TEXT("A cold reference follows the published rename"), ReloadReference(), New);
-	const auto* Late = bLateLoad ? Cast<UDataTable>(LatePath.TryLoad()) : nullptr;
+	auto* Late = bLateLoad ? Cast<UDataTable>(LatePath.TryLoad()) : nullptr;
 	if (bLateLoad && !TestTrue(TEXT("A table opened after Apply follows the redirect without becoming dirty"),
 		Late && ReadLateTag(Late, RowName) == New && ReadLateTag(Late, DirectRowName) == New && !Late->GetPackage()->IsDirty())) return false;
+	const auto SaveLate = [&]
+	{
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = RF_Public | RF_Standalone;
+		return UPackage::SavePackage(Late->GetPackage(), Late, *LateFilename, Args);
+	};
+	if (bSaveLateAsset)
+	{
+		if (!TestTrue(TEXT("The author explicitly saves the late consumer while the new name is in effect"), SaveLate())) return false;
+		FAssetRegistryModule::GetRegistry().ScanFilesSynchronous({FPaths::ConvertRelativePathToFull(LateFilename)}, true);
+		Late->GetPackage()->SetDirtyFlag(false);
+	}
 	const FString OldRedirect = FString::Printf(TEXT("OldTagName=\"%s\""), *Old.ToString());
 	const auto HasDiskRedirect = [&]
 	{
@@ -1930,6 +1944,18 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	{
 		TestEqual(TEXT("Undo reprojects the source-backed field in the late-loaded table"), ReadLateTag(Late, RowName), Old);
 		TestEqual(TEXT("Undo preserves the genuine destination field in the same package"), ReadLateTag(Late, DirectRowName), DirectDestination);
+		if (bSaveLateAsset)
+		{
+			if (!TestTrue(TEXT("The package stays dirty until the author saves the Undo"), Late->GetPackage()->IsDirty() && SaveLate())) return false;
+			UPackage* Reloaded = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_SavedUndo")));
+			FLinkerInstancingContext Context;
+			Context.AddPackageMapping(Late->GetPackage()->GetFName(), Reloaded->GetFName());
+			Reloaded = LoadPackage(Reloaded, *LatePackageName, LOAD_None, nullptr, &Context);
+			const auto* Restored = Reloaded ? FindObjectFast<UDataTable>(Reloaded, Late->GetFName()) : nullptr;
+			TestTrue(TEXT("The newly saved revision restores the original source and keeps the genuine destination"),
+				ReadLateTag(Restored, RowName) == Old && ReadLateTag(Restored, DirectRowName) == DirectDestination);
+			if (Reloaded) ResetLoaders(Reloaded);
+		}
 	}
 	if (bUndoFileLocked)
 	{

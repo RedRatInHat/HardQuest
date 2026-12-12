@@ -124,6 +124,7 @@ private:
 	void FlushTagRenames();
 	void OnQuestUndoRedo();
 	FTSTicker::FDelegateHandle SavedCompilationTicker;
+	FDelegateHandle TagReferencePreSaveHandle;
 	void OnQuestPackageSaved(const FString& Filename, UPackage* Package, class FObjectPostSaveContext Context);
 	bool FlushSavedCompilations(float DeltaTime);
 	void ApplySavedCompilations();

@@ -10,6 +10,7 @@
 #include "EngineUtils.h"
 #include "GameplayTagsManager.h"
 #include "GameplayTagsSettings.h"
+#include "HAL/FileManager.h"
 #include "ISimpleQuestEditorModule.h"
 #include "ToolMenu.h"
 #include "ToolMenus.h"
@@ -41,6 +42,7 @@
 #include "Nodes/QuestlineNode_Exit.h"
 #include "Nodes/Utility/QuestlineNode_PrereqGate.h"
 #include "UObject/LinkerInstancingContext.h"
+#include "UObject/ObjectSaveContext.h"
 #include "Objectives/QuestObjective.h"
 #include "Quests/QuestlineGraph.h"
 #include "Quests/QuestNodeBase.h"
@@ -716,17 +718,32 @@ struct FDeferredTagReferenceChange
 	bool bApplied = true;
 };
 
+struct FTagReferencePackageRevision
+{
+	FString Filename;
+	bool bSaveSucceeded = false;
+
+	~FTagReferencePackageRevision()
+	{
+		if (!Filename.IsEmpty()) IFileManager::Get().Delete(*Filename);
+	}
+};
+
 struct FQuestTagRedirectTransaction
 {
 	TMap<FName, FName> Before;
 	TMap<FName, FName> After;
 	TArray<TSharedRef<FDeferredTagReferenceChange>> LateEdits;
+	TMap<FName, TSharedPtr<FTagReferencePackageRevision>> PackageRevisions;
+	bool bApplied = true;
 };
 
 namespace
 {
 	TArray<TPair<TSharedRef<FDeferredTagReferenceChange>, bool>> RestoredTagReferences;
 	TMap<FName, FName> TagLoadsBeforeUndo;
+	TArray<TWeakPtr<FQuestTagRedirectTransaction>> TagRedirectHistory;
+	TMap<FName, TSharedPtr<FTagReferencePackageRevision>> RestoredPackageRevisions;
 
 	struct FTagLoadChanges
 	{
@@ -808,8 +825,9 @@ namespace
 	void ReconcileTagLoads()
 	{
 		const auto Before = MoveTemp(TagLoadsBeforeUndo);
+		const auto Revisions = MoveTemp(RestoredPackageRevisions);
 		FTagLoadChanges Changes;
-		TSet<UPackage*> Packages;
+		TSet<FName> PackageNames;
 		auto& Registry = FAssetRegistryModule::GetRegistry();
 		for (const auto& [SavedTag, Previous] : Before)
 		{
@@ -822,28 +840,41 @@ namespace
 			for (const FAssetIdentifier& Asset : Referencers)
 			{
 				if (UPackage* Package = FindPackage(nullptr, *Asset.PackageName.ToString()); Package && Package->IsFullyLoaded())
-					Packages.Add(Package);
+					PackageNames.Add(Asset.PackageName);
 			}
 		}
-		for (UPackage* Package : Packages)
+		if (Changes.PreviousByCurrent.IsEmpty()) return;
+		for (const auto& Entry : Revisions) PackageNames.Add(Entry.Key);
+		for (FName PackageName : PackageNames)
 		{
-			const FPackagePath Source = Package->GetLoadedPath();
-			if (Source.IsEmpty() || Package->ContainsMap()) continue;
+			const auto Revision = Revisions.FindRef(PackageName);
+			UPackage* Package = FindPackage(nullptr, *PackageName.ToString());
+			if (!Package && Revision) Package = LoadPackage(nullptr, *PackageName.ToString(), LOAD_None);
+			if (!Package || Package->ContainsMap()) continue;
 			// Use UE's package instancing to read the saved revision without reloading the working asset or its undo history.
 			// Compare the same field in both instances, since a genuine reference to the destination must remain unchanged.
+			const FPackagePath Source = Revision ? FPackagePath::FromLocalPath(Revision->Filename) : Package->GetLoadedPath();
+			if (Source.IsEmpty()) continue;
 			const FString SnapshotName = TEXT("/Temp/SimpleQuestTagUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 			UPackage* Snapshot = CreatePackage(*SnapshotName);
 			Snapshot->SetPackageFlags(PKG_ForDiffing);
 			FLinkerInstancingContext Instancing;
-			Instancing.AddPackageMapping(Package->GetFName(), Snapshot->GetFName());
-			if (!LoadPackage(Snapshot, Source, LOAD_DisableCompileOnLoad, nullptr, &Instancing)) continue;
+			Instancing.AddPackageMapping(PackageName, Snapshot->GetFName());
+			const uint32 Flags = LOAD_DisableCompileOnLoad | (Revision ? LOAD_ForDiff : 0u);
+			Snapshot = LoadPackage(Snapshot, Source, Flags, nullptr, &Instancing);
+			if (!Snapshot) continue;
+			bool bChanged = false;
 			ForEachObjectWithOuter(Package, [&](UObject* Asset)
 			{
 				if (!Asset->IsAsset()) return;
 				UObject* Live = GetTagAssetData(Asset);
 				UObject* Saved = GetTagAssetData(FindObjectFast<UObject>(Snapshot, Asset->GetFName()));
 				if (!Live || !Saved) return;
-				if (Changes.Reconcile(*Live->GetClass(), Live, *Saved->GetClass(), Saved)) Asset->PostEditChange();
+				if (Changes.Reconcile(*Live->GetClass(), Live, *Saved->GetClass(), Saved))
+				{
+					bChanged = true;
+					Asset->PostEditChange();
+				}
 				auto* LiveTable = Cast<UDataTable>(Live);
 				const auto* SavedTable = Cast<UDataTable>(Saved);
 				if (!LiveTable || !SavedTable || !LiveTable->RowStruct || LiveTable->RowStruct != SavedTable->RowStruct) return;
@@ -855,10 +886,18 @@ namespace
 				}
 				if (bRowsChanged)
 				{
+					bChanged = true;
 					LiveTable->HandleDataTableChanged(NAME_None);
 					FDataTableEditorUtils::BroadcastPostChange(LiveTable, FDataTableEditorUtils::EDataTableChangeInfo::RowList);
 				}
 			}, false);
+			if (bChanged && Revision)
+			{
+				// The transaction restored content older than the last explicit save. Use the same dirty-state
+				// operation as UE's transaction buffer, since MarkPackageDirty is suppressed during Undo and Redo.
+				const TGuardValue<ITransaction*> OutsideTransaction(GUndo, nullptr);
+				Package->SetDirtyFlag(true);
+			}
 			ResetLoaders(Snapshot);
 			ForEachObjectWithOuter(Snapshot, [](UObject* Object) { Object->ClearFlags(RF_Standalone); });
 		}
@@ -996,6 +1035,7 @@ namespace
 	private:
 		void Restore(const TMap<FName, FName>& Expected, const TMap<FName, FName>& Desired, bool bRedo)
 		{
+			Changes->bApplied = bRedo;
 			if (Desired.IsEmpty()) return;
 			FTagRedirectConfig Config;
 			if (!Config.Read()) return;
@@ -1032,6 +1072,8 @@ namespace
 				for (const auto& Redirect : GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects)
 					TagLoadsBeforeUndo.FindOrAdd(Redirect.OldTagName, GetLoadedTagName(Redirect.OldTagName));
 				for (const auto& Entry : Restored) TagLoadsBeforeUndo.FindOrAdd(Entry.Key, GetLoadedTagName(Entry.Key));
+				for (const auto& [PackageName, Revision] : Changes->PackageRevisions)
+					if (Revision->bSaveSucceeded) RestoredPackageRevisions.FindOrAdd(PackageName, Revision);
 			}
 			FTagRedirectConfig::RefreshSettings(Restored);
 			// Retried writes have their own native object records. Replay only those records, in the same order as
@@ -1053,8 +1095,69 @@ TSharedPtr<FQuestTagRedirectTransaction> FSimpleQuestEditorUtilities::RecordTagR
 {
 	if (!GUndo) return nullptr;
 	const auto Changes = MakeShared<FQuestTagRedirectTransaction>();
+	TagRedirectHistory.RemoveAll([](const auto& Change) { return !Change.IsValid(); });
+	TagRedirectHistory.Add(Changes);
 	GUndo->StoreUndo(&Owner, MakeUnique<FTagRedirectChange>(Changes));
 	return Changes;
+}
+
+void FSimpleQuestEditorUtilities::PreserveTagReferenceRevision(UObject* Asset, FObjectPreSaveContext Context)
+{
+	if (TagRedirectHistory.IsEmpty() || !IsInGameThread() || !Asset || !Asset->IsAsset()
+		|| Context.IsProceduralSave() || Context.IsFromAutoSave() || !Context.IsUpdatingLoadedPath()) return;
+	TagRedirectHistory.RemoveAll([](const auto& Change) { return !Change.IsValid(); });
+	UPackage* Package = Asset->GetPackage();
+	if (TagRedirectHistory.IsEmpty() || Package->ContainsMap()) return;
+	const FPackagePath Source = Package->GetLoadedPath();
+	if (Source.IsEmpty() || Source.GetPackageFName() != Package->GetFName()) return;
+	FString TargetPackage;
+	if (!FPackageName::TryConvertFilenameToLongPackageName(Context.GetTargetFilename(), TargetPackage) || TargetPackage != Package->GetName()) return;
+
+	TArray<FAssetIdentifier> Dependencies;
+	FAssetRegistryModule::GetRegistry().GetDependencies(FAssetIdentifier(Package->GetFName()), Dependencies,
+		UE::AssetRegistry::EDependencyCategory::SearchableName);
+	const UScriptStruct* TagType = FGameplayTag::StaticStruct();
+	TSet<FName> SerializedTags;
+	for (const FAssetIdentifier& Dependency : Dependencies)
+	{
+		if (Dependency.PackageName == TagType->GetOutermost()->GetFName() && Dependency.ObjectName == TagType->GetFName())
+			SerializedTags.Add(Dependency.ValueName);
+	}
+	if (SerializedTags.IsEmpty()) return;
+
+	TSharedPtr<FTagReferencePackageRevision> Preserved;
+	for (const auto& WeakChange : TagRedirectHistory)
+	{
+		const auto Change = WeakChange.Pin();
+		if (!Change || !Change->bApplied || Change->PackageRevisions.Contains(Package->GetFName())) continue;
+		bool bUsesRedirect = false;
+		for (FName Tag : SerializedTags) bUsesRedirect |= Change->After.Contains(Tag);
+		if (!bUsesRedirect) continue;
+		if (!Preserved)
+		{
+			// Saving would commit the projected tag spelling. Keep the source revision so Undo can still distinguish
+			// fields that held the old name from fields authored with the destination itself.
+			IFileManager::Get().MakeDirectory(*FPaths::DiffDir(), true);
+			const FString Original = Source.GetLocalFullPath();
+			Preserved = MakeShared<FTagReferencePackageRevision>();
+			Preserved->Filename = FPaths::CreateTempFilename(*FPaths::DiffDir(), TEXT("SimpleQuestTagUndo"), *FPaths::GetExtension(Original, true));
+			if (IFileManager::Get().Copy(*Preserved->Filename, *Original) != COPY_OK)
+			{
+				UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("Could not preserve '%s' for quest tag Undo"), *Package->GetName());
+				return;
+			}
+		}
+		Change->PackageRevisions.Add(Package->GetFName(), Preserved);
+	}
+}
+
+void FSimpleQuestEditorUtilities::ConfirmTagReferenceRevisionSaved(FName PackageName)
+{
+	for (const auto& WeakChange : TagRedirectHistory)
+	{
+		if (const auto Change = WeakChange.Pin())
+			if (const auto Revision = Change->PackageRevisions.FindRef(PackageName)) Revision->bSaveSucceeded = true;
+	}
 }
 
 void FSimpleQuestEditorUtilities::ApplyRestoredTagReferences()

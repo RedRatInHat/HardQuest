@@ -329,6 +329,8 @@ public:
 		const TSharedPtr<FQuestTagRedirectTransaction>& Transaction = nullptr);
 	static int32 ApplyPublishedTagRenames(const TMap<FName, FName>& Renames,
 		const TSharedPtr<FQuestTagRedirectTransaction>& DeferredOwner);
+	static void PreserveTagReferenceRevision(UObject* Asset, class FObjectPreSaveContext Context);
+	static void ConfirmTagReferenceRevisionSaved(FName PackageName);
 	static void ApplyRestoredTagReferences();
 	static bool HasPendingTagRedirectUndo();
 	static bool FlushPendingTagRedirectUndo();

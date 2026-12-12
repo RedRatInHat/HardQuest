@@ -312,6 +312,7 @@ void FSimpleQuestEditor::StartupModule()
 	AR.OnAssetRemoved().AddRaw(this, &FSimpleQuestEditor::OnAssetRemoved);
 	AssetDuplicateHandle = UQuestlineGraph::OnAuthoredGraphDuplicated.AddStatic(&FQuestGraphEditing::RemapDuplicatedAsset);
 	FEditorDelegates::PostUndoRedo.AddRaw(this, &FSimpleQuestEditor::OnQuestUndoRedo);
+	TagReferencePreSaveHandle = FCoreUObjectDelegates::OnObjectPreSave.AddStatic(&FSimpleQuestEditorUtilities::PreserveTagReferenceRevision);
 	UPackage::PackageSavedWithContextEvent.AddRaw(this, &FSimpleQuestEditor::OnQuestPackageSaved);
 	if (!AR.IsLoadingAssets())
 	{
@@ -687,6 +688,7 @@ void FSimpleQuestEditor::ShutdownModule()
 	UQuestlineGraph::OnAuthoredGraphDuplicated.Remove(AssetDuplicateHandle);
 	FEditorDelegates::PostUndoRedo.RemoveAll(this);
 	UPackage::PackageSavedWithContextEvent.RemoveAll(this);
+	FCoreUObjectDelegates::OnObjectPreSave.Remove(TagReferencePreSaveHandle);
 	FTSTicker::RemoveTicker(SavedCompilationTicker);
 	FEditorDelegates::MapChange.RemoveAll(this);
 
@@ -975,11 +977,12 @@ void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const 
 
 void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* Package, FObjectPostSaveContext Context)
 {
-	const bool bUndoNeedsWrite = FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo();
-	if ((UnsavedTagRenames.IsEmpty() && PendingRedirectWrites.IsEmpty() && !bUndoNeedsWrite) || !Context.SaveSucceeded() || !Context.IsUpdatingLoadedPath()
-		|| (Context.GetSaveFlags() & SAVE_FromAutosave) != 0 || Context.IsProceduralSave()) return;
+	if (!Context.SaveSucceeded() || !Context.IsUpdatingLoadedPath() || Context.IsFromAutoSave() || Context.IsProceduralSave()) return;
 	FString SavedPackageName;
 	if (!FPackageName::TryConvertFilenameToLongPackageName(Filename, SavedPackageName) || SavedPackageName != Package->GetName()) return;
+	FSimpleQuestEditorUtilities::ConfirmTagReferenceRevisionSaved(Package->GetFName());
+	const bool bUndoNeedsWrite = FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo();
+	if (UnsavedTagRenames.IsEmpty() && PendingRedirectWrites.IsEmpty() && !bUndoNeedsWrite) return;
 
 	for (auto It = UnsavedTagRenames.CreateIterator(); It; ++It)
 	{
