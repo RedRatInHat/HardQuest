@@ -3744,10 +3744,22 @@ UQuestManagerSubsystem::CaptureActivationTargets(TConstArrayView<FGameplayTag> C
     return Targets;
 }
 
+TArray<TPair<FGameplayTag, FQuestRunToken>> UQuestManagerSubsystem::CaptureGiveTargets(FGameplayTag QuestTag) const
+{
+    const auto Canonical = QuestStateSubsystem ? QuestStateSubsystem->ResolveCanonicalTags(QuestTag) : TArray<FGameplayTag>{QuestTag};
+    return CaptureActivationTargets(Canonical);
+}
+
+bool UQuestManagerSubsystem::HasCurrentActivationTarget(const TArray<TPair<FGameplayTag, FQuestRunToken>>& Targets) const
+{
+    return Targets.ContainsByPredicate([this](const auto& Target) { return IsCurrentRun(Target.Value); });
+}
+
 void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQuestGivenEvent& Event)
 {
     const FGameplayTag QuestTag = Event.GetQuestTag();
     if (!QuestTag.IsValid()) return;
+    if (Event.AcceptedTargets.IsSet() && !HasCurrentActivationTarget(*Event.AcceptedTargets)) return;
 
     const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     // Blocker gate - quest-level identity check, evaluated against the input tag (the standalone-perspective form
@@ -3799,15 +3811,14 @@ void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQ
     // "this quest has a giver" set, populated at startup and never mutated at runtime; bBypassGiverGate=true on the
     // ActivateNodeByTag below routes past the gate without re-entering PendingGiver while leaving the set intact
     // for the next loop iteration / external re-activation.
-    TArray<FGameplayTag> CanonicalTags = StateSubsystem ? StateSubsystem->ResolveCanonicalTags(QuestTag) : TArray<FGameplayTag>{ QuestTag };
+    const auto Targets = Event.AcceptedTargets.IsSet() ? *Event.AcceptedTargets : CaptureGiveTargets(QuestTag);
 
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("HandleGiveQuestEvent: '%s' - clearing PendingGiver, activating %d placement(s) (CustomData %s, Instigator %s)"),
         *QuestTag.ToString(),
-        CanonicalTags.Num(),
+        Targets.Num(),
         Event.Params.CustomData.IsValid() ? TEXT("populated") : TEXT("empty"),
         Event.Params.Instigator.IsValid() ? *Event.Params.Instigator->GetName() : TEXT("null"));
 
-    const auto Targets = CaptureActivationTargets(CanonicalTags);
     for (const auto& [CanonicalTag, Run] : Targets)
     {
         if (!IsCurrentRun(Run)) continue;

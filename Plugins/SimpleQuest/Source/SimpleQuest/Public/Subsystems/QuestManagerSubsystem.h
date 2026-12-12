@@ -51,6 +51,7 @@ enum class EQuestActivationProvenance : uint8;
 enum class EQuestStateLeaf : uint8;
 
 class UQuestlineGraph;
+class UQuestGiverComponent;
 class UQuestNodeBase;
 class UQuestStateSubsystem;
 class UQuestStep;
@@ -443,6 +444,8 @@ protected:
 	virtual void ResetQuestState();
 
 private:
+	friend class UQuestGiverComponent;
+
 	void LoadCompiledDisplayIni() const;
 	
 	/**
@@ -581,6 +584,8 @@ private:
 	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
 	FQuestRunToken CaptureRun(UQuestlineGraph* Root) const;
 	TArray<TPair<FGameplayTag, FQuestRunToken>> CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags) const;
+	TArray<TPair<FGameplayTag, FQuestRunToken>> CaptureGiveTargets(FGameplayTag QuestTag) const;
+	bool HasCurrentActivationTarget(const TArray<TPair<FGameplayTag, FQuestRunToken>>& Targets) const;
 	bool IsCurrentRun(const FQuestRunToken& Token) const;
 	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
 

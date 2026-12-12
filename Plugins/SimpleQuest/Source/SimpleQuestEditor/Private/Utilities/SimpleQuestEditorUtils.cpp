@@ -754,11 +754,20 @@ struct FQuestTagRedirectTransaction
 
 namespace
 {
+	struct FRestoredTagLoad
+	{
+		TSharedRef<FQuestTagRedirectTransaction> Transaction;
+		TMap<FName, FName> PreviousBySource;
+
+		bool Owns(UObject& Asset, UObject& Value) const
+		{
+			return Transaction->ResidentAssets.Contains(&Asset) || Transaction->NativeReferences.Contains(&Value);
+		}
+	};
+
 	TArray<TPair<TSharedRef<FDeferredTagReferenceChange>, bool>> RestoredTagReferences;
-	TMap<FName, FName> TagLoadsBeforeUndo;
+	TArray<FRestoredTagLoad> RestoredTagLoads;
 	TArray<TWeakPtr<FQuestTagRedirectTransaction>> TagRedirectHistory;
-	TMap<FName, TSharedPtr<FTagReferencePackageRevision>> RestoredPackageRevisions;
-	TSet<TWeakObjectPtr<UObject>> TransactionOwnedConsumers;
 	FQuestTagRedirectTransaction* CapturingTagReferenceUndo = nullptr;
 
 	void RecordNativeTagReferenceUndo(UObject& Object)
@@ -881,6 +890,31 @@ namespace
 		return UGameplayTagsManager::Get().ImportSingleGameplayTag(Loaded, SavedTag) ? Loaded.GetTagName() : SavedTag;
 	}
 
+	struct FTagLoadReplay
+	{
+		const TArray<FRestoredTagLoad>& Commands;
+		TMap<FName, FName> CurrentBySource;
+
+		FTagLoadChanges ForConsumer(UObject& Asset, UObject& Value) const
+		{
+			FTagLoadChanges Result;
+			for (const auto& [Source, Current] : CurrentBySource)
+			{
+				// A later native record supersedes earlier projections of the same source. An unrelated record
+				// on the same object must not suppress work from another command in this Undo.
+				for (int32 Index = Commands.Num() - 1; Index >= 0; --Index)
+				{
+					const FRestoredTagLoad& Command = Commands[Index];
+					const FName* Previous = Command.PreviousBySource.Find(Source);
+					if (!Previous) continue;
+					if (Command.Owns(Asset, Value)) break;
+					if (*Previous != Current) Result.PreviousByCurrent.FindOrAdd(Current).Add(*Previous);
+				}
+			}
+			return Result;
+		}
+	};
+
 	UObject* GetTagAssetData(UObject* Asset)
 	{
 		if (const auto* Blueprint = Cast<UBlueprint>(Asset))
@@ -914,7 +948,7 @@ namespace
 		}
 	}
 
-	bool ReconcileBlueprintObserverTags(const UBlueprint& Live, const UBlueprint& Saved, const FTagLoadChanges& Changes)
+	bool ReconcileBlueprintObserverTags(UBlueprint& Live, const UBlueprint& Saved, const FTagLoadReplay& Replay)
 	{
 		const auto CollectObservers = [](const UBlueprint& Blueprint)
 		{
@@ -938,6 +972,7 @@ namespace
 		{
 			if (const auto* Original = SavedObservers.FindRef(Path))
 			{
+				const FTagLoadChanges Changes = Replay.ForConsumer(Live, *Observer);
 				bChanged |= Changes.ReconcileObserverMap(*Observer, *Original, TEXT("ObservedFacts"));
 				bChanged |= Changes.ReconcileObserverMap(*Observer, *Original, TEXT("ObservedTags"));
 			}
@@ -947,19 +982,27 @@ namespace
 
 	void ReconcileTagLoads()
 	{
-		const auto Before = MoveTemp(TagLoadsBeforeUndo);
-		const auto Revisions = MoveTemp(RestoredPackageRevisions);
-		const auto NativeConsumers = MoveTemp(TransactionOwnedConsumers);
-		FTagLoadChanges Changes;
+		const auto Commands = MoveTemp(RestoredTagLoads);
+		FTagLoadReplay Replay{Commands};
+		TMap<FName, TSharedPtr<FTagReferencePackageRevision>> Revisions;
 		TSet<FName> PackageNames;
-		for (const auto& [SavedTag, Previous] : Before)
+		for (const FRestoredTagLoad& Command : Commands)
 		{
-			const FName Current = GetLoadedTagName(SavedTag);
-			if (Previous == Current) continue;
-			Changes.PreviousByCurrent.FindOrAdd(Current).Add(Previous);
-			AppendTagReferencingPackages(SavedTag, PackageNames);
+			for (const auto& Entry : Command.PreviousBySource)
+			{
+				if (Replay.CurrentBySource.Contains(Entry.Key)) continue;
+				Replay.CurrentBySource.Add(Entry.Key, GetLoadedTagName(Entry.Key));
+				AppendTagReferencingPackages(Entry.Key, PackageNames);
+			}
+			for (const auto& [PackageName, Revision] : Command.Transaction->PackageRevisions)
+			{
+				if (!Revision->bSaveSucceeded) continue;
+				// Keep the earliest preserved revision. UE traverses command records in reverse on Undo.
+				if (Command.Transaction->bApplied) Revisions.FindOrAdd(PackageName, Revision);
+				else Revisions.Add(PackageName, Revision);
+			}
 		}
-		if (Changes.PreviousByCurrent.IsEmpty()) return;
+		if (Replay.CurrentBySource.IsEmpty()) return;
 		for (const auto& Entry : Revisions) PackageNames.Add(Entry.Key);
 		for (FName PackageName : PackageNames)
 		{
@@ -984,16 +1027,18 @@ namespace
 			GetObjectsWithOuter(Package, Objects);
 			for (UObject* Asset : Objects)
 			{
-				if (Asset->GetOuter() != Package || !Asset->IsAsset() || NativeConsumers.Contains(Asset)) continue;
+				if (Asset->GetOuter() != Package || !Asset->IsAsset()) continue;
 				UObject* SavedAsset = FindObjectFast<UObject>(Snapshot, Asset->GetFName());
 				if (auto* LiveBlueprint = Cast<UBlueprint>(Asset))
 				{
 					if (const auto* SavedBlueprint = Cast<UBlueprint>(SavedAsset))
-						bChanged |= ReconcileBlueprintObserverTags(*LiveBlueprint, *SavedBlueprint, Changes);
+						bChanged |= ReconcileBlueprintObserverTags(*LiveBlueprint, *SavedBlueprint, Replay);
 				}
 				UObject* Live = GetTagAssetData(Asset);
 				UObject* Saved = GetTagAssetData(SavedAsset);
-				if (!Live || !Saved || NativeConsumers.Contains(Live)) continue;
+				if (!Live || !Saved) continue;
+				const FTagLoadChanges Changes = Replay.ForConsumer(*Asset, *Live);
+				if (Changes.PreviousByCurrent.IsEmpty()) continue;
 				if (Changes.Reconcile(*Live->GetClass(), Live, *Saved->GetClass(), Saved))
 				{
 					bChanged = true;
@@ -1206,16 +1251,16 @@ namespace
 			// is temporarily read-only. The next publication retries the same compare-and-write on disk.
 			if (!Restored.IsEmpty())
 			{
-				TransactionOwnedConsumers.Append(Changes->NativeReferences);
-				TransactionOwnedConsumers.Append(Changes->ResidentAssets);
+				TMap<FName, FName> Before;
 				// A predecessor can resolve differently even when only its successor's INI line changed.
 				for (const auto& Redirect : GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects)
-					TagLoadsBeforeUndo.FindOrAdd(Redirect.OldTagName, GetLoadedTagName(Redirect.OldTagName));
-				for (const auto& Entry : Restored) TagLoadsBeforeUndo.FindOrAdd(Entry.Key, GetLoadedTagName(Entry.Key));
-				for (const auto& [PackageName, Revision] : Changes->PackageRevisions)
-					if (Revision->bSaveSucceeded) RestoredPackageRevisions.FindOrAdd(PackageName, Revision);
+					Before.FindOrAdd(Redirect.OldTagName, GetLoadedTagName(Redirect.OldTagName));
+				for (const auto& Entry : Restored) Before.FindOrAdd(Entry.Key, GetLoadedTagName(Entry.Key));
+				FTagRedirectConfig::RefreshSettings(Restored);
+				for (auto It = Before.CreateIterator(); It; ++It)
+					if (It.Value() == GetLoadedTagName(It.Key())) It.RemoveCurrent();
+				if (!Before.IsEmpty()) RestoredTagLoads.Add({Changes, MoveTemp(Before)});
 			}
-			FTagRedirectConfig::RefreshSettings(Restored);
 			// Retried writes have their own native object records. Replay only those records, in the same order as
 			// the publication on Redo and in reverse on Undo. In particular, a genuine destination is not a source.
 			for (int32 Index = 0; Index < Changes->LateEdits.Num(); ++Index)

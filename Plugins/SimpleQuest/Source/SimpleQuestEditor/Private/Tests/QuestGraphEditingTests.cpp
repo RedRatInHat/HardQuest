@@ -474,11 +474,13 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 		UEdGraphNode* Source = Output->GetOwningNode();
 		const FVector2f OriginalPosition(Source->NodePosX, Source->NodePosY);
 		const FVector2f MovedPosition = OriginalPosition + FVector2f(64, 32);
+		const auto MoveNode = [&]
 		{
-			const FScopedTransaction Move(INVTEXT("Move a graph node before disconnecting its wire"));
+			const FScopedTransaction Move(INVTEXT("Move a graph node"));
 			SGraphNode::FNodeSet MovedNodes;
 			Node->MoveTo(MovedPosition, MovedNodes);
-		}
+		};
+		MoveNode();
 		const auto At = [Source](const FVector2f& Position)
 		{
 			return Source->NodePosX == Position.X && Source->NodePosY == Position.Y;
@@ -499,6 +501,18 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 			&& Disconnected() && At(MovedPosition) && Graph->Nodes.Num() == Before);
 		if (!TestTrue(TEXT("Restore the original wire and position for reroute"), GEditor->UndoTransaction()
 			&& GEditor->UndoTransaction() && Connected() && At(OriginalPosition))) return;
+		{
+			const FScopedTransaction Group(INVTEXT("Move the node and disconnect it as one edit"));
+			MoveNode();
+			Graph->GetSchema()->BreakSinglePinLink(Output, Input);
+		}
+		TestTrue(TEXT("The grouped edit moves the node and detaches both ends"), At(MovedPosition) && Disconnected());
+		TestTrue(TEXT("One native Undo restores the entire grouped edit"), GEditor->UndoTransaction() && At(OriginalPosition)
+			&& Connected() && Graph->Nodes.Num() == Before);
+		TestTrue(TEXT("One native Redo repeats the entire grouped edit"), GEditor->RedoTransaction() && At(MovedPosition)
+			&& Disconnected() && Graph->Nodes.Num() == Before);
+		if (!TestTrue(TEXT("Restore the original node and wire after the grouped edit"), GEditor->UndoTransaction()
+			&& At(OriginalPosition) && Connected())) return;
 		Graph->GetSchema()->OnPinConnectionDoubleCicked(Output, Input, Where);
 		const auto ViaReroute = [&]
 		{

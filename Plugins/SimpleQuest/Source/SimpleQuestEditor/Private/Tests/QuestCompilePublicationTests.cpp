@@ -2887,6 +2887,102 @@ bool FQuestGiveKeepsItsSession::RunTest(const FString& Scenario)
 	return !HasAnyErrors();
 }
 
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestGiveAllKeepsItsSession, "SimpleQuest.Runtime.GiveAllKeepsItsSession",
+	QuestCompilePublicationTests::Flags)
+void FQuestGiveAllKeepsItsSession::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("AuthoredOrder"), TEXT("ResetAndRestart"), TEXT("RestartOneRoot")};
+}
+
+bool FQuestGiveAllKeepsItsSession::RunTest(const FString& Scenario)
+{
+	using namespace QuestCompilePublicationTests;
+	const bool bReset = Scenario == TEXT("ResetAndRestart");
+	const bool bRestartRoot = Scenario == TEXT("RestartOneRoot");
+	QuestTestFixtures::FCompileFixture Main(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture Other(*(TEXT("/Temp/") + UniqueName()));
+	Main.Graph->SetQuestlineID(UniqueName());
+	TArray<UQuestlineNode_Step*> Steps;
+	Main.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
+	if (Steps.Num() != 2 || !StartFirst(*Main.Graph)
+		|| !Wire(EntryOf(*Main.Graph->QuestlineEdGraph), TEXT("Entered"), Steps[1], TEXT("Activate"))) return false;
+	SetReplay(*Main.Graph, true);
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Main.Graph)) return false;
+	const FGameplayTag First = StepTag(*Main.Graph, TEXT("First"));
+	const FGameplayTag Second = StepTag(*Main.Graph, TEXT("Second"));
+	FGameplayTag Independent;
+	if (bRestartRoot)
+	{
+		Other.Graph->SetQuestlineID(UniqueName());
+		if (!StartFirst(*Other.Graph) || !Compiler.Compile(Other.Graph)) return false;
+		Independent = StepTag(*Other.Graph, TEXT("First"));
+	}
+
+	const FQuestWorld Game;
+	AActor* Owner = Game.World ? Game.World->SpawnActor<AActor>() : nullptr;
+	if (!TestNotNull(TEXT("An NPC exists in the quest world"), Owner)) return false;
+	auto* Giver = NewObject<UQuestGiverComponent>(Owner);
+	FGameplayTagContainer Offered;
+	Offered.AddTag(First);
+	Offered.AddTag(Second);
+	if (bRestartRoot) Offered.AddTag(Independent);
+	Giver->AddTagsToGive(Offered);
+	Owner->AddInstanceComponent(Giver);
+	Giver->RegisterComponent();
+	if (!Giver->HasBeenInitialized()) static_cast<UActorComponent*>(Giver)->InitializeComponent();
+	if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
+	Game.World->GetTimerManager().Tick(0.01f);
+	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Main.Graph);
+	if (bRestartRoot) USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Other.Graph);
+	for (FGameplayTag Tag : Offered)
+	{
+		if (!TestTrue(TEXT("The registered NPC offers every quest before interaction"), Giver->GetEnabledQuests().HasTagExact(Tag))) return false;
+	}
+
+	const TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+	Giver->OnQuestGiven.AddDynamic(Observer.Get(), &UQuestEditingStartObserver::OnQuestGiven);
+	Observer->FirstStart = [&]
+	{
+		if (bReset) USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+		else if (bRestartRoot) USimpleQuestBlueprintLibrary::EndQuestlineRun(Game.World, Main.Graph);
+		if (bReset || bRestartRoot) USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Main.Graph);
+	};
+	Giver->GiveAllQuests();
+	TArray<FGameplayTag> ExpectedGives{First};
+	if (bRestartRoot) ExpectedGives.Add(Independent);
+	else if (!bReset) ExpectedGives.Add(Second);
+	TArray<FGameplayTag> Given;
+	for (const auto& [Tag, Instigator] : Observer->QuestGives)
+	{
+		Given.Add(Tag);
+		TestTrue(TEXT("The public callback still knows which NPC gave each quest"), Instigator.Get() == Owner);
+	}
+	TestTrue(TEXT("The NPC delivers the accepted quests once in authored order"), Given == ExpectedGives);
+
+	FSimpleQuestSaveSnapshot Snapshot;
+	if (!TestEqual(TEXT("Capture is available after the interaction returns"),
+		USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Snapshot), EQuestSnapshotCaptureResult::Captured)) return false;
+	const auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	for (FGameplayTag Tag : Offered)
+	{
+		if (bRestartRoot && Tag == First) continue;
+		const bool bLive = !bReset && (Tag == Independent || !bRestartRoot);
+		const UQuestObjective* Objective = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Game.World, Tag);
+		TestEqual(TEXT("Only an accepted current quest owns the exact objective"), Objective && Objective->GetOwningStepTag() == Tag, bLive);
+		TestEqual(TEXT("A stale give does not record an Entry in the replacement run"), State->GetEntryCount(Tag), bLive ? 1 : 0);
+		TestEqual(TEXT("The NPC still offers a quest which the old interaction did not consume"),
+			Giver->GetEnabledQuests().HasTagExact(Tag), !bLive);
+		for (const EQuestStateLeaf Leaf : {EQuestStateLeaf::PendingGiver, EQuestStateLeaf::Live, EQuestStateLeaf::Started})
+		{
+			const FGameplayTag Fact = FQuestTagComposer::ResolveStateFactTag(Tag, Leaf);
+			const bool bExpectedFact = Leaf == EQuestStateLeaf::PendingGiver ? !bLive : bLive;
+			TestEqual(TEXT("Captured state reflects just the accepted interaction"), Snapshot.WorldFacts.FindRef(Fact), bExpectedFact ? 1 : 0);
+		}
+	}
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestCrossAssetFactFollowsRename, "SimpleQuest.Runtime.CrossAssetFactFollowsRename",
 	QuestCompilePublicationTests::Flags)
 void FQuestCrossAssetFactFollowsRename::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const

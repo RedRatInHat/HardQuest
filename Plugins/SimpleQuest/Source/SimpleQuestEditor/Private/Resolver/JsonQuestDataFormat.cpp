@@ -168,15 +168,13 @@ namespace
 			Obj->TryGetStringField(TEXT("key"), Key);
 
 			V.Kind = EQuestDataValueKind::Text;
-			FString Buffer;
-			if (!Ns.IsEmpty() || !Key.IsEmpty())
+			if (Ns.IsEmpty() && Key.IsEmpty())
 			{
-				Buffer = FString::Printf(TEXT("NSLOCTEXT(\"%s\", \"%s\", \"%s\")"), *Ns, *Key, *Src.ReplaceCharWithEscapedChar());
+				V.Text = FText::FromString(Src);
+				return V;
 			}
-			else
-			{
-				Buffer = FString::Printf(TEXT("\"%s\""), *Src.ReplaceCharWithEscapedChar());
-			}
+			const FString Buffer = FString::Printf(TEXT("NSLOCTEXT(\"%s\", \"%s\", \"%s\")"), *Ns, *Key,
+				*Src.ReplaceCharWithEscapedChar());
 			const TCHAR* BufPtr = *Buffer;
 			FText Parsed;
 			if (FTextStringHelper::ReadFromBuffer(BufPtr, Parsed))

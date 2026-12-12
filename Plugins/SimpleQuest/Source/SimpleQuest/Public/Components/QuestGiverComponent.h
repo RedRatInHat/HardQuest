@@ -14,6 +14,7 @@
 
 
 struct FQuestEndedEvent;
+struct FQuestGivenEvent;
 struct FQuestGiverRegisteredEvent;
 struct FQuestDeactivatedEvent;
 struct FQuestEnabledEvent;
@@ -195,10 +196,8 @@ public:
 	void GiveQuest(const FGameplayTag& QuestTag, const FQuestObjectiveActivationParams& Context = FQuestObjectiveActivationParams());
 
 	/**
-	 * Give every currently-enabled quest in QuestTagsToGive. Iterates in authored order and
-	 * calls GiveQuest on each. The same Context applies to all. Useful for "interact with NPC,
-	 * give everything available" interaction patterns where designer doesn't want to pick
-	 * individually.
+	 * Give enabled quests in authored order with the same Context. The interaction accepts
+	 * the current quest placements. A replacement run requires a new interaction.
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AutoCreateRefTerm = "Context"))
 	void GiveAllQuests(const FQuestObjectiveActivationParams& Context = FQuestObjectiveActivationParams());
@@ -327,6 +326,7 @@ private:
 	void OnQuestDeactivatedEventReceived (FGameplayTag Channel, const FQuestDeactivatedEvent& Event);
 	void OnQuestGiveBlockedEventReceived (FGameplayTag Channel, const FQuestGiveBlockedEvent& Event);
 
+	void SubmitGiveRequest(FQuestGivenEvent Event);
 	void RegisterQuestGiver();
 	
 	/**

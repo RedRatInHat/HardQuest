@@ -4,6 +4,7 @@
 
 #include "Components/QuestGiverComponent.h"
 
+#include "Engine/GameInstance.h"
 #include "SimpleQuestLog.h"
 #include "Events/QuestActivatedEvent.h"
 #include "Events/QuestDeactivatedEvent.h"
@@ -16,6 +17,7 @@
 #include "Events/QuestStartedEvent.h"
 #include "GameplayTagsManager.h"
 #include "Quests/Types/QuestObjectiveActivationParams.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "Subsystems/SignalSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
 #include "UObject/AssetRegistryTagsContext.h"
@@ -284,6 +286,12 @@ void UQuestGiverComponent::OnQuestGiveBlockedEventReceived(FGameplayTag Channel,
 
 void UQuestGiverComponent::GiveQuest(const FGameplayTag& QuestTag, const FQuestObjectiveActivationParams& Context)
 {
+	SubmitGiveRequest(FQuestGivenEvent(QuestTag, Context));
+}
+
+void UQuestGiverComponent::SubmitGiveRequest(FQuestGivenEvent Event)
+{
+	const FGameplayTag QuestTag = Event.GetQuestTag();
 	if (!FQuestTagComposer::IsTagRegisteredInRuntime(QuestTag))
 	{
 		UE_LOG(LogSimpleQuestSubscription, Warning,
@@ -308,7 +316,7 @@ void UQuestGiverComponent::GiveQuest(const FGameplayTag& QuestTag, const FQuestO
 
 	// Default the Instigator to this giver's owner if the caller didn't set one. Objectives commonly
 	// need a "who activated me" reference; cheap default saves designers from remembering to set it.
-	FQuestObjectiveActivationParams OutgoingContext = Context;
+	FQuestObjectiveActivationParams& OutgoingContext = Event.Params;
 	if (!OutgoingContext.Instigator.IsValid())
 	{
 		OutgoingContext.Instigator = GetOwner();
@@ -318,7 +326,7 @@ void UQuestGiverComponent::GiveQuest(const FGameplayTag& QuestTag, const FQuestO
 		OutgoingContext.OriginChain.Add(OutgoingContext.OriginTag);
 	}
 
-	SignalSubsystem->PublishMessage(Tag_Channel_QuestGiven, FQuestGivenEvent(QuestTag, OutgoingContext));
+	SignalSubsystem->PublishMessage(Tag_Channel_QuestGiven, Event);
 }
 
 void UQuestGiverComponent::GiveAllQuests(const FQuestObjectiveActivationParams& Context)
@@ -330,14 +338,26 @@ void UQuestGiverComponent::GiveAllQuests(const FQuestObjectiveActivationParams& 
 		return;
 	}
 
-	// Iterate QuestTagsToGive in authored order; give those that are currently enabled. Authoring
-	// order gives designers control over the order of give calls (alphabetical / numeric /
-	// by-importance - whatever they author).
-	for (const FGameplayTag& QuestTag : QuestTagsToGive)
+	const UGameInstance* Game = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+	const auto* Manager = Game ? Game->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+	if (!Manager) return;
+	TArray<FQuestGivenEvent> Requests;
+	for (FGameplayTag QuestTag : QuestTagsToGive)
 	{
-		if (EnabledQuestTags.HasTag(QuestTag))
+		auto Targets = Manager->CaptureGiveTargets(QuestTag);
+		if (Targets.IsEmpty()) continue;
+		auto& Request = Requests.Emplace_GetRef(QuestTag, Context);
+		Request.AcceptedTargets.Emplace(MoveTemp(Targets));
+	}
+
+	// Earlier callbacks can change eligibility. Only deliver to placements that still belong to this interaction.
+	for (auto& Request : Requests)
+	{
+		const FGameplayTag QuestTag = Request.GetQuestTag();
+		if (QuestTagsToGive.HasTagExact(QuestTag) && EnabledQuestTags.HasTag(QuestTag)
+			&& Manager->HasCurrentActivationTarget(*Request.AcceptedTargets))
 		{
-			GiveQuest(QuestTag, Context);
+			SubmitGiveRequest(MoveTemp(Request));
 		}
 	}
 }

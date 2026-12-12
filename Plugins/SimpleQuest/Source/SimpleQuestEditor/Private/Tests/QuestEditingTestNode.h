@@ -50,6 +50,14 @@ public:
 	int32 Starts = 0;
 	TArray<FGameplayTag> AddedFacts;
 	TArray<FGameplayTag> RemovedFacts;
+	TArray<TPair<FGameplayTag, TWeakObjectPtr<AActor>>> QuestGives;
+
+	UFUNCTION()
+	void OnQuestGiven(FGameplayTag Tag, FQuestEventPayload Payload)
+	{
+		QuestGives.Emplace(Tag, Payload.Instigator);
+		RunOnce();
+	}
 
 	UFUNCTION()
 	void OnFactAdded(FGameplayTag Fact, bool bCatchUp) { AddedFacts.Add(Fact); }
