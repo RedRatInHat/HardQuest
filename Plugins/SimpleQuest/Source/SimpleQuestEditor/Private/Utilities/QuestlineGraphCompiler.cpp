@@ -1017,9 +1017,21 @@ bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
 	Pending->ListenerGroupTags = CompiledListenerGroupTags.Array();
 
 	RefuseOverlappingExitAttribution(Pending.Get());
-	if (bHasErrors || !PublishCompiledGraph(*InGraph, *Pending)) return false;
+	if (bHasErrors) return false;
+	DetectAndRecordTagRenames(Pending.Get(), OldTagsByGuid);
+	FString ObserverConflict;
+	if (FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(DetectedTagRenames, ObserverConflict))
+	{
+		DetectedTagRenames.Reset();
+		AddError(ObserverConflict);
+		return false;
+	}
+	if (!PublishCompiledGraph(*InGraph, *Pending))
+	{
+		DetectedTagRenames.Reset();
+		return false;
+	}
 
-	DetectAndRecordTagRenames(InGraph, OldTagsByGuid);
 	// Phase 1 of container lifecycle alignment - compute structural reachability data so the downstream
 	// lifecycle methods (SetQuestLive auto-propagation, path-aware giver gate, etc.) can branch on
 	// structural containment rather than re-deriving it at runtime.

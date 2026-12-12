@@ -148,7 +148,7 @@ public:
 
     /**
      * Plans what importing Files into Target WOULD change, without changing anything. The returned plan carries its
-     * entries, its warnings, and a fingerprint of the files it was built from.
+     * entries, warnings and fingerprints of the files and target it was built from.
      */
     virtual bool PlanInPlaceImport(const TMap<FString, FString>& Files,
         const FString& FormatName,
@@ -162,10 +162,9 @@ public:
      * Applies a previously planned import. PASS THE SAME FILES that produced the plan: they are re-read and
      * re-planned, because a plan is only honest about what will run if what runs is planned from the same data.
      *
-     * REFUSES on a fingerprint mismatch rather than applying. In-memory data has no source to re-read from, so the
-     * caller supplying it twice is the only thing making the second run match the first - this makes that checkable
-     * instead of assumed. Pass the plan you reviewed as ReviewedPlan to enable the check; a default-constructed plan
-     * skips it, which is available but is the caller choosing to apply unreviewed data.
+     * A reviewed plan is refused if the files, target or resulting changes have since changed. The caller may
+     * deliberately apply without a review by passing a default-constructed plan. bDeleteOrphans permits deletion
+     * of the orphaned nodes listed by planning.
      *
      * The caller owns the transaction. This deliberately does not open one, so an apply can join a larger undo step.
      */

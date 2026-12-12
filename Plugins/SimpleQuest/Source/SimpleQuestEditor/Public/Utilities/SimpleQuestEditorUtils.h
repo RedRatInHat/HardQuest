@@ -327,8 +327,9 @@ public:
 	static TSharedPtr<FQuestTagRedirectTransaction> RecordTagRedirectTransaction(UObject& Owner);
 	static bool TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded,
 		const TSharedPtr<FQuestTagRedirectTransaction>& Transaction = nullptr);
+	static bool FindObserverTagRenameConflict(const TMap<FName, FName>& Renames, FString& OutError);
 	static int32 ApplyPublishedTagRenames(const TMap<FName, FName>& Renames,
-		const TSharedPtr<FQuestTagRedirectTransaction>& DeferredOwner);
+		const TSharedPtr<FQuestTagRedirectTransaction>& Owner, bool bDeferred);
 	static void PreserveTagReferenceRevision(UObject* Asset, class FObjectPreSaveContext Context);
 	static void ConfirmTagReferenceRevisionSaved(FName PackageName);
 	static void ApplyRestoredTagReferences();

@@ -624,8 +624,19 @@ private:
 	 * double-bumps under cascade convergence - they don't need per-perspective awareness because canonical
 	 * is the source-of-truth for "is this state already set".
 	 */
-	void AddStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf);
+	bool AddStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf);
 	void RemoveStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf);
+	TArray<FGameplayTag> GetStateFactsAcrossPerspectives(FGameplayTag CanonicalTag, EQuestStateLeaf Leaf) const;
+
+	// Only synchronous publications need an ownership receipt. A settled lifecycle owns all of its perspectives.
+	struct FStateFactPublication
+	{
+		TArray<FGameplayTag> Facts;
+		uint64 Session = 0;
+		int32 NumWritten = 0;
+		bool bCancelled = false;
+	};
+	TMap<TPair<FGameplayTag, EQuestStateLeaf>, FStateFactPublication*> PublishingStateFacts;
 	
 	/**
 	 * Sets the append-only Started anchor for a node the first time it goes Live. Unlike the transient Live fact

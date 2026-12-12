@@ -592,89 +592,93 @@ FGameplayTag UQuestManagerSubsystem::ResolveSingleCanonicalForMutation(FGameplay
     return FGameplayTag();
 }
 
-void UQuestManagerSubsystem::AddStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf)
+TArray<FGameplayTag> UQuestManagerSubsystem::GetStateFactsAcrossPerspectives(FGameplayTag CanonicalTag, EQuestStateLeaf Leaf) const
 {
-    if (!WorldState || !InputTag.IsValid()) return;
-
-    const FGameplayTag CanonicalTag = ResolveToCanonicalTag(InputTag);
-    if (!CanonicalTag.IsValid()) return;
-    UQuestNodeBase* const Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName());
-    // Started and Completed are history. Other facts belong to the run which is publishing them.
-    const bool bRunScoped = Leaf != EQuestStateLeaf::Started && Leaf != EQuestStateLeaf::Completed;
-    UQuestlineGraph* const Root = bRunScoped
-        ? (Instance ? GetRunRoot(*Instance) : LiveGraphsByIdentity.FindRef(CanonicalTag).Get()) : nullptr;
-    const FQuestRunToken Run = CaptureRun(Root);
-
-    const FGameplayTag CanonicalFact = FQuestTagComposer::ResolveStateFactTag(CanonicalTag, Leaf);
-    if (CanonicalFact.IsValid()) WorldState->AddFact(CanonicalFact);
-    if (!IsCurrentRun(Run)) return;
-
-    if (Instance)
+    TArray<FGameplayTag> Facts;
+    const auto AppendFact = [&Facts, Leaf](FGameplayTag Tag)
+    {
+        if (const FGameplayTag Fact = FQuestTagComposer::ResolveStateFactTag(Tag, Leaf); Fact.IsValid()) Facts.AddUnique(Fact);
+    };
+    AppendFact(CanonicalTag);
+    if (const UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName()))
     {
         for (const FGameplayTag& AliasTag : Instance->GetAssetScopedAliasTags())
         {
-            if (AliasTag.IsValid() && AliasTag != CanonicalTag)
-            {
-                const FGameplayTag AliasFact = FQuestTagComposer::ResolveStateFactTag(AliasTag, Leaf);
-                if (AliasFact.IsValid()) WorldState->AddFact(AliasFact);
-                if (!IsCurrentRun(Run)) return;
-            }
+            if (AliasTag.IsValid()) AppendFact(AliasTag);
         }
-
-        // A LinkedQuestline placement also speaks for the ASSET it placed. That identity is not in the node's alias
-        // set - aliases are minted for content INSIDE a linked asset, never for the placement sitting in the outer
-        // graph - so without this an embedded questline's identity receives no lifecycle state at all. Written here
-        // rather than derived so the COUNT stays meaningful: two placements of one route leave the identity at 2,
-        // matching what its inner Steps' aliases already read, and each release decrements it symmetrically.
-        // COMPLETED IS EXCLUDED: PublishGraphResolutions already writes it at the inner identity when the questline's
-        // own Exit resolves, which happens once per placement. Fanning it out here as well double-counts - a route
-        // placed twice read 4 instead of 2. The identity's Completed is a statement about the QUESTLINE resolving and
-        // belongs to the resolution path; the transient leaves below have no other writer at an identity.
-        const bool bLeafOwnedByGraphResolution = (Leaf == EQuestStateLeaf::Completed);
-        if (const FGameplayTag InnerIdentity = Instance->GetLinkedInnerIdentityTag();
-            InnerIdentity.IsValid() && !bLeafOwnedByGraphResolution)
+        // The placement represents its linked asset as well. The linked graph's Exit owns Completed at that identity.
+        if (const FGameplayTag Inner = Instance->GetLinkedInnerIdentityTag(); Inner.IsValid() && Leaf != EQuestStateLeaf::Completed)
         {
-            const FGameplayTag IdentityFact = FQuestTagComposer::ResolveStateFactTag(InnerIdentity, Leaf);
-            if (IdentityFact.IsValid()) WorldState->AddFact(IdentityFact);
+            AppendFact(Inner);
         }
     }
+    return Facts;
+}
+
+bool UQuestManagerSubsystem::AddStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf)
+{
+    if (!WorldState || !InputTag.IsValid()) return false;
+    const FGameplayTag CanonicalTag = ResolveToCanonicalTag(InputTag);
+    if (!CanonicalTag.IsValid()) return false;
+    const UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName());
+    // Started and Completed are durable history. All other facts are owned by this lifecycle.
+    const bool bRunScoped = Leaf != EQuestStateLeaf::Started && Leaf != EQuestStateLeaf::Completed;
+    const FQuestRunToken Run = CaptureRun(bRunScoped
+        ? (Instance ? GetRunRoot(*Instance) : LiveGraphsByIdentity.FindRef(CanonicalTag).Get()) : nullptr);
+    const TPair<FGameplayTag, EQuestStateLeaf> Key(CanonicalTag, Leaf);
+    FStateFactPublication Publication{GetStateFactsAcrossPerspectives(CanonicalTag, Leaf), Run.Session};
+    FStateFactPublication* Previous = nullptr;
+    if (bRunScoped)
+    {
+        Previous = PublishingStateFacts.FindRef(Key);
+        PublishingStateFacts.Add(Key, &Publication);
+    }
+    ON_SCOPE_EXIT
+    {
+        if (bRunScoped && PublishingStateFacts.FindRef(Key) == &Publication)
+        {
+            if (Previous && !Previous->bCancelled && Previous->Session == GetSessionGeneration())
+                PublishingStateFacts.Add(Key, Previous);
+            else PublishingStateFacts.Remove(Key);
+        }
+    };
+    for (FGameplayTag Fact : Publication.Facts)
+    {
+        // AddFact increments the count before it invokes user callbacks. A nested removal owns only this prefix.
+        ++Publication.NumWritten;
+        WorldState->AddFact(Fact);
+        if (Publication.bCancelled || !IsCurrentRun(Run)) return false;
+    }
+    return true;
 }
 
 void UQuestManagerSubsystem::RemoveStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf)
 {
     if (!WorldState || !InputTag.IsValid()) return;
     const uint64 Session = GetSessionGeneration();
-
     const FGameplayTag CanonicalTag = ResolveToCanonicalTag(InputTag);
     if (!CanonicalTag.IsValid()) return;
 
-    const FGameplayTag CanonicalFact = FQuestTagComposer::ResolveStateFactTag(CanonicalTag, Leaf);
-    if (CanonicalFact.IsValid()) WorldState->RemoveFact(CanonicalFact);
-    if (Session != GetSessionGeneration()) return;
-
-    if (UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName()))
+    const TPair<FGameplayTag, EQuestStateLeaf> Key(CanonicalTag, Leaf);
+    TArray<FGameplayTag> Facts;
+    if (FStateFactPublication* Publication = PublishingStateFacts.FindRef(Key); Publication && Publication->Session == Session)
     {
-        for (const FGameplayTag& AliasTag : Instance->GetAssetScopedAliasTags())
-        {
-            if (AliasTag.IsValid() && AliasTag != CanonicalTag)
-            {
-                const FGameplayTag AliasFact = FQuestTagComposer::ResolveStateFactTag(AliasTag, Leaf);
-                if (AliasFact.IsValid()) WorldState->RemoveFact(AliasFact);
-                if (Session != GetSessionGeneration()) return;
-            }
-        }
-
-        // Symmetric partner to the placement-identity write in AddStateFactAcrossPerspectives. Every add must have
-        // exactly one matching remove or the shared identity's count never returns to zero.
-        // Same exclusion as the add side, so the pairing stays exact. Completed is append-only and never reaches
-        // here in practice, but leaving it out keeps the two helpers symmetric by construction rather than by luck.
-        const bool bLeafOwnedByGraphResolution = (Leaf == EQuestStateLeaf::Completed);
-        if (const FGameplayTag InnerIdentity = Instance->GetLinkedInnerIdentityTag();
-            InnerIdentity.IsValid() && !bLeafOwnedByGraphResolution)
-        {
-            const FGameplayTag IdentityFact = FQuestTagComposer::ResolveStateFactTag(InnerIdentity, Leaf);
-            if (IdentityFact.IsValid()) WorldState->RemoveFact(IdentityFact);
-        }
+        if (Publication->bCancelled) return;
+        Publication->bCancelled = true;
+        Facts.Append(Publication->Facts.GetData(), Publication->NumWritten);
+    }
+    else
+    {
+        Facts = GetStateFactsAcrossPerspectives(CanonicalTag, Leaf);
+        // PendingGiver and Deactivated are also cleared as no-ops on normal activation paths. An absent owner's
+        // canonical fact cannot justify removing a shared fact contributed by another placement.
+        const FGameplayTag CanonicalFact = FQuestTagComposer::ResolveStateFactTag(CanonicalTag, Leaf);
+        if (!CanonicalFact.IsValid() || !WorldState->HasFact(CanonicalFact)) return;
+    }
+    for (FGameplayTag Fact : Facts)
+    {
+        WorldState->RemoveFact(Fact);
+        if (Session != GetSessionGeneration()) return;
     }
 }
 
@@ -3861,7 +3865,7 @@ void UQuestManagerSubsystem::HandleActivationRequest(FGameplayTag Channel, const
     // the diamond / Block guards on subsequent iterations and producing duplicate FQuestActivationFailedEvent
     // publishes - one per over-iteration. Deduplication by pointer collapses those into a single dispatch.
     TSet<UQuestNodeBase*> SeenInstances;
-    int32 SuccessfulDispatches = 0;
+    TArray<TPair<FGameplayTag, FQuestRunToken>> Targets;
     for (const FGameplayTag& CanonicalTag : CanonicalTags)
     {
         if (!CanonicalTag.IsValid()) continue;
@@ -3870,15 +3874,18 @@ void UQuestManagerSubsystem::HandleActivationRequest(FGameplayTag Channel, const
         if (!Instance) continue;
         if (SeenInstances.Contains(Instance)) continue;
         SeenInstances.Add(Instance);
-
+        Targets.Emplace(CanonicalTag, CaptureRun(GetRunRoot(*Instance)));
+    }
+    for (const auto& [Target, Run] : Targets)
+    {
+        if (!IsCurrentRun(Run)) continue;
         FQuestObjectiveRuntimeContext Context;
         Context.IncomingParams = Event.Params;
-        ActivateWithContext(CanonicalTag.GetTagName(), EQuestActivationProvenance::ExternalAPI, MoveTemp(Context),
+        ActivateWithContext(Target.GetTagName(), EQuestActivationProvenance::ExternalAPI, MoveTemp(Context),
             NAME_None, false, Event.bBypassPrerequisites);
-        ++SuccessfulDispatches;
     }
     
-    if (SuccessfulDispatches == 0 && QuestSignalSubsystem)
+    if (Targets.IsEmpty() && QuestSignalSubsystem)
     {
         UE_LOG(LogSimpleQuestActivation, Warning, TEXT("HandleActivationRequest: '%s' - no placements reached an activation (zero loaded instances among %d canonical(s))"),
             *QuestTag.ToString(), CanonicalTags.Num());
@@ -3902,6 +3909,8 @@ void UQuestManagerSubsystem::HandleBlockRequest(FGameplayTag Channel, const FQue
     // appears unblocked everywhere despite the request succeeding.
     const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag());
     if (!QuestTag.IsValid() || !WorldState) return;
+    const UQuestNodeBase* Node = LoadedNodeInstances.FindRef(QuestTag.GetTagName());
+    const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : LiveGraphsByIdentity.FindRef(QuestTag).Get());
 
     const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     // Block-side: idempotency guard at canonical perspective. Symmetric with the already-deactivated guard in
@@ -3914,22 +3923,21 @@ void UQuestManagerSubsystem::HandleBlockRequest(FGameplayTag Channel, const FQue
     }
     else
     {
-        AddStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Blocked);
+        if (!AddStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Blocked) || !IsCurrentRun(Run)) return;
         FQuestPublish::OnAllTagsForRequest(QuestSignalSubsystem, QuestTag, LoadedNodeInstances, FQuestBlockedEvent(QuestTag, Event.Source, Event.Context));
+        if (!IsCurrentRun(Run)) return;
 
         UE_LOG(LogSimpleQuestActivation, Log, TEXT("HandleBlockRequest: '%s' - Blocked fact added, FQuestBlockedEvent published (source=%s)"),
             *QuestTag.ToString(),
             Event.Source == EDeactivationSource::External ? TEXT("External") : TEXT("Internal"));
     }
 
-    // Deactivate-side: independent of block-idempotency outcome. Matches USetBlockedNode's "publish both events;
-    // each handler's own idempotency decides" pattern, giving graph-driven and event-driven paths parity.
-    // HandleDeactivateRequest applies its own already-deactivated guard, so a no-op block + no-op deactivate
-    // combination stays silent at both event layers.
+    // A live target can still be interrupted if it was already blocked. Both phases belong to the same run.
     if (Event.bAlsoDeactivate && QuestSignalSubsystem)
     {
-        QuestSignalSubsystem->PublishMessage(Tag_Channel_QuestDeactivateRequest,
-            FQuestDeactivateRequestEvent(QuestTag, Event.Source, Event.Context));
+        FQuestDeactivateRequestEvent Request(QuestTag, Event.Source, Event.Context);
+        Request.Run = Run;
+        QuestSignalSubsystem->PublishMessage(Tag_Channel_QuestDeactivateRequest, Request);
         UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("HandleBlockRequest: '%s' - bAlsoDeactivate=true → published DeactivateRequest"),
             *QuestTag.ToString());
     }
@@ -4464,6 +4472,7 @@ void UQuestManagerSubsystem::HandleGiverRegisteredEvent(FGameplayTag Channel, co
 
 void UQuestManagerSubsystem::HandleNodeDeactivationRequest(FGameplayTag Channel, const FQuestDeactivateRequestEvent& Event)
 {
+    if (!IsCurrentRun(Event.Run)) return;
     // Resolve input to canonical so SetQuestDeactivated's IsActiveLifecycle / fact-write paths target the
     // perspective state facts were actually written under. BP callers (DeactivateQuest helper) may pass any
     // perspective form; state lives at the canonical ContextualTag of the underlying instance.
@@ -4501,8 +4510,7 @@ void UQuestManagerSubsystem::SetQuestLive(FGameplayTag QuestTag)
     UQuestNodeBase* const Node = LoadedNodeInstances.FindRef(QuestTag.GetTagName());
     const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : nullptr);
     UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("SetQuestLive: '%s'"), *QuestTag.ToString());
-    AddStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Live);
-    if (!IsCurrentRun(Run)) return;
+    if (!AddStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Live) || !IsCurrentRun(Run)) return;
     MarkQuestStarted(QuestTag);
     if (!IsCurrentRun(Run)) return;
 

@@ -353,4 +353,5 @@ public:
 	void RemoveObservedTag(FGameplayTag QuestTag);
 	
 	const TMap<FGameplayTag, FObservedQuestEventSettings>& GetObservedTags() const { return ObservedTags; }
+	bool FindObservedTagRenameConflict(const TMap<FName, FName>& Renames, FName& First, FName& Second, FName& Target) const;
 };

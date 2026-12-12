@@ -44,6 +44,7 @@
 #include "UObject/LinkerInstancingContext.h"
 #include "UObject/ObjectSaveContext.h"
 #include "UObject/SavePackage.h"
+#include "UObject/UObjectIterator.h"
 #include "Objectives/QuestObjective.h"
 #include "Quests/QuestlineGraph.h"
 #include "Quests/QuestNodeBase.h"
@@ -589,6 +590,11 @@ namespace
 	}
 }
 
+namespace
+{
+	void RecordNativeTagReferenceUndo(UObject& Object);
+}
+
 int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(UObject* Object, const TMap<FName, FName>& Renames)
 {
 	if (!Object || Renames.Num() == 0) return 0;
@@ -598,7 +604,7 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(UObject* Object, cons
 	{
 		if (bRecorded) return;
 		bRecorded = true;
-		Object->Modify(false);
+		if (Object->Modify(false)) RecordNativeTagReferenceUndo(*Object);
 	};
 	int32 Swaps = ApplyTagRenamesToStructLayout(Object->GetClass(), Object, Renames, RecordObject);
 
@@ -736,6 +742,7 @@ struct FQuestTagRedirectTransaction
 	TMap<FName, FName> After;
 	TArray<TSharedRef<FDeferredTagReferenceChange>> LateEdits;
 	TMap<FName, TSharedPtr<FTagReferencePackageRevision>> PackageRevisions;
+	TSet<TWeakObjectPtr<UObject>> NativeReferences;
 	bool bApplied = true;
 };
 
@@ -745,6 +752,13 @@ namespace
 	TMap<FName, FName> TagLoadsBeforeUndo;
 	TArray<TWeakPtr<FQuestTagRedirectTransaction>> TagRedirectHistory;
 	TMap<FName, TSharedPtr<FTagReferencePackageRevision>> RestoredPackageRevisions;
+	TSet<TWeakObjectPtr<UObject>> RestoredNativeTagReferences;
+	FQuestTagRedirectTransaction* CapturingTagReferenceUndo = nullptr;
+
+	void RecordNativeTagReferenceUndo(UObject& Object)
+	{
+		if (CapturingTagReferenceUndo) CapturingTagReferenceUndo->NativeReferences.Add(&Object);
+	}
 
 	struct FTagLoadChanges
 	{
@@ -827,6 +841,7 @@ namespace
 	{
 		const auto Before = MoveTemp(TagLoadsBeforeUndo);
 		const auto Revisions = MoveTemp(RestoredPackageRevisions);
+		const auto NativeReferences = MoveTemp(RestoredNativeTagReferences);
 		FTagLoadChanges Changes;
 		TSet<FName> PackageNames;
 		auto& Registry = FAssetRegistryModule::GetRegistry();
@@ -870,7 +885,7 @@ namespace
 				if (!Asset->IsAsset()) return;
 				UObject* Live = GetTagAssetData(Asset);
 				UObject* Saved = GetTagAssetData(FindObjectFast<UObject>(Snapshot, Asset->GetFName()));
-				if (!Live || !Saved) return;
+				if (!Live || !Saved || NativeReferences.Contains(Live)) return;
 				if (Changes.Reconcile(*Live->GetClass(), Live, *Saved->GetClass(), Saved))
 				{
 					bChanged = true;
@@ -1083,6 +1098,7 @@ namespace
 			// is temporarily read-only. The next publication retries the same compare-and-write on disk.
 			if (!Restored.IsEmpty())
 			{
+				RestoredNativeTagReferences.Append(Changes->NativeReferences);
 				// A predecessor can resolve differently even when only its successor's INI line changed.
 				for (const auto& Redirect : GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects)
 					TagLoadsBeforeUndo.FindOrAdd(Redirect.OldTagName, GetLoadedTagName(Redirect.OldTagName));
@@ -1144,7 +1160,8 @@ void FSimpleQuestEditorUtilities::PreserveTagReferenceRevision(UObject* Asset, F
 	for (const auto& WeakChange : TagRedirectHistory)
 	{
 		const auto Change = WeakChange.Pin();
-		if (!Change || !Change->bApplied || Change->PackageRevisions.Contains(Package->GetFName())) continue;
+		if (!Change || !Change->bApplied || Change->NativeReferences.Contains(GetTagAssetData(Asset))
+			|| Change->PackageRevisions.Contains(Package->GetFName())) continue;
 		bool bUsesRedirect = false;
 		for (FName Tag : SerializedTags) bUsesRedirect |= Change->After.Contains(Tag);
 		if (!bUsesRedirect) continue;
@@ -1226,12 +1243,87 @@ bool FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()
 	return true;
 }
 
+bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName, FName>& Renames, FString& OutError)
+{
+	if (Renames.IsEmpty()) return false;
+	const auto CheckObserver = [&Renames, &OutError](const UQuestObserverComponent& Observer, const FString& PackageName)
+	{
+		FName First, Second, Target;
+		if (!Observer.FindObservedTagRenameConflict(Renames, First, Second, Target)) return false;
+		OutError = FString::Printf(TEXT("Cannot publish this rename: ObservedTags in '%s' (%s) maps '%s' and '%s' to '%s'. Resolve the two subscriptions before compiling."),
+			*PackageName, *Observer.GetName(), *First.ToString(), *Second.ToString(), *Target.ToString());
+		return true;
+	};
+	for (TObjectIterator<UQuestObserverComponent> It; It; ++It)
+	{
+		const UPackage* Package = It->GetPackage();
+		if (Package->HasAnyPackageFlags(PKG_PlayInEditor | PKG_ForDiffing)) continue;
+		if (CheckObserver(**It, Package->GetName())) return true;
+	}
+
+	// A pair can collide on deserialization as well. Inspect only saved packages which reference both keys.
+	TMultiMap<FName, FName> LegacyNames;
+	for (const auto& Redirect : GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects)
+	{
+		const FName Current = GetLoadedTagName(Redirect.OldTagName);
+		if (!Current.IsNone() && Current != Redirect.OldTagName) LegacyNames.Add(Current, Redirect.OldTagName);
+	}
+	const auto ReadPackages = [&LegacyNames](FName TagName)
+	{
+		TArray<FName> TagSpellings{TagName};
+		LegacyNames.MultiFind(TagName, TagSpellings);
+		TSet<FName> Names;
+		for (FName Spelling : TagSpellings)
+		{
+			TArray<FAssetIdentifier> References;
+			FAssetRegistryModule::GetRegistry().GetReferencers(FAssetIdentifier(FGameplayTag::StaticStruct(), Spelling), References,
+				UE::AssetRegistry::EDependencyCategory::SearchableName);
+			for (const FAssetIdentifier& Asset : References) if (!Asset.PackageName.IsNone()) Names.Add(Asset.PackageName);
+		}
+		return Names;
+	};
+	TSet<FName> Packages;
+	for (const auto& [Old, New] : Renames) Packages.Append(ReadPackages(Old).Intersect(ReadPackages(New)));
+	for (FName Name : Packages)
+	{
+		const FString SourceName = Name.ToString();
+		if (const UPackage* Loaded = FindPackage(nullptr, *SourceName); Loaded && Loaded->IsFullyLoaded()) continue;
+		FPackagePath RequestedPath, Source;
+		if (!FPackagePath::TryFromPackageName(Name, RequestedPath) || !FPackageName::DoesPackageExist(RequestedPath, &Source)) continue;
+		UPackage* Inspection = CreatePackage(*(TEXT("/Temp/SimpleQuestObserverRename_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+		Inspection->SetPackageFlags(PKG_ForDiffing);
+		FLinkerInstancingContext Context;
+		Context.AddPackageMapping(Name, Inspection->GetFName());
+		Inspection = LoadPackage(Inspection, Source, LOAD_DisableCompileOnLoad, nullptr, &Context);
+		if (!Inspection)
+		{
+			OutError = FString::Printf(TEXT("Cannot check ObservedTags in '%s' before publishing this rename: the saved package could not be read."), *SourceName);
+			return true;
+		}
+		bool bConflict = false;
+		ForEachObjectWithOuter(Inspection, [&](UObject* Object)
+		{
+			if (const auto* Observer = Cast<UQuestObserverComponent>(Object); Observer && !bConflict)
+				bConflict = CheckObserver(*Observer, SourceName);
+		}, true);
+		ResetLoaders(Inspection);
+		if (bConflict) return true;
+	}
+	return false;
+}
+
 bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName, FName>& Renames, int32& OutAdded,
 	const TSharedPtr<FQuestTagRedirectTransaction>& Transaction)
 {
 	OutAdded = 0;
 	if (Renames.IsEmpty()) return true;
 	if (!FlushPendingTagRedirectUndo()) return false;
+	FString Conflict;
+	if (FindObserverTagRenameConflict(Renames, Conflict))
+	{
+		UE_LOG(LogSimpleQuestCompiler, Error, TEXT("%s"), *Conflict);
+		return false;
+	}
 
 	FTagRedirectConfig Config;
 	if (!Config.Read()) return false;
@@ -1418,8 +1510,9 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 }
 
 int32 FSimpleQuestEditorUtilities::ApplyPublishedTagRenames(const TMap<FName, FName>& Renames,
-	const TSharedPtr<FQuestTagRedirectTransaction>& DeferredOwner)
+	const TSharedPtr<FQuestTagRedirectTransaction>& Owner, bool bDeferred)
 {
+	const TGuardValue<FQuestTagRedirectTransaction*> CaptureReferences(CapturingTagReferenceUndo, Owner.Get());
 	const auto Apply = [&]
 	{
 		const int32 UpdatedActors = ApplyTagRenamesToLoadedWorlds(Renames);
@@ -1427,7 +1520,7 @@ int32 FSimpleQuestEditorUtilities::ApplyPublishedTagRenames(const TMap<FName, FN
 		ApplyTagRenamesToLoadedAssets(Renames);
 		return UpdatedActors;
 	};
-	if (!DeferredOwner) return Apply();
+	if (!bDeferred || !Owner) return Apply();
 
 	const auto Late = MakeShared<FDeferredTagReferenceChange>();
 	Late->Edit.BeginOperation();
@@ -1441,7 +1534,7 @@ int32 FSimpleQuestEditorUtilities::ApplyPublishedTagRenames(const TMap<FName, FN
 	if (Late->Edit.GetRecordCount() > 0)
 	{
 		for (const auto& Entry : Renames) Late->Sources.Add(Entry.Key);
-		DeferredOwner->LateEdits.Add(Late);
+		Owner->LateEdits.Add(Late);
 	}
 	return UpdatedActors;
 }

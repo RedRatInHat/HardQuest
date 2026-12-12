@@ -52,6 +52,7 @@ bool QuestImport_ValidateBundle(const UQuestImportMapping* Mapping,
 		}
 		QuestBundle_ApplyWireBindings(OutBundle, *Mapping, OutWarnings);
 	}
+	QuestBundle_NormalizeLegacyRewards(OutBundle);
 	ApplyQuestFlowConventions(OutBundle, OutWarnings);
 
 	FString ValidateError;

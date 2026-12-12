@@ -5,6 +5,7 @@
 
 #include "Rewards/QuestRewardBase.h"
 #include "Events/QuestRewardGrantedEvent.h"
+#include "Subsystems/QuestStateSubsystem.h"
 #include "Subsystems/SignalSubsystem.h"
 #include "SimpleQuestLog.h"
 
@@ -58,18 +59,25 @@ void UQuestRewardNode::GrantRewardSet(const TArray<TObjectPtr<UQuestRewardBase>>
 		UE_LOG(LogSimpleQuestActivation, Warning, TEXT("GrantRewardSet: no SignalSubsystem - %d reward(s) not published."), Rewards.Num());
 		return;
 	}
+	const UGameInstance* Instance = Signals->GetGameInstance();
+	const auto* State = Instance ? Instance->GetSubsystem<UQuestStateSubsystem>() : nullptr;
+	const uint64 Session = State ? State->GetSessionGeneration() : 0;
+	const auto IsCurrent = [State, Session] { return !State || State->GetSessionGeneration() == Session; };
 
 	for (UQuestRewardBase* Reward : Rewards)
 	{
+		if (!IsCurrent()) return;
 		if (!IsValid(Reward)) continue;
 
 		Reward->DispatchTryGrantReward(Incoming);
 		for (FQuestRewardContext& Grant : Reward->TakePendingGrants())
 		{
+			if (!IsCurrent()) return;
 			// Modifiers run BEFORE the validity check and before lineage is stamped. Before the check so one test
 			// covers both what the reward produced and what a modifier turned it into; before the stamp so provenance
 			// is written last and a modifier cannot corrupt it.
 			if (!Reward->ApplyModifiers(Grant, Incoming)) continue;
+			if (!IsCurrent()) return;
 
 			if (!Grant.RewardType.IsValid())
 			{

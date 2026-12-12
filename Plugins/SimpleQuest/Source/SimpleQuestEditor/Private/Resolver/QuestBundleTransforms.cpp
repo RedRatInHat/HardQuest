@@ -4,15 +4,68 @@
 #include "Resolver/QuestBundleTransforms.h"
 #include "Resolver/QuestRowRestore.h"
 #include "Resolver/QuestEdgeVerbs.h"
+#include "Resolver/QuestGraphExport.h"
 
 #include "Resolver/QuestDataBundle.h"
 #include "Resolver/QuestFlowConventions.h"
 #include "Resolver/QuestImportMapping.h"
 #include "Resolver/QuestMappingSource.h"
 #include "Resolver/QuestReflectionUtils.h"
+#include "Quests/QuestlineGraph.h"
 #include "SimpleQuestLog.h"
 #include "Utilities/SimpleQuestEditorUtils.h"
 
+void QuestBundle_NormalizeLegacyRewards(FQuestDataBundle& Bundle)
+{
+	const FQuestDataTable* Self = Bundle.TablesByType.Find(TEXT("questline_graph"));
+	if (!Self || Self->Rows.Num() != 1) return;
+	const FString Root = Self->Rows[0].Key;
+	const FString Prefix = Root + TEXT("/QuestlineRewards[");
+	TMap<FString, FString> UpgradedKeys;
+	TMap<FString, FString> OwnersByLegacyKey;
+	TSet<FString> Keys;
+	TSet<FString> Entries;
+	for (auto& [Stem, Table] : Bundle.TablesByType)
+	{
+		for (FQuestDataRow& Row : Table.Rows)
+		{
+			if (Row.Key.StartsWith(Prefix))
+			{
+				const int32 Close = Row.Key.Find(TEXT("]"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Prefix.Len());
+				if (Close != INDEX_NONE && FStringView(Row.Key).Mid(Close + 1).StartsWith(TEXT(".Rewards[")))
+				{
+					const FString Entry = Row.Key.Left(Close + 1);
+					const FString NewKey = Entry + TEXT("/") + Row.Key.Mid(Close + 2);
+					UpgradedKeys.Add(Row.Key, NewKey);
+					OwnersByLegacyKey.Add(Row.Key, Entry);
+					Entries.Add(Entry);
+					Row.Key = NewKey;
+				}
+			}
+			Keys.Add(Row.Key);
+		}
+	}
+	if (UpgradedKeys.IsEmpty()) return;
+	for (FQuestDataEdge& Edge : Bundle.Edges)
+	{
+		if (const FString* Entry = OwnersByLegacyKey.Find(Edge.To); Entry && Edge.From == Root && Edge.Type.StartsWith(TEXT("contains(")))
+		{
+			Edge.From = *Entry;
+			const FString& NewKey = UpgradedKeys.FindChecked(Edge.To);
+			Edge.Type = FString::Printf(TEXT("contains(%s)"), *NewKey.Mid(Entry->Len() + 1));
+		}
+		if (const FString* From = UpgradedKeys.Find(Edge.From)) Edge.From = *From;
+		if (const FString* To = UpgradedKeys.Find(Edge.To)) Edge.To = *To;
+	}
+	for (const FString& Entry : Entries)
+	{
+		if (Keys.Contains(Entry)) continue;
+		const FQuestRewardSet Default;
+		CollectQuestStructRow(FQuestRewardSet::StaticStruct(), &Default, Entry, {}, Bundle);
+		if (!Bundle.Edges.ContainsByPredicate([&](const FQuestDataEdge& Edge) { return Edge.From == Root && Edge.To == Entry; }))
+			Bundle.Edges.Add({Root, FString::Printf(TEXT("contains(%s)"), *Entry.Mid(Root.Len() + 1)), Entry});
+	}
+}
 
 bool QuestBundle_Validate(const FQuestDataBundle& Bundle,
                     TMap<FString, const FQuestDataRow*>& NodeRowsByKey,   // node/self key -> row (excludes child rows)

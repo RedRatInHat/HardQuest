@@ -232,41 +232,52 @@ void UQuestObserverComponent::BroadcastAnyQuestEvent(FGameplayTag QuestTag, FGam
 	OnAnyQuestEvent.Broadcast(Report);
 }
 
+bool UQuestObserverComponent::FindObservedTagRenameConflict(const TMap<FName, FName>& Renames, FName& First, FName& Second, FName& Target) const
+{
+	TMap<FName, FName> SourceByTarget;
+	for (const auto& Entry : ObservedTags)
+	{
+		const FName Source = Entry.Key.GetTagName();
+		const FName* Destination = Renames.Find(Source);
+		const FName Final = Destination ? *Destination : Source;
+		if (const FName* Prior = SourceByTarget.Find(Final))
+		{
+			First = *Prior;
+			Second = Source;
+			Target = Final;
+			return true;
+		}
+		SourceByTarget.Add(Final, Source);
+	}
+	return false;
+}
+
 int32 UQuestObserverComponent::ApplyTagRenames(const TMap<FName, FName>& Renames)
 {
-	// Chain FIRST - the base heals its own fact map, which this class knows nothing about. Skipping it would leave
-	// a renamed fact tag stranded on any component that watches both.
-	int32 Count = Super::ApplyTagRenames(Renames);
-
-	// Specialty handling for ObservedTags. This TMap has FGameplayTag KEYS, which the editor-side reflection sweep
-	// cannot address - TMap does not permit in-place key mutation, so the rewrite is remove-then-readd. Plain
-	// FGameplayTagContainer fields are handled by the reflection sweep in the loader; this override adds only what
-	// reflection cannot reach.
-	for (const auto& [OldName, NewName] : Renames)
+	// Stage the rekey before modifying either map. A chain can legally free a key another entry is moving into.
+	TMap<FGameplayTag, FObservedQuestEventSettings> Rekeyed;
+	int32 Moved = 0;
+	for (const auto& [Key, Settings] : ObservedTags)
 	{
-		FGameplayTag FoundMapKey;
-		for (const auto& [Key, Value] : ObservedTags)
+		const FName* Name = Renames.Find(Key.GetTagName());
+		const FGameplayTag NewTag = Name ? FGameplayTag::RequestGameplayTag(*Name, false) : FGameplayTag();
+		const FGameplayTag Final = NewTag.IsValid() ? NewTag : Key;
+		if (Rekeyed.Contains(Final))
 		{
-			if (Key.GetTagName() == OldName)
-			{
-				FoundMapKey = Key;
-				break;
-			}
+			UE_LOG(LogSimpleQuestSubscription, Warning, TEXT("Cannot rename ObservedTags on '%s': more than one subscription would use '%s'."),
+				*GetPathName(), *Final.ToString());
+			return 0;
 		}
-		if (FoundMapKey.IsValid())
-		{
-			FGameplayTag NewTag = FGameplayTag::RequestGameplayTag(NewName, false);
-			if (NewTag.IsValid())
-			{
-			if (Count == 0) Modify(false);
-			FObservedQuestEventSettings Moved = MoveTemp(ObservedTags[FoundMapKey]);
-				ObservedTags.Remove(FoundMapKey);
-				ObservedTags.Add(NewTag, MoveTemp(Moved));
-				Count++;
-			}
-		}
+		Moved += Final != Key;
+		Rekeyed.Add(Final, Settings);
 	}
-	return Count;
+	const int32 BaseCount = Super::ApplyTagRenames(Renames);
+	if (Moved > 0)
+	{
+		if (BaseCount == 0) Modify(false);
+		ObservedTags = MoveTemp(Rekeyed);
+	}
+	return BaseCount + Moved;
 }
 
 int32 UQuestObserverComponent::RemoveTags(const TArray<FGameplayTag>& TagsToRemove)

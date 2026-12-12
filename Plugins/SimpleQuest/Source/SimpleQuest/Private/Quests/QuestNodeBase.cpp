@@ -106,11 +106,16 @@ void UQuestNodeBase::DeactivateInternal(FGameplayTag InContextualTag)
     PendingActivations.Reset();
 }
 
-void UQuestNodeBase::ForwardActivation()
+bool UQuestNodeBase::IsActivationCurrent() const
 {
     const UGameInstance* Instance = CachedGameInstance.Get();
     const auto* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
-    if (Manager && !Manager->IsCurrentRun(ExecutingRun)) return;
+    return !Manager || Manager->IsCurrentRun(ExecutingRun);
+}
+
+void UQuestNodeBase::ForwardActivation()
+{
+    if (!IsActivationCurrent()) return;
     OnNodeForwardActivated.ExecuteIfBound(this);
 }
 

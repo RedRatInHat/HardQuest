@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Events/QuestEndedEvent.h"
+#include "Events/QuestBlockedEvent.h"
 #include "Events/QuestProgressEvent.h"
 #include "Events/QuestResolutionRecordedEvent.h"
 #include "Events/QuestStartedEvent.h"
@@ -10,6 +11,7 @@
 #include "QuestEditingTestNode.generated.h"
 
 struct FWorldStateFactAddedEvent;
+struct FWorldStateFactRemovedEvent;
 
 /** Extension node with no editor/menu registration. Its identity must stay unique across a cut. */
 UCLASS(Transient, NotBlueprintable, Hidden, HideDropdown)
@@ -62,6 +64,16 @@ public:
 	}
 
 	void ObserveFact(FGameplayTag, const FWorldStateFactAddedEvent&)
+	{
+		RunOnce();
+	}
+
+	void ObserveFactRemoved(FGameplayTag, const FWorldStateFactRemovedEvent&)
+	{
+		RunOnce();
+	}
+
+	void ObserveBlocked(FGameplayTag, const FQuestBlockedEvent&)
 	{
 		RunOnce();
 	}
