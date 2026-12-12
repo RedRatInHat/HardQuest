@@ -2356,7 +2356,7 @@ void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FStri
 	Commands.Append({TEXT("RetryThenUndo"), TEXT("UndoThenRetry"), TEXT("ReadOnlyDuringUndo"),
 		TEXT("RetryBeforeNextRename"), TEXT("LateLoadedThroughRenameChain"), TEXT("LateOpenedAfterRetryThenSaved"),
 		TEXT("ReadDeniedDuringUndo"), TEXT("ReadDeniedDuringRedo"), TEXT("UndoRedoWhileReadDenied"),
-		TEXT("RetryPreservesUndoneAmountJSON"), TEXT("RetryPreservesUndoneAmountTSV")});
+		TEXT("RetryPreservesUndoneAmountJSON"), TEXT("RetryPreservesUndoneAmountTSV"), TEXT("RetryPreservesContainerAfterIndependentEdit")});
 #endif
 	Names = Commands;
 }
@@ -2364,7 +2364,8 @@ void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FStri
 bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 {
 	const FString ID = TEXT("TagRenameUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
-	const bool bAuthoredBetween = Scenario.StartsWith(TEXT("RetryPreservesUndoneAmount"));
+	const bool bContainerEdit = Scenario == TEXT("RetryPreservesContainerAfterIndependentEdit");
+	const bool bAuthoredBetween = bContainerEdit || Scenario.StartsWith(TEXT("RetryPreservesUndoneAmount"));
 	const FString Format = Scenario.EndsWith(TEXT("JSON")) ? TEXT("JSON") : TEXT("TSV");
 	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
 	Fixture.Graph->SetQuestlineID(ID);
@@ -2401,13 +2402,19 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const FString TableName = bAuthoredBetween ? TableMount + TEXT("DT_Reference") : TEXT("/Temp/") + ID + TEXT("_Table");
 	UPackage* TablePackage = CreatePackage(*TableName);
 	auto* Table = NewObject<UDataTable>(TablePackage, TEXT("DT_Reference"), RF_Public | RF_Standalone | RF_Transactional);
-	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	Table->RowStruct = FQuestTagRenameTestRow::StaticStruct();
 	const FName RowName(TEXT("Row"));
 	const FName DirectRowName(TEXT("DirectReference"));
 	const FName ManualRowName(TEXT("ManualReference"));
-	FQuestResolverTestRow Row;
+	FQuestTagRenameTestRow Row;
 	Row.outcome = Old;
 	if (bAuthoredBetween) Row.amount = 10;
+	const FGameplayTag Unrelated = FGameplayTag::RequestGameplayTag(Fixture.Graph->GetCompiledIdentityTag(), false);
+	if (bContainerEdit)
+	{
+		Row.ReferencedTags.AddTag(Unrelated);
+		Row.ReferencedTags.AddTag(Old);
+	}
 	Table->AddRow(RowName, Row);
 	ON_SCOPE_EXIT
 	{
@@ -2420,7 +2427,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	};
 	const auto TableTag = [&]
 	{
-		const auto* Value = Table->FindRow<FQuestResolverTestRow>(RowName, TEXT("Tag rename test"));
+		const auto* Value = Table->FindRow<FQuestTagRenameTestRow>(RowName, TEXT("Tag rename test"));
 		return Value ? Value->outcome : FGameplayTag();
 	};
 	const bool bChainedLateLoad = Scenario == TEXT("LateLoadedThroughRenameChain");
@@ -2435,7 +2442,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	FGameplayTag DirectDestination;
 	const auto ReadLateTag = [](const UDataTable* Late, FName RowKey)
 	{
-		const auto* Value = Late ? Late->FindRow<FQuestResolverTestRow>(RowKey, TEXT("Late consumer test")) : nullptr;
+		const auto* Value = Late ? Late->FindRow<FQuestTagRenameTestRow>(RowKey, TEXT("Late consumer test")) : nullptr;
 		return Value ? Value->outcome : FGameplayTag();
 	};
 	const auto SaveLate = [&](UDataTable& Late)
@@ -2463,8 +2470,9 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	DestinationName.FindLastChar(TEXT('.'), LastDot);
 	DestinationName = DestinationName.Left(LastDot + 1) + TEXT("Renamed");
 	const FScopedFixtureGameplayTags DestinationTag(TEXT("SimpleQuest"), TEXT("SimpleQuest"), {{DirectDestination, *DestinationName}});
-	FQuestResolverTestRow Direct = Row;
+	FQuestTagRenameTestRow Direct = Row;
 	Direct.outcome = DirectDestination;
+	Direct.ReferencedTags.Reset();
 	Table->AddRow(DirectRowName, Direct);
 	const auto SaveResidentTable = [&]
 	{
@@ -2498,7 +2506,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	{
 		UPackage* Package = CreatePackage(*LatePackageName);
 		auto* Late = NewObject<UDataTable>(Package, TEXT("DT_LateReference"), RF_Public | RF_Standalone);
-		Late->RowStruct = FQuestResolverTestRow::StaticStruct();
+		Late->RowStruct = FQuestTagRenameTestRow::StaticStruct();
 		if (!bManualOnly)
 		{
 			Late->AddRow(RowName, Row);
@@ -2637,26 +2645,34 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		{
 			const auto ReadAmount = [&]
 			{
-				const auto* Current = Table->FindRow<FQuestResolverTestRow>(RowName, TEXT("Authored amount"));
+				const auto* Current = Table->FindRow<FQuestTagRenameTestRow>(RowName, TEXT("Authored amount"));
 				return Current ? Current->amount : INDEX_NONE;
 			};
 			{
 				const FScopedTransaction Author(INVTEXT("Set an independent amount in the table"));
 				FDataTableEditorUtils::BroadcastPreChange(Table, FDataTableEditorUtils::EDataTableChangeInfo::RowData);
 				Table->Modify();
-				auto Edited = *Table->FindRow<FQuestResolverTestRow>(RowName, TEXT("Edit the amount"));
+				auto Edited = *Table->FindRow<FQuestTagRenameTestRow>(RowName, TEXT("Edit the amount"));
 				Edited.amount = 60;
+				if (bContainerEdit) Edited.ReferencedTags.AddTag(DirectDestination);
 				Table->AddRow(RowName, Edited);
 				FDataTableEditorUtils::BroadcastPostChange(Table, FDataTableEditorUtils::EDataTableChangeInfo::RowData);
 			}
+			const auto HasTagSet = [&, Unrelated](const FQuestTagRenameTestRow* Value, FGameplayTag Expected)
+			{
+				return !bContainerEdit || (Value && Value->ReferencedTags.Num() == 2
+					&& Value->ReferencedTags.HasTagExact(Unrelated) && Value->ReferencedTags.HasTagExact(Expected));
+			};
+			const auto LiveRow = [&] { return Table->FindRow<FQuestTagRenameTestRow>(RowName, TEXT("Authored tag set")); };
 			if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
 			if (!TestTrue(TEXT("The public compile retries the redirect and leaves the authored amount alone"),
-				CompilePeer() && TableTag() == New && ReadAmount() == 60)) return false;
+				CompilePeer() && TableTag() == New && ReadAmount() == 60 && HasTagSet(LiveRow(), New))) return false;
 			if (!TestTrue(TEXT("The first Undo restores the independent amount"),
 				GEditor->UndoTransaction() && ReadAmount() == 10)) return false;
 			TestTrue(TEXT("Undo of the rename restores its tag and leaves the separate amount undone"),
 				GEditor->UndoTransaction() && TableTag() == Old && ReadAmount() == 10 && HasCompiledExport(Old)
-				&& ReloadReference() == Old && ReadLateTag(Table, DirectRowName) == DirectDestination);
+				&& ReloadReference() == Old && ReadLateTag(Table, DirectRowName) == DirectDestination
+				&& HasTagSet(LiveRow(), Old));
 			if (!TestTrue(TEXT("The restored row can be saved"), SaveResidentTable())) return false;
 			UPackage* Snapshot = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_SavedUndo")));
 			Snapshot->SetPackageFlags(PKG_ForDiffing);
@@ -2664,17 +2680,25 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 			Instancing.AddPackageMapping(TablePackage->GetFName(), Snapshot->GetFName());
 			Snapshot = LoadPackage(Snapshot, *TableName, LOAD_None, nullptr, &Instancing);
 			const auto* Reread = Snapshot ? FindObjectFast<UDataTable>(Snapshot, Table->GetFName()) : nullptr;
-			const auto* RereadRow = Reread ? Reread->FindRow<FQuestResolverTestRow>(RowName, TEXT("Saved Undo")) : nullptr;
+			const auto* RereadRow = Reread ? Reread->FindRow<FQuestTagRenameTestRow>(RowName, TEXT("Saved Undo")) : nullptr;
 			TestTrue(TEXT("The separately loaded table has the original tag and amount, and keeps the genuine destination"),
 				RereadRow && RereadRow->outcome == Old && RereadRow->amount == 10
-				&& ReadLateTag(Reread, DirectRowName) == DirectDestination);
+				&& ReadLateTag(Reread, DirectRowName) == DirectDestination && HasTagSet(RereadRow, Old));
 			if (Snapshot) ResetLoaders(Snapshot);
 			TestTrue(TEXT("Redo of the rename changes only its tag"),
 				GEditor->RedoTransaction() && TableTag() == New && ReadAmount() == 10 && HasCompiledExport(New)
 				&& ReloadReference() == New && ReadLateTag(Table, DirectRowName) == DirectDestination);
+			if (bContainerEdit)
+				TestTrue(TEXT("Redo of the rename projects the original tag even when the independently added destination is absent"),
+					HasTagSet(LiveRow(), New));
 			TestTrue(TEXT("The author's own Redo restores its independent amount"),
 				GEditor->RedoTransaction() && TableTag() == New && ReadAmount() == 60
 				&& ReadLateTag(Table, DirectRowName) == DirectDestination);
+			if (bContainerEdit)
+			{
+				TestTrue(TEXT("A second Undo reverses the replacement as it occurred during the preceding Redo"),
+					GEditor->UndoTransaction() && GEditor->UndoTransaction() && HasTagSet(LiveRow(), Old));
+			}
 			return !HasAnyErrors();
 		}
 		if (Scenario == TEXT("RetryThenUndo"))
@@ -2778,7 +2802,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	TestTrue(TEXT("The old compiled object still belongs to the asset after Undo"), HasCompiledExport(Old));
 	TestEqual(TEXT("The original name is registered again after Undo"), FGameplayTag::RequestGameplayTag(Old.GetTagName(), false), Old);
 	TestEqual(TEXT("A cold reference agrees with the loaded table immediately after Undo"), ReloadReference(), Old);
-	const auto* Genuine = Table->FindRow<FQuestResolverTestRow>(DirectRowName, TEXT("Genuine destination after Undo"));
+	const auto* Genuine = Table->FindRow<FQuestTagRenameTestRow>(DirectRowName, TEXT("Genuine destination after Undo"));
 	TestTrue(TEXT("Undo preserves an originally genuine destination even when the rename was retried"),
 		Genuine && Genuine->outcome == DirectDestination);
 	if (bLateLoad)

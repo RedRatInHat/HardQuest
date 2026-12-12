@@ -37,3 +37,12 @@ struct FQuestResolverTestRow : public FTableRowBase
 	FGameplayTag outcome;
 };
 
+// Used by rename tests that exercise a container on a real DataTable row.
+USTRUCT()
+struct FQuestTagRenameTestRow : public FQuestResolverTestRow
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FGameplayTagContainer ReferencedTags;
+};

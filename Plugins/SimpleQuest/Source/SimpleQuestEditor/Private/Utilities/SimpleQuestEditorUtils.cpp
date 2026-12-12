@@ -637,6 +637,64 @@ namespace
 		return Struct && Struct->Struct == ValueType::StaticStruct() ? static_cast<ValueType*>(Address) : nullptr;
 	}
 
+	FGameplayTagContainer ReplaceContainerTags(const FGameplayTagContainer& Tags,
+		TFunctionRef<FGameplayTag(FGameplayTag)> Replace)
+	{
+		FGameplayTagContainer Result;
+		for (FGameplayTag Tag : Tags) Result.AddTag(Replace(Tag));
+		return Result;
+	}
+
+	struct FDeferredTagContainerChange
+	{
+		FDeferredTagContainerChange(TMap<FGameplayTag, FGameplayTag> InReplacements,
+			const FGameplayTagContainer& Before, const FGameplayTagContainer& After)
+			: Replacements(MoveTemp(InReplacements))
+		{
+			RecordMembershipChanges(Before, After);
+		}
+
+		bool operator()(const FProperty& Field, void* Address, bool bRedo, TFunctionRef<void()> BeforeWrite)
+		{
+			auto* Tags = GetTagField<FGameplayTagContainer>(Field, Address);
+			if (!Tags) return false;
+			if (bRedo)
+			{
+				const auto Rebuilt = ReplaceContainerTags(*Tags, [this](FGameplayTag Tag)
+				{
+					const auto* Replacement = Replacements.Find(Tag);
+					return Replacement ? *Replacement : Tag;
+				});
+				// A destination which was present during retry can disappear when a separate edit is undone.
+				RecordMembershipChanges(*Tags, Rebuilt);
+				if (Removed.IsEmpty() && Added.IsEmpty()) return false;
+				BeforeWrite();
+				*Tags = Rebuilt;
+				return true;
+			}
+
+			if ((Removed.IsEmpty() && Added.IsEmpty()) || !Tags->HasAllExact(Added) || Tags->HasAnyExact(Removed))
+				return false;
+			BeforeWrite();
+			Tags->RemoveTags(Added);
+			Tags->AppendTags(Removed);
+			return true;
+		}
+
+	private:
+		void RecordMembershipChanges(const FGameplayTagContainer& Before, const FGameplayTagContainer& After)
+		{
+			Removed = Before;
+			Removed.RemoveTags(After);
+			Added = After;
+			Added.RemoveTags(Before);
+		}
+
+		TMap<FGameplayTag, FGameplayTag> Replacements;
+		FGameplayTagContainer Removed;
+		FGameplayTagContainer Added;
+	};
+
 	const FMapProperty* GetTagKeyedMap(const FProperty* Field)
 	{
 		const auto* Property = CastField<FMapProperty>(Field);
@@ -774,42 +832,23 @@ namespace
 			else if (StructProp->Struct == FGameplayTagContainer::StaticStruct())
 			{
 				FGameplayTagContainer* ContainerProp = StructProp->ContainerPtrToValuePtr<FGameplayTagContainer>(ContainerPtr);
-				FGameplayTagContainer Rebuilt;
+				TMap<FGameplayTag, FGameplayTag> Replacements;
 				bool bAnyChanges = false;
-				for (const FGameplayTag& Tag : *ContainerProp)
+				const auto Rebuilt = ReplaceContainerTags(*ContainerProp, [&](FGameplayTag Tag)
 				{
-					if (const FName* NewName = Renames.Find(Tag.GetTagName()))
-					{
-						Rebuilt.AddTag(FGameplayTag::RequestGameplayTag(*NewName, /*ErrorIfNotFound*/ false));
-						bAnyChanges = true;
-					}
-					else
-					{
-						Rebuilt.AddTag(Tag);
-					}
-				}
+					const FName* NewName = Renames.Find(Tag.GetTagName());
+					if (!NewName) return Tag;
+					const FGameplayTag New = FGameplayTag::RequestGameplayTag(*NewName, false);
+					bAnyChanges = true;
+					if (Location && New != Tag) Replacements.Add(Tag, New);
+					return New;
+				});
 				if (bAnyChanges)
 				{
 					if (Location && *ContainerProp != Rebuilt)
 					{
-						FGameplayTagContainer Removed;
-						FGameplayTagContainer Added;
-						for (FGameplayTag Old : *ContainerProp)
-							if (!Rebuilt.HasTagExact(Old)) Removed.AddTag(Old);
-						for (FGameplayTag New : Rebuilt)
-							if (!ContainerProp->HasTagExact(New)) Added.AddTag(New);
-						RecordDeferredTagReference(Owner, *Location, [Removed = MoveTemp(Removed), Added = MoveTemp(Added)](
-							const FProperty& Field, void* Address, bool bRedo, TFunctionRef<void()> Notify)
-						{
-							auto* Tags = GetTagField<FGameplayTagContainer>(Field, Address);
-							const auto& Remove = bRedo ? Removed : Added;
-							const auto& Add = bRedo ? Added : Removed;
-							if (!Tags || !Tags->HasAllExact(Remove) || Tags->HasAnyExact(Add)) return false;
-							Notify();
-							Tags->RemoveTags(Remove);
-							Tags->AppendTags(Add);
-							return true;
-						});
+						RecordDeferredTagReference(Owner, *Location,
+							FDeferredTagContainerChange(MoveTemp(Replacements), *ContainerProp, Rebuilt));
 					}
 					BeforeWrite();
 					*ContainerProp = Rebuilt;
