@@ -17,6 +17,29 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `SetActiveDragFromPin`, `GetActiveDragFromPin` or `ClearActiveDragFromPin` should use the
   source pin passed to their schema action or the panel's native shortcut delegate.
 
+### Quest execution and editor data
+
+- A trigger is delivered only to the objectives that were live when the command was accepted.
+  Replacing a run stops its remaining work without cancelling independent recipients.
+  Snapshot capture returns Busy during nested operations and restores. A failed restore returns
+  Unavailable. Check the result before using the snapshot.
+- The giver's **Quest Tags To Give** list defines the order for Give All. Existing Blueprint
+  variable nodes still use a tag container. C++ callers should use SetQuestTagsToGive,
+  AddTagsToGive and RemoveTagsFromGive to update it. Read GetOfferOrder for sequence
+  and GetQuestTagsToGive for membership.
+- **Migrating existing givers.** Packages with SerializedOfferOrder already carry the sequence.
+  For older packages, open and resave the giver Blueprints and levels with the original tags
+  registered **before** publishing redirects. If a redirect already reordered the old container,
+  compare with the original asset in version control and set the list explicitly. Membership
+  alone cannot reconstruct which tag came first.
+- An interrupted graph save can leave a redirect pending in Saved/SimpleQuest/Redirects.
+  The editor retries after startup only when the saved graph and placement still match.
+  Resolve any conflicting INI changes and retry before sharing the asset. This local recovery
+  data does not travel with a package and does not persist editor undo history.
+- In-place import now reports whether it wrote anything, skipped a field or failed to compile.
+  Inspect the returned plan's Execution after ApplyInPlaceImport. Preview and Apply both
+  flag QuestlineID changes for an explicit rename.
+
 ### Documentation
 
 - **The README is now a short introduction, and the reference moved to
