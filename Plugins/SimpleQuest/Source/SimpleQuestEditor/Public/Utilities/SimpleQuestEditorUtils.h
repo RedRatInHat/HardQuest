@@ -36,6 +36,7 @@
 
 
 class UQuestObjective;
+class UQuestlineGraph;
 class UQuestlineNode_Step;
 class UQuestlineNode_ContentBase;
 class UK2Node_CompleteObjectiveWithOutcome; 
