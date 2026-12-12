@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Utilities/SimpleQuestEditorUtils.h"
+#include "Utilities/QuestPublicationFiles.h"
 #include "DataTableEditorUtils.h"
 #include "DiffUtils.h"
 #include "SimpleQuestEditor.h"
@@ -1505,7 +1506,7 @@ namespace
 
 	struct FTagRedirectConfig
 	{
-		const FString Path = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+		const FString Path = QuestPublication::ConfigDir() / TEXT("DefaultGameplayTags.ini");
 		FString Contents;
 		int32 HeaderEnd = INDEX_NONE;
 		int32 SectionEnd = INDEX_NONE;
@@ -1688,6 +1689,19 @@ namespace
 		TSharedRef<FQuestTagRedirectTransaction> Changes;
 	};
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+TUniqueFunction<void()> QuestPublication::IsolateRedirectTransactions()
+{
+	return [History = MoveTemp(TagRedirectHistory), Loads = MoveTemp(RestoredTagLoads),
+		Writes = MoveTemp(PendingUndoWrites)]() mutable
+	{
+		TagRedirectHistory = MoveTemp(History);
+		RestoredTagLoads = MoveTemp(Loads);
+		PendingUndoWrites = MoveTemp(Writes);
+	};
+}
+#endif
 
 TSharedPtr<FQuestTagRedirectTransaction> FSimpleQuestEditorUtilities::RecordTagRedirectTransaction(UObject& Owner)
 {
@@ -2146,7 +2160,7 @@ int32 FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects(const TSet<FName>&
 {
 	if (OldTagNames.Num() == 0) return 0;
 
-	const FString ConfigFile = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+	const FString ConfigFile = QuestPublication::ConfigDir() / TEXT("DefaultGameplayTags.ini");
 	static const FString RedirectLinePrefix = TEXT("+GameplayTagRedirects=");
 	static const FString OldNameMarker = TEXT("OldTagName=\"");
 

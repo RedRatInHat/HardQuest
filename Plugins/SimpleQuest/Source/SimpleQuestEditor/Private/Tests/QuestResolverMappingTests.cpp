@@ -4,6 +4,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "Utilities/QuestPublicationFiles.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "Components/QuestGiverComponent.h"
 #include "Components/QuestObserverComponent.h"
@@ -2057,7 +2058,7 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 		};
 		const bool bDeferred = Scenario.StartsWith(TEXT("IndependentDeferredMixed"));
 		const bool bRemoveSource = Scenario.EndsWith(TEXT("RemovedSource"));
-		const FString TagConfig = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+		const FString TagConfig = QuestPublication::ConfigDir() / TEXT("DefaultGameplayTags.ini");
 		auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
 		const bool bOriginalReadOnly = Platform.IsReadOnly(*TagConfig);
 		ON_SCOPE_EXIT { if (bDeferred) Platform.SetReadOnly(*TagConfig, bOriginalReadOnly); };
@@ -2410,7 +2411,7 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 
 	TOptional<FScopedTransaction> Group;
 	if (!bSeparate) Group.Emplace(INVTEXT("Apply two quest data changes"));
-	const FString TagConfig = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+	const FString TagConfig = QuestPublication::ConfigDir() / TEXT("DefaultGameplayTags.ini");
 	auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
 	const bool bWasReadOnly = Platform.IsReadOnly(*TagConfig);
 	ON_SCOPE_EXIT { if (bRetry) Platform.SetReadOnly(*TagConfig, bWasReadOnly); };
@@ -2803,7 +2804,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const bool bSecondRename = AuthorEdit == EEdit::RenameAgain;
 	const bool bRetry = WriteMode == EIni::Busy || bPartialIni || bBehindUndo;
 	const bool bUndoFileLocked = WriteMode == EIni::ReadOnlyUndo;
-	const FString TagConfig = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+	const FString TagConfig = QuestPublication::ConfigDir() / TEXT("DefaultGameplayTags.ini");
 	auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
 	const bool bOriginalReadOnly = Platform.IsReadOnly(*TagConfig);
 	ON_SCOPE_EXIT { if (bRetry || bUndoFileLocked) Platform.SetReadOnly(*TagConfig, bOriginalReadOnly); };

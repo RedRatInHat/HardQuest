@@ -4,6 +4,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "Utilities/QuestPublicationFiles.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "BlueprintFunctionLibs/SimpleQuestBlueprintLibrary.h"
 #include "Components/QuestGiverComponent.h"
@@ -426,8 +427,8 @@ bool FQuestPublishRetriesDiskFailures::RunTest(const FString& Scenario)
 			return Redirect.OldTagName == Old && Redirect.NewTagName == New;
 		});
 	};
-	const FString Generated = FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
-	const FString RedirectIni = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+	const FString Generated = QuestPublication::ConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
+	const FString RedirectIni = QuestPublication::ConfigDir() / TEXT("DefaultGameplayTags.ini");
 	const bool bPackage = Scenario == TEXT("Package");
 	TUniquePtr<IFileHandle> Lock(FPlatformFileManager::Get().GetPlatformFile().OpenRead(*(bPackage ? Filename : RedirectIni), false));
 	if (!TestTrue(TEXT("Hold the target file without write sharing"), Lock.IsValid())) return false;
@@ -554,7 +555,7 @@ bool FQuestLinkedNeighborSave::RunTest(const FString& Scenario)
 		TArray<uint8> OnDisk;
 		TestTrue(TEXT("Saving the parent did not write the child's package"), FFileHelper::LoadFileToArray(OnDisk, *Filenames[0]) && OnDisk == Previous);
 		FString Tags;
-		const FString TagsPath = FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
+		const FString TagsPath = QuestPublication::ConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
 		const auto& Module = static_cast<FSimpleQuestEditor&>(ISimpleQuestEditorModule::Get());
 		const auto* Published = Module.CompiledTagRegistry.Find(Child->Package->GetName());
 		TestTrue(TEXT("The published child keeps its old tags while its new model is still a draft"),
@@ -575,7 +576,7 @@ bool FQuestLinkedNeighborSave::RunTest(const FString& Scenario)
 	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Child, Parent, Filenames, Old, New, Editors, Previous, bCompileChild]
 	{
 		FString Tags;
-		const FString TagsPath = FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
+		const FString TagsPath = QuestPublication::ConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini");
 		const auto& Module = static_cast<FSimpleQuestEditor&>(ISimpleQuestEditorModule::Get());
 		const auto* Published = Module.CompiledTagRegistry.Find(Child->Package->GetName());
 		TestTrue(TEXT("The child's own operation publishes the new tags"),
@@ -659,7 +660,7 @@ bool FQuestSaveThenCompile::RunTest(const FString& Scenario)
 	const auto* Published = Module.CompiledTagRegistry.Find(PackageName);
 	TestTrue(TEXT("C owns the current registration"), Published && Published->Contains(Latest) && !Published->Contains(Saved));
 	FString Tags, Display;
-	const FString Config = FPaths::ProjectConfigDir() / TEXT("SimpleQuest");
+	const FString Config = QuestPublication::ConfigDir() / TEXT("SimpleQuest");
 	TestTrue(TEXT("The generated tag and display data are both for C"),
 		FFileHelper::LoadFileToString(Tags, *(Config / TEXT("SimpleQuestCompiledTags.ini"))) && Tags.Contains(Latest.ToString())
 		&& FFileHelper::LoadFileToString(Display, *(Config / TEXT("SimpleQuestCompiledDisplay.ini"))) && Display.Contains(Latest.ToString()));

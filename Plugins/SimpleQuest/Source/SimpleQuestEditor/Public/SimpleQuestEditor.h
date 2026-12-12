@@ -94,6 +94,11 @@ public:
 	FSimpleMulticastDelegate& OnCompiledTagsRegistered() { return CompiledTagsRegisteredDelegate; }
 
 private:
+#if WITH_DEV_AUTOMATION_TESTS
+	void BeginPublicationTest(class FAutomationTestBase* Test);
+	void EndPublicationTest(class FAutomationTestBase* Test);
+	TUniqueFunction<void()> RestorePublication;
+#endif
 	FDelegateHandle AssetDuplicateHandle;
 	TSharedPtr<FQuestlineGraphAssetTypeActions> QuestlineGraphAssetTypeActions;
 
