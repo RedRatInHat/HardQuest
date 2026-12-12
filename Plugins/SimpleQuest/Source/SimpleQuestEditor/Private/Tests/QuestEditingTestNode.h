@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Events/QuestEndedEvent.h"
+#include "Components/QuestGiverComponent.h"
 #include "Events/QuestBlockedEvent.h"
 #include "Events/QuestProgressEvent.h"
 #include "Events/QuestResolutionRecordedEvent.h"
@@ -48,6 +49,13 @@ class UQuestEditingStartObserver : public UObject
 	GENERATED_BODY()
 public:
 	TFunction<void()> FirstStart;
+	TFunction<void()> OnAvailability;
+	UFUNCTION()
+	void OnOffersChanged(FGiveAvailabilityChange Change)
+	{
+		auto Action = MoveTemp(OnAvailability);
+		if (Action) Action();
+	}
 	int32 Starts = 0;
 	TArray<FGameplayTag> AddedFacts;
 	TArray<FGameplayTag> RemovedFacts;
@@ -122,6 +130,7 @@ class UQuestEditingObjectiveProbe : public UCountingQuestObjective
 	GENERATED_BODY()
 public:
 	static inline int32 Activations = 0;
+	static inline TFunction<void()> OnNextRestore;
 	TFunction<void()> OnCompletedDeactivation;
 	TFunction<void()> OnInterruptedDeactivation;
 	int32 Interruptions = 0;
@@ -139,6 +148,11 @@ public:
 	{
 		++Activations;
 		Super::OnObjectiveActivated_Implementation(Authored, Runtime);
+		if (Runtime.Provenance == EQuestActivationProvenance::Restored)
+		{
+			auto Action = MoveTemp(OnNextRestore);
+			if (Action) Action();
+		}
 	}
 
 	virtual void OnObjectiveDeactivated_Implementation() override

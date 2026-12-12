@@ -245,6 +245,8 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
     };
     TArray<FStepDispatch> Dispatches;
     Dispatches.Reserve(Registered.Num());
+    const uint64 Session = Manager ? Manager->GetSessionGeneration() : 0;
+    TArray<FGameplayTag> LiveChannels;
 
     for (const FGameplayTag& StepTag : Registered)
     {
@@ -289,13 +291,28 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
                 return B.Reason == EQuestActivationBlocker::Blocked || B.Reason == EQuestActivationBlocker::PrereqUnmet;
             });
         }
-        if (Dispatch.bIsLive && Manager)
-            Dispatch.Targets.Emplace(Manager->CaptureActivationTargets(Dispatch.Channels, UQuestManagerSubsystem::ETargetScope::LiveObjective));
-        Dispatches.Add(MoveTemp(Dispatch));
+        if (Dispatch.bIsLive)
+        {
+            for (auto Channel : Dispatch.Channels) LiveChannels.AddUnique(Channel);
+        }
+        else if (!Dispatch.StructuralBlockers.IsEmpty())
+        {
+            Dispatches.Add(MoveTemp(Dispatch));
+        }
     }
 
+    // One fire has one set of recipients, even when multiple watched names overlap.
+    if (!LiveChannels.IsEmpty())
+    {
+        FStepDispatch Live;
+        Live.bIsLive = true;
+        Live.Channels = MoveTemp(LiveChannels);
+        if (Manager) Live.Targets.Emplace(Manager->CaptureActivationTargets(Live.Channels, UQuestManagerSubsystem::ETargetScope::LiveObjective));
+        Dispatches.Insert(MoveTemp(Live), 0);
+    }
     for (FStepDispatch& Dispatch : Dispatches)
     {
+        if (Manager && Session != Manager->GetSessionGeneration()) return;
         if (Dispatch.bIsLive)
         {
             if (Dispatch.Targets && !Manager->HasCurrentActivationTarget(*Dispatch.Targets)) continue;

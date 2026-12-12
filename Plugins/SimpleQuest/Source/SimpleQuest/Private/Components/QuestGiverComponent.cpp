@@ -419,32 +419,23 @@ void UQuestGiverComponent::AddTagsToGive(const FGameplayTagContainer& Tags)
 
 void UQuestGiverComponent::RemoveTagsFromGive(const FGameplayTagContainer& Tags)
 {
-	// A Blueprint or C++ caller can pass this component's own membership view.
+	// Detach the entire old offering before notifying listeners. A listener may immediately
+	// offer the same tags again, in which case the new registrations belong to that offer.
+	const FGameplayTagContainer PriorActivated = ActivatedQuestTags;
+	const FGameplayTagContainer PriorEnabled = EnabledQuestTags;
 	const TArray<FGameplayTag> Requested = Tags.GetGameplayTagArray();
 	for (const FGameplayTag Tag : Requested)
 	{
-		if (!QuestTagsToGive.HasTagExact(Tag)) continue;
-		SerializedOfferOrder.Remove(Tag);
-		RebuildOfferIndex();
-
-		if (bRegistered)
-		{
-			// If the giver is currently offering this quest, fire the availability change (NewlyUnavailable /
-			// NewlyDeactivated) so UI tears down - un-listing mid-availability must balance the pair.
-			// HandleQuestLeftGiverSurface does the state removal + broadcast.
-			if (ActivatedQuestTags.HasTagExact(Tag) || EnabledQuestTags.HasTagExact(Tag))
-			{
-				HandleQuestLeftGiverSurface(Tag);
-			}
-
-			UnsubscribeHandlesForTag(SubscriptionHandlesByTag, Tag);
-
-			if (UQuestStateSubsystem* StateSubsystem = ResolveQuestStateSubsystem())
-			{
-				StateSubsystem->UnregisterGiverSource(this, Tag);
-			}
-		}
+		if (!SerializedOfferOrder.Remove(Tag) || !bRegistered) continue;
+		ActivatedQuestTags.RemoveTag(Tag);
+		EnabledQuestTags.RemoveTag(Tag);
+		UnsubscribePendingGiveBlocked(Tag);
+		UnsubscribeHandlesForTag(SubscriptionHandlesByTag, Tag);
+		if (auto* StateSubsystem = ResolveQuestStateSubsystem()) StateSubsystem->UnregisterGiverSource(this, Tag);
 	}
+	RebuildOfferIndex();
+	if (ActivatedQuestTags != PriorActivated || EnabledQuestTags != PriorEnabled)
+		BroadcastAvailabilityChange(PriorActivated, PriorEnabled, EGiveAvailabilityChangeReason::Deactivated);
 }
 
 void UQuestGiverComponent::BroadcastAvailabilityChange(const FGameplayTagContainer& PriorActivated, const FGameplayTagContainer& PriorEnabled, EGiveAvailabilityChangeReason Reason)

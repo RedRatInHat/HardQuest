@@ -94,6 +94,37 @@ struct FQuestRegisteredRewards
 	TMap<FName, FQuestCompiledQuestlineRewards> ByIdentity;
 };
 
+/** State of one applied snapshot. Both manual loads and the batch discharge obligations here.
+ * Session generation fences callbacks. Only a new snapshot discards failures for other roots. */
+USTRUCT()
+struct FQuestRestoreOperation
+{
+	GENERATED_BODY()
+
+	TArray<FSoftObjectPath> Roots;
+	TArray<FSoftObjectPath> Pending;
+	TSet<FSoftObjectPath> Failed;
+	bool bBatchInFlight = false;
+	int32 ManualInFlight = 0;
+	bool bIndexed = false;
+	TMap<FGuid, FSoftObjectPath> LegacyOwners;
+
+	UPROPERTY(Transient)
+	TMap<FGuid, FQuestObjectiveRuntimeContext> Activations;
+	UPROPERTY(Transient)
+	TMap<FGuid, FSimpleQuestDeferredEntryQueue> Queues;
+	UPROPERTY(Transient)
+	TMap<FGuid, FSimpleQuestDeferredCompletionState> Completions;
+	UPROPERTY(Transient)
+	TMap<FGuid, FSimpleQuestObjectiveSaveState> Objectives;
+
+	bool IsBusy() const { return bBatchInFlight || ManualInFlight > 0 || !Pending.IsEmpty(); }
+	bool Awaits(const FSoftObjectPath& Path) const
+	{
+		return Pending.Contains(Path) || (bBatchInFlight && Roots.Contains(Path));
+	}
+};
+
 /**
  * Opaque orchestration subsystem for the SimpleQuest runtime. Owns the activation cascade, the lifecycle state machine,
  * the giver-component registry, and the event-handler graph that ties them together. Friend-only writer to
@@ -371,16 +402,11 @@ protected:
 	virtual void StashPendingRestore(const TArray<FSoftObjectPath>& Graphs, const TMap<FGuid, FQuestObjectiveRuntimeContext>& Deferred,
 		const TMap<FGuid, FSimpleQuestObjectiveSaveState>& ObjectiveStates)
 	{
-		bRestoreBatchInFlight = false;
-		bRestoreFailed = false;
-		PendingRestoreGraphs = Graphs;
-		RestoreSaveRoots = Graphs;
-		bLegacySaveOwnersIndexed = false;
-		LegacySaveOwners.Reset();
-		PendingDeferredActivations = Deferred;
-		PendingDeferredEntryQueues.Reset();
-		PendingDeferredCompletions.Reset();
-		PendingObjectiveStates = ObjectiveStates;
+		Restore = FQuestRestoreOperation{};
+		Restore.Pending = Graphs;
+		Restore.Roots = Graphs;
+		Restore.Activations = Deferred;
+		Restore.Objectives = ObjectiveStates;
 	}
 
 	void StashPendingRestore(const FSimpleQuestSaveSnapshot& Snapshot);
@@ -461,9 +487,10 @@ private:
 	FOriginatingEventID MakeOriginatingEventID(const UQuestNodeBase* Node) const;
 
 	void CheckQuestObjectives(FGameplayTag Channel, const FInstancedStruct& RawEvent);
+	void CheckQuestObjective(FGameplayTag Channel, const struct FQuestTriggerFiredEvent& Event);
 
 	/** Returns and clears the stashed active-graph list. RestoreQuestGraphs drives per-graph restore from it. */
-	TArray<FSoftObjectPath> ConsumePendingRestoreGraphs() { return MoveTemp(PendingRestoreGraphs); }
+	TArray<FSoftObjectPath> ConsumePendingRestoreGraphs() { return MoveTemp(Restore.Pending); }
 
 	void HandleWorldInitForRestore(UWorld* World, const UWorld::InitializationValues IVS);
 	void DisarmRestoreOnNextLevelLoad();
@@ -1016,17 +1043,9 @@ private:
 	TSet<FSoftObjectPath> WarmingListenerPaths;
 	bool bListenerGroupIndexReady = false;
 
-	/**
-	 * Pending-restore stash for a level-transition load: set by USimpleQuestBlueprintLibrary::ApplyQuestSnapshot before
-	 * OpenLevel, consumed after the target level is up - RestoreQuestGraphs drains the graph list, and each
-	 * RestoreQuestlineGraph drains the deferred-activation entries for its own nodes. GameInstance-persistent, so it
-	 * survives the transition between applying the data and rebuilding the graphs.
-	 */
-	TArray<FSoftObjectPath> PendingRestoreGraphs;
-	TArray<FSoftObjectPath> RestoreSaveRoots;
-	bool bRestoreBatchInFlight = false;
-	bool bRestoreFailed = false;
-	int32 ManualRestoresInFlight = 0;
+	UPROPERTY(Transient)
+	FQuestRestoreOperation Restore;
+
 	struct FPendingQuestlineStart
 	{
 		uint64 Generation = 0;
@@ -1036,18 +1055,10 @@ private:
 	uint64 NextStartGeneration = 0;
 	uint64 GetSessionGeneration() const;
 	const FSoftObjectPath* RestoringSaveRoot = nullptr;
-	bool bLegacySaveOwnersIndexed = false;
-	TMap<FGuid, FSoftObjectPath> LegacySaveOwners;
 	bool HasLegacyState(FGuid PlacementGuid) const;
 	void IndexLegacySaveOwners(const UQuestlineGraph& Graph, const FSoftObjectPath& Path,
 		TMap<FGuid, FSoftObjectPath>& Owners) const;
 	void RestoreQuestlineFromSavePath(UQuestlineGraph* Graph, const FSoftObjectPath& SavedPath);
-	TMap<FGuid, FQuestObjectiveRuntimeContext> PendingDeferredActivations;
-	UPROPERTY(Transient)
-	TMap<FGuid, FSimpleQuestDeferredEntryQueue> PendingDeferredEntryQueues;
-	UPROPERTY(Transient)
-	TMap<FGuid, FSimpleQuestDeferredCompletionState> PendingDeferredCompletions;
-	TMap<FGuid, FSimpleQuestObjectiveSaveState> PendingObjectiveStates;
 
 	/**
 	 * Scans the asset registry for UQuestlineGraph assets and builds GraphsByListenerGroupTag from each asset's
