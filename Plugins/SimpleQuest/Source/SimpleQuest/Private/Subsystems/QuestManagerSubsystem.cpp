@@ -1633,6 +1633,7 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
         const TArray<FSoftObjectPath> RootPaths = Restore.Roots;
         for (const FSoftObjectPath& RootPath : RootPaths)
         {
+            if (!Restore.Failed.IsEmpty()) break;
             const auto* Root = RootPath == SavedPath ? Graph : TSoftObjectPtr<UQuestlineGraph>(RootPath).LoadSynchronous();
             if (Generation != GetSessionGeneration()) return;
             if (!Root)
@@ -1743,8 +1744,14 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
 
         // Activation can apply another snapshot, including one with exactly the same node keys.
         // Do not touch the current stash until we know this is still our operation.
-        Step->RestoreObjective(IncomingParams, NodeTag);
+        const bool bSameActivation = Step->RestoreObjective(IncomingParams, NodeTag);
         if (!IsCurrentRun(Run)) return;
+        if (!bSameActivation)
+        {
+            // The callback replaced this activation in-place. Its successor owns its own progress.
+            Restore.Objectives.Remove(FindSavedNodeKey(Restore.Objectives, NodeGuid, ScopedKey, bOwnsLegacyKey));
+            continue;
+        }
         UQuestObjective* Objective = Step->GetLiveObjective();
         if (!Objective || Objective->HasCompleted())
         {
@@ -1809,15 +1816,9 @@ void UQuestManagerSubsystem::RestorePendingGraphs()
                 }
                 if (--Batch->Remaining != 0) return;
 
-                // Old saves have only a placement GUID. Attribute their state only when it names one loaded root.
-                Restore.LegacyOwners.Reset();
-                if (Restore.Failed.IsEmpty())
-                {
-                    for (const auto& Asset : Batch->Assets) IndexLegacySaveOwners(*Asset.Value, Asset.Key, Restore.LegacyOwners);
-                }
-                Restore.bIndexed = true;
-
-                for (const auto& Asset : Batch->Assets)
+                // Manual and batched restores share the index of the entire snapshot. A later
+            // batch contains only outstanding roots and cannot establish unique ownership.
+            for (const auto& Asset : Batch->Assets)
                 {
                     if (Generation != GetSessionGeneration()) return;
                     RestoreQuestlineFromSavePath(Asset.Value.Get(), Asset.Key);
@@ -2070,8 +2071,10 @@ void UQuestManagerSubsystem::HandleOnNodeProgress(UQuestStep* Step, FQuestObject
         ProgressData.CurrentCount,
         ProgressData.RequiredCount);
 
+    const auto Run = CaptureRun(GetRunRoot(*Step), Step);
     FQuestEventPayload Context = AssembleEventContext(Step, ProgressData);
     FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Step, FQuestProgressEvent(Step->GetContextualTag(), Context));
+    if (!IsCurrentRun(Run)) return;
 
     // Trigger-side per-fire Response. Echoes the originating trigger fire's TriggerContext so UQuestTriggerComponent's
     // own-fire filter (TriggeredActor == GetOwner()) resolves. Empty ProgressData (objective called ReportProgress
@@ -3010,8 +3013,12 @@ void UQuestManagerSubsystem::ActivateNodeByTag(FName NodeTagName, EQuestActivati
 
         Instance->PendingActivationContext = Context;
         Instance->bWasGiverGated = true;
+        // The pending offer itself is an activation, even before its objective exists.
+        UQuestStep* OfferStep = Cast<UQuestStep>(Instance);
+        if (OfferStep) ++OfferStep->ObjectiveRunSerial;
+        const auto Offer = CaptureRun(GetRunRoot(*Instance), OfferStep);
         SetQuestPendingGiver(CanonicalTag);
-        if (!IsCurrentRun(Run)) return;
+        if (!IsCurrentRun(Offer)) return;
 
         if (QuestSignalSubsystem)
         {
@@ -3024,16 +3031,16 @@ void UQuestManagerSubsystem::ActivateNodeByTag(FName NodeTagName, EQuestActivati
             if (UQuestStateSubsystem* StateSubsystem = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestStateSubsystem>() : nullptr)
             {
                 StateSubsystem->UpdateQuestPrereqStatus(CanonicalTag, PrereqStatus);
-                if (!IsCurrentRun(Run)) return;
+                if (!IsCurrentRun(Offer)) return;
             }
 
             FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Instance, FQuestActivatedEvent(CanonicalTag, Attempt, PrereqStatus));
-            if (!IsCurrentRun(Run)) return;
+            if (!IsCurrentRun(Offer)) return;
 
             if (PrereqStatus.bSatisfied)
             {
                 FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Instance, FQuestEnabledEvent(CanonicalTag, Attempt));
-                if (!IsCurrentRun(Run)) return;
+                if (!IsCurrentRun(Offer)) return;
             }
 
             if (!Instance->PrerequisiteExpression.IsAlways())
@@ -3522,6 +3529,16 @@ void UQuestManagerSubsystem::SetQuestDeactivated(FGameplayTag QuestTag, EDeactiv
     // Active node cleanup: Use Node instead of redundant lookup
     if (FQuestLifecycleQuery::IsLive(WorldState, QuestTag))
     {
+        // Release the outgoing activation's handles before user code may rearm this step.
+        UnwireStepTriggerSubscriptions(QuestTag);
+
+        if (TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles>* Handles = DeferredCompletionPrereqHandles.Find(QuestTag))
+        {
+            FPrereqLeafSubscription::UnsubscribeAll(QuestSignalSubsystem, *Handles);
+            DeferredCompletionPrereqHandles.Remove(QuestTag);
+        }
+        DeferredCompletions.Remove(QuestTag);
+
         if (Node)
         {
             // DeactivateInternal invalidates the old activation. Own only its teardown, never
@@ -3544,15 +3561,6 @@ void UQuestManagerSubsystem::SetQuestDeactivated(FGameplayTag QuestTag, EDeactiv
             RemoveStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Live);
             if (!IsCurrentRun(Run)) return;
         }
-        UnwireStepTriggerSubscriptions(QuestTag);
-
-        if (TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles>* Handles = DeferredCompletionPrereqHandles.Find(QuestTag))
-        {
-            FPrereqLeafSubscription::UnsubscribeAll(QuestSignalSubsystem, *Handles);
-            DeferredCompletionPrereqHandles.Remove(QuestTag);
-        }
-        DeferredCompletions.Remove(QuestTag);
-
         // Ancestor walk for Steps. After the Step's Live fact has been cleared, each ancestor container
         // re-derives its Live state. Containers skip - they don't own a Live fact directly to walk away from.
         if (Node && Node->IsStepNode())
@@ -4396,14 +4404,26 @@ void UQuestManagerSubsystem::CheckClassObjectives(FGameplayTag Channel, const FI
     for (const auto& [Tag, Class] : ClassFilteredSteps)
         if (Event->TriggeredActor->IsA(Class)) Matches.AddUnique(Tag);
 
-    // Callbacks may remove class filters and start new objectives. Keep the derived payload and the original audience.
-    FInstancedStruct Forwarded(RawEvent);
-    auto& Accepted = Forwarded.GetMutable<FQuestTriggerFiredEvent>().AcceptedTargets;
-    Accepted.Emplace(CaptureActivationTargets(Matches, ETargetScope::LiveObjective));
-    VisitCurrentTargets(Accepted.GetValue(), [&](FGameplayTag Tag, const FQuestRunToken&)
+    if (!Matches.IsEmpty()) PublishTriggerToLiveSteps(MoveTemp(Matches), RawEvent);
+}
+
+void UQuestManagerSubsystem::PublishTriggerToLiveSteps(TArray<FGameplayTag> Channels, FInstancedStruct Payload)
+{
+    if (!QuestSignalSubsystem || Channels.IsEmpty()) return;
+    auto Targets = CaptureActivationTargets(Channels, ETargetScope::LiveObjective);
+    if (Targets.IsEmpty()) return;
+
+    // Aliases notify other observers, but cannot add recipients to this command.
+    if (QuestStateSubsystem)
     {
-        QuestSignalSubsystem->PublishRawMessage(Tag, Forwarded);
-    });
+        for (const auto& Target : Targets)
+            for (FGameplayTag Alias : QuestStateSubsystem->GetAssetScopedAliasTagsForCanonical(Target.Key))
+                Channels.AddUnique(Alias);
+    }
+    // Keep derived payloads intact. The bus deduplicates handlers across channels and the
+    // manager visits each captured activation once, rechecking its lifetime before delivery.
+    Payload.GetMutable<FQuestTriggerFiredEvent>().AcceptedTargets.Emplace(MoveTemp(Targets));
+    QuestSignalSubsystem->PublishMessageOnChannelsRaw(MoveTemp(Channels), Payload);
 }
 
 void UQuestManagerSubsystem::DeferChainToNextNodes(UQuestStep* Step, FGameplayTag OutcomeTag, FName PathIdentity)
@@ -4838,7 +4858,7 @@ void UQuestManagerSubsystem::SetQuestPendingGiver(FGameplayTag QuestTag)
     }
 
     UQuestNodeBase* const Node = LoadedNodeInstances.FindRef(QuestTag.GetTagName());
-    const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : nullptr);
+    const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : nullptr, Cast<UQuestStep>(Node));
     AddStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::PendingGiver);
     if (!IsCurrentRun(Run)) return;
     UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("SetQuestPendingGiver: '%s'"), *QuestTag.ToString());

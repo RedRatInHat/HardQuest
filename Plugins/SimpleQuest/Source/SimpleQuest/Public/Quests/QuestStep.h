@@ -66,7 +66,7 @@ public:
 	 * restored WorldState marks Live. IncomingParams is the caller's saved runtime input (FQuestEntryArrival::
 	 * ActivationParamsSnapshot); the Step's authored config re-derives here from its own UPROPERTYs.
 	 */
-	void RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag);
+	bool RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag);
 
 protected:
 	virtual void ActivateInternal(FGameplayTag InContextualTag) override;

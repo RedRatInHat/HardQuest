@@ -618,6 +618,8 @@ private:
 	enum class ETargetScope : uint8 { Run, LiveObjective };
 	FQuestDispatchTargets CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags,
 		ETargetScope Scope = ETargetScope::Run) const;
+	// Both watched channels and class filters describe one fire, regardless of the number of matching names.
+	void PublishTriggerToLiveSteps(TArray<FGameplayTag> Channels, FInstancedStruct Payload);
 	FQuestDispatchTargets CaptureGiveTargets(FGameplayTag QuestTag) const;
 	bool HasCurrentActivationTarget(const FQuestDispatchTargets& Targets) const;
     void VisitCurrentTargets(const FQuestDispatchTargets& Targets,

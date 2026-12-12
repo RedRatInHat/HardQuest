@@ -94,9 +94,9 @@ void UQuestStep::InstantiateLiveObjective(const FQuestObjectiveAuthoredConfig& A
 	LiveObjective->DispatchOnObjectiveActivated(Authored, Runtime, InContextualTag);
 }
 
-void UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag)
+bool UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag)
 {
-	++ObjectiveRunSerial;
+	const uint64 Run = ++ObjectiveRunSerial;
 	// Rebuild the runtime context from the saved snapshot: the caller's incoming half, plus a Restored provenance stamp
 	// so the objective can suppress first-activation side effects. The authored half re-derives from this Step.
 	FQuestObjectiveRuntimeContext Runtime;
@@ -109,6 +109,7 @@ void UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& Incomin
 	ReceivedRuntimeContext = Runtime;
 
 	InstantiateLiveObjective(BuildAuthoredConfig(), Runtime, InContextualTag);
+	return Run == ObjectiveRunSerial;
 }
 
 void UQuestStep::DeactivateInternal(FGameplayTag InContextualTag)

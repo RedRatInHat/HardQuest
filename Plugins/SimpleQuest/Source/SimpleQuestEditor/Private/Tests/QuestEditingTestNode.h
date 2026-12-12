@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Events/QuestEndedEvent.h"
+#include "Events/QuestTriggerDeactivatedEvent.h"
 #include "Components/QuestGiverComponent.h"
 #include "Events/QuestBlockedEvent.h"
 #include "Events/QuestProgressEvent.h"
@@ -86,6 +87,8 @@ public:
 		RunOnce();
 	}
 
+	UFUNCTION()
+	void OnTriggerRemoved(FGameplayTag Tag, FGameplayTag Channel, FQuestTriggerDeactivatedEvent Event) { RunOnce(); }
 	int32 TriggerFeedback = 0;
 	void CountFeedback(FGameplayTag, const FInstancedStruct&) { ++TriggerFeedback; }
 

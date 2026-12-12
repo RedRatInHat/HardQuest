@@ -239,8 +239,6 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
     struct FStepDispatch
     {
         TArray<FGameplayTag> Channels;
-        TOptional<FQuestDispatchTargets> Targets;
-        bool bIsLive = false;
         TArray<FQuestActivationBlocker> StructuralBlockers;
     };
     TArray<FStepDispatch> Dispatches;
@@ -258,10 +256,10 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
         if (StateSubsystem) Blockers = StateSubsystem->QueryQuestActivationBlockers(StepTag);
 
         FStepDispatch Dispatch;
-        for (const FQuestActivationBlocker& Blocker : Blockers)
+        const bool bIsLive = Blockers.ContainsByPredicate([](const FQuestActivationBlocker& Blocker)
         {
-            if (Blocker.Reason == EQuestActivationBlocker::AlreadyLive) { Dispatch.bIsLive = true; break; }
-        }
+            return Blocker.Reason == EQuestActivationBlocker::AlreadyLive;
+        });
 
         // Resolve watched-tag perspective to canonical + all aliases. The designer's authored StepTagsToTrigger may
         // hold any perspective form (canonical on standalone content; alias on LinkedQuestline content); the
@@ -274,6 +272,7 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
             for (const FGameplayTag& Canonical : StateSubsystem->ResolveCanonicalTags(StepTag))
             {
                 Dispatch.Channels.AddUnique(Canonical);
+                if (bIsLive && Manager) continue;
                 for (const FGameplayTag& Alias : StateSubsystem->GetAssetScopedAliasTagsForCanonical(Canonical))
                 {
                     Dispatch.Channels.AddUnique(Alias);
@@ -282,52 +281,30 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
         }
         if (Dispatch.Channels.IsEmpty()) Dispatch.Channels.Add(StepTag);
 
-        // Filter to structural blockers - the user-actionable subset. Other reasons (NotPendingGiver, UnknownQuest)
-        // mean the step isn't yet activated; trigger fires against those aren't surfaced.
-        if (!Dispatch.bIsLive)
-        {
-            Dispatch.StructuralBlockers = Blockers.FilterByPredicate([](const FQuestActivationBlocker& B)
-            {
-                return B.Reason == EQuestActivationBlocker::Blocked || B.Reason == EQuestActivationBlocker::PrereqUnmet;
-            });
-        }
-        if (Dispatch.bIsLive)
+        if (bIsLive)
         {
             for (auto Channel : Dispatch.Channels) LiveChannels.AddUnique(Channel);
+            continue;
         }
-        else if (!Dispatch.StructuralBlockers.IsEmpty())
+        Dispatch.StructuralBlockers = Blockers.FilterByPredicate([](const FQuestActivationBlocker& B)
         {
-            Dispatches.Add(MoveTemp(Dispatch));
-        }
+            return B.Reason == EQuestActivationBlocker::Blocked || B.Reason == EQuestActivationBlocker::PrereqUnmet;
+        });
+        if (!Dispatch.StructuralBlockers.IsEmpty()) Dispatches.Add(MoveTemp(Dispatch));
     }
 
-    // One fire has one set of recipients, even when multiple watched names overlap.
     if (!LiveChannels.IsEmpty())
     {
-        FStepDispatch Live;
-        Live.bIsLive = true;
-        Live.Channels = MoveTemp(LiveChannels);
-        if (Manager) Live.Targets.Emplace(Manager->CaptureActivationTargets(Live.Channels, UQuestManagerSubsystem::ETargetScope::LiveObjective));
-        Dispatches.Insert(MoveTemp(Live), 0);
+        const FQuestTriggerFiredEvent Event(TriggeredActor, Instigator, Context.CustomData, this, Context.CustomTag);
+        if (Manager) Manager->PublishTriggerToLiveSteps(MoveTemp(LiveChannels), FInstancedStruct::Make<FQuestTriggerFiredEvent>(Event));
+        else SignalSubsystem->PublishMessageOnChannels(MoveTemp(LiveChannels), Event);
     }
     for (FStepDispatch& Dispatch : Dispatches)
     {
         if (Manager && Session != Manager->GetSessionGeneration()) return;
-        if (Dispatch.bIsLive)
-        {
-            if (Dispatch.Targets && !Manager->HasCurrentActivationTarget(*Dispatch.Targets)) continue;
-            FQuestTriggerFiredEvent Event(TriggeredActor, Instigator, Context.CustomData, this, Context.CustomTag);
-            Event.AcceptedTargets = MoveTemp(Dispatch.Targets);
-            SignalSubsystem->PublishMessageOnChannels(MoveTemp(Dispatch.Channels), Event);
-            continue;
-        }
-        if (!Dispatch.StructuralBlockers.IsEmpty())
-        {
-            // Canonical identity for the event payload - first channel in the set after resolve, matches
-            // FQuestPublish::OnAllNodeTags semantics where Event.QuestTag is set to the canonical ContextualTag.
-            const FGameplayTag IdentityTag = Dispatch.Channels[0];
-            SignalSubsystem->PublishMessageOnChannels(MoveTemp(Dispatch.Channels), FQuestProgressRefusedEvent(IdentityTag, Dispatch.StructuralBlockers, EchoContext));
-        }
+        const FGameplayTag IdentityTag = Dispatch.Channels[0];
+        SignalSubsystem->PublishMessageOnChannels(MoveTemp(Dispatch.Channels),
+            FQuestProgressRefusedEvent(IdentityTag, Dispatch.StructuralBlockers, EchoContext));
     }
 }
 
@@ -351,25 +328,16 @@ void UQuestTriggerComponent::AddTagsToTrigger(const FGameplayTagContainer& Tags)
 
 void UQuestTriggerComponent::RemoveTagsFromTrigger(const FGameplayTagContainer& Tags)
 {
-    for (const FGameplayTag& Tag : Tags)
+    const TArray<FGameplayTag> RemovedTags = Tags.GetGameplayTagArray();
+    for (const FGameplayTag& Tag : RemovedTags)
     {
         if (!StepTagsToTrigger.HasTagExact(Tag)) continue;
         StepTagsToTrigger.RemoveTag(Tag);
 
         if (bRegistered)
         {
-            // If this trigger is currently active for the step (OnTriggerActivated fired and the step-end tracking is
-            // live), fire the closing half of the pair so adopters bound to OnQuestTriggerDeactivated tear down -
-            // un-watching mid-activation must not strand the trigger visually "on". Manual reason = step lifecycle
-            // untouched, trigger audience only; local broadcast, so other components watching the step are unaffected.
-            if (ActiveStepEndHandles.Contains(Tag) && OnQuestTriggerDeactivated.IsBound())
-            {
-                OnQuestTriggerDeactivated.Broadcast(Tag, Tag,
-                    FQuestTriggerDeactivatedEvent(Tag, EQuestTriggerEndReason::Manual, FGameplayTag(), FQuestObjectiveTriggerContext()));
-            }
-
-            // Releases the five trigger subscriptions recorded against this Step. There is no observer source or
-            // lifecycle bookkeeping to clear anymore - a Trigger holds neither.
+            // Finish detaching before a listener can register a new watch for the same step.
+            const bool bWasActive = ActiveStepEndHandles.Contains(Tag);
             UnsubscribeHandlesForTag(SubscriptionHandlesByTag, Tag);
 
             if (UGameInstance* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr)
@@ -379,7 +347,12 @@ void UQuestTriggerComponent::RemoveTagsFromTrigger(const FGameplayTagContainer& 
                     StateSubsystem->UnregisterTriggerSource(this, Tag);
                 }
             }
-            OnTriggerStepEnded(Tag);  // clears the live step-end state (keyed by canonical; correct for the common case)
+            OnTriggerStepEnded(Tag);
+            if (bWasActive)
+            {
+                OnQuestTriggerDeactivated.Broadcast(Tag, Tag,
+                    FQuestTriggerDeactivatedEvent(Tag, EQuestTriggerEndReason::Manual, FGameplayTag(), FQuestObjectiveTriggerContext()));
+            }
         }
     }
 }

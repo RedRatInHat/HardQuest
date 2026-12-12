@@ -1346,7 +1346,7 @@ enum class ECase : uint8
 	DeferredCompletionAfterRename, DeferredCompletionAfterRenameInQuestlinePath, EndRunCancelsReplayBatch,
 	EndRunCancelsRootEntry, EndRunCancelsContainerEntry, EndRunCancelsContainerEntryFromTarget,
 	CaptureWaitsForBlockAndDeactivate, DeferredCompletionAfterFinalProgress, ImportedRootsOwnTheirSaveState,
-	ImportedRootsLegacyForward, ImportedRootsLegacyReverse, ImportedRootsLegacyAutomatic,
+	ImportedRootsLegacyForward, ImportedRootsLegacyReverse, ImportedRootsLegacyAutomatic, ImportedRootsLegacyMixed,
 };
 
 struct FExample
@@ -1430,6 +1430,7 @@ const FExample ImportedRootsCases[] =
 	{TEXT("ImportedRootsLegacyForward"), ECase::ImportedRootsLegacyForward},
 	{TEXT("ImportedRootsLegacyReverse"), ECase::ImportedRootsLegacyReverse},
 	{TEXT("ImportedRootsLegacyAutomatic"), ECase::ImportedRootsLegacyAutomatic},
+	{TEXT("ImportedRootsLegacyMixed"), ECase::ImportedRootsLegacyMixed},
 };
 
 // All scenarios use the same two sources. Each contract owns its setup beyond that point.
@@ -1955,7 +1956,7 @@ struct FImportedRootsScenario : FDeferredEntry
 	bool Check()
 	{
 		if (!PrepareDeferred()) return false;
-		const bool bAmbiguousLegacy = Mode == ECase::ImportedRootsLegacyForward || Mode == ECase::ImportedRootsLegacyReverse || Mode == ECase::ImportedRootsLegacyAutomatic;
+		const bool bAmbiguousLegacy = Mode == ECase::ImportedRootsLegacyForward || Mode == ECase::ImportedRootsLegacyReverse || Mode == ECase::ImportedRootsLegacyAutomatic || Mode == ECase::ImportedRootsLegacyMixed;
 		auto* ProgressStep = AddNode<UQuestlineNode_Step>(*Root);
 		ProgressStep->NodeLabel = FText::FromString(TEXT("Progress"));
 		ProgressStep->ObjectiveClass = UCountingQuestObjective::StaticClass();
@@ -2075,7 +2076,8 @@ struct FImportedRootsScenario : FDeferredEntry
 					USimpleQuestBlueprintLibrary::ApplyQuestSnapshot(&World, Snapshot, false);
 					const int32 FirstIndex = (Mode == ECase::ImportedRootsLegacyReverse) ? 1 : 0;
 					USimpleQuestBlueprintLibrary::RestoreQuestline(&World, Imports[FirstIndex]);
-					USimpleQuestBlueprintLibrary::RestoreQuestline(&World, Imports[1 - FirstIndex]);
+					if (Mode == ECase::ImportedRootsLegacyMixed) USimpleQuestBlueprintLibrary::RestoreQuestGraphs(&World);
+					else USimpleQuestBlueprintLibrary::RestoreQuestline(&World, Imports[1 - FirstIndex]);
 				}
 			}
 			else
