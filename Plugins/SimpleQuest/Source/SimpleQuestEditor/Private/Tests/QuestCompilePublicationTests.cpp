@@ -1049,6 +1049,8 @@ bool FQuestLegacyPlacementOwner::RunTest(const FString& Scenario)
 		Parent.Graph->QuestlineEdGraph->AddNode(Comment);
 		Parent.Package->SetDirtyFlag(true);
 		TestTrue(TEXT("The published placement still belongs to the Child while Parent has a comment draft"), Compiler.Compile(Child.Graph));
+		TestTrue(TEXT("Reading the old published placement leaves the parent's file available for its next save"),
+			UPackage::SavePackage(Parent.Package, Parent.Graph, *Filename, Args));
 	}
 	else if (Scenario == TEXT("SavedDraftRetargetsLegacyParent"))
 	{

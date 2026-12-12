@@ -64,6 +64,7 @@
 #include "Serialization/ArchiveObjectCrc32.h"
 #include "Toolkit/QuestlineGraphEditor.h"
 #include "Types/QuestPinRole.h"
+#include "UObject/Linker.h"
 #include "UObject/LinkerInstancingContext.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UObjectGlobals.h"
@@ -544,7 +545,10 @@ static UQuestlineGraph* LoadSavedQuestline(const FAssetData& Asset)
 	if (Request == INDEX_NONE) return nullptr;
 	FlushAsyncLoading(Request);
 	UPackage* Package = FindPackage(nullptr, *ReadbackName.ToString());
-	return Package ? FindObjectFast<UQuestlineGraph>(Package, Asset.AssetName) : nullptr;
+	if (!Package) return nullptr;
+	// The snapshot is loaded. Release its linker so the editor can replace the original file immediately.
+	ResetLoaders(Package);
+	return FindObjectFast<UQuestlineGraph>(Package, Asset.AssetName);
 }
 
 FSoftObjectPath FQuestlineGraphCompiler::FindLegacyPlacementSource(const UQuestlineGraph& Parent, const UQuestNodeBase& Placement)
