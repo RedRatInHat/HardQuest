@@ -83,6 +83,9 @@ public:
     /** Collect compiled renames for this batch. Save batches hold them until the asset saves. */
     virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames) = 0;
 
+    /** Whether a preview, save, or retry still needs this canonical tag as a redirect source. */
+    virtual bool HasPendingTagRenameSource(FName Tag) const { return false; }
+
     /**
      * Collects every UQuestlineGraph asset connected to Primary via LinkedQuestline references - both forward
      * (assets Primary references) and backward (assets that reference Primary), transitively closed with a

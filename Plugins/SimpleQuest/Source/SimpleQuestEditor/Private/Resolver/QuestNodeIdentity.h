@@ -59,6 +59,8 @@ FString ResolveQuestLevelToGuid(const FString& LevelName, const TMap<FString, FS
  */
 bool IsQuestInstancedBearing(const FProperty* Prop);
 
+FString ExportQuestChildMapKey(const FProperty& KeyProperty, const void* Key);
+
 /**
  * One child the instanced walk found. Two shapes, because two things are authored in place: a UObject subobject
  * (a reward) and the contents of a struct - an FInstancedStruct's (a generic reward's payload) or a plain struct that

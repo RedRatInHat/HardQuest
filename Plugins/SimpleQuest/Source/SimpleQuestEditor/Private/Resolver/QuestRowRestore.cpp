@@ -111,7 +111,9 @@ bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataVal
 			{
 				FText Parsed;
 				const TCHAR* Buffer = *Value.StringForm;
-				if (FTextStringHelper::ReadFromBuffer(Buffer, Parsed))
+				// The TSV exporter writes full UE text literals. Hand-authored cells can still carry bare text.
+				const TCHAR* End = FTextStringHelper::ReadFromBuffer(Buffer, Parsed, nullptr, nullptr, true);
+				if ((End && *End == 0) || FTextStringHelper::ReadFromBuffer(Buffer, Parsed))
 				{
 					TextProp->SetPropertyValue(ValuePtr, Parsed);
 					return true;

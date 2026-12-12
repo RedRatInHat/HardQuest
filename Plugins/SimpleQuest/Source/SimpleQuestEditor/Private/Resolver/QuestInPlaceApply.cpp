@@ -543,10 +543,8 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 		// Kind is ChildAdded names one that does not yet, and ChildRemoved names one that should stop existing.
 		// Neither is a property write, which is why Kind was ignored here and those changes were planned, displayed,
 		// and silently never performed.
-		// ReattachQuestInstancedChildren is the operation, unchanged from the fresh path: it rebuilds a property's instanced
-		// contents from the rows, and it ALREADY carries the contract the planner used to decide there was a change
-		// at all - a property the source says nothing about is left alone, and one it describes is replaced
-		// wholesale. Running it first means the value writes below land on the children that will actually survive.
+		// Reconcile authored membership while retaining matching children and their values. The value changes below
+		// are the only writes to retained objects, so Preserve and Reset still mean what the plan showed.
 		const bool bChildTopologyChanged = Entry.Changes.ContainsByPredicate([](const FQuestPropertyChange& C)
 		{
 			return C.Kind != EQuestPropertyChangeKind::Edit;
@@ -556,7 +554,7 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			Object->Modify();
 			TSet<FString> Consumed;
 			TArray<FString> ChildWarnings;
-			ReattachQuestInstancedChildren(Object, Entry.Key, Bundle, Consumed, ChildWarnings);
+			ReattachQuestInstancedChildren(Object, Entry.Key, Bundle, Consumed, ChildWarnings, EQuestChildImportMode::Reconcile);
 			OutResult.Skipped.Append(ChildWarnings);
 			++OutResult.PropertiesWritten;   // the rebuild IS a write; counting zero would report a no-op run
 		}

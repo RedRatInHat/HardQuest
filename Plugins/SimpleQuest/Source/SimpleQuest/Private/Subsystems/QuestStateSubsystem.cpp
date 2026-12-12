@@ -994,6 +994,9 @@ FSimpleQuestSaveSnapshot UQuestStateSubsystem::CaptureSnapshot() const
 
 bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapshot)
 {
+	if (Snapshot.Version == FSimpleQuestSaveSnapshot::InvalidVersion || bApplyingSnapshot || bCapturingSnapshot) return false;
+	const TGuardValue<bool> Applying(bApplyingSnapshot, true);
+
 	if (Snapshot.Version != FSimpleQuestSaveSnapshot::CurrentVersion)
 	{
 		// Session A is single-version; future versions migrate here. Best-effort restore for now.

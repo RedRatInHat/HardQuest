@@ -18,12 +18,14 @@ public:
 	FGuid ExpectedReward;
 	int32 Grants = 0;
 	TArray<int32> Amounts;
+	TFunction<void()> FirstGrant;
 
 	void OnReward(FGameplayTag, const FQuestRewardGrantedEvent& Event)
 	{
 		if (Event.Grant.RewardGuid != ExpectedReward) return;
 		++Grants;
 		if (const auto* Amount = Event.Grant.CustomData.GetPtr<FQuestRewardAmount>()) Amounts.Add(Amount->Amount);
+		if (Grants == 1 && FirstGrant) FirstGrant();
 	}
 };
 

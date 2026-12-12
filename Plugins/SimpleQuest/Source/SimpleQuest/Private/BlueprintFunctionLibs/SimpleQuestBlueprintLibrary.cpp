@@ -268,14 +268,23 @@ void USimpleQuestBlueprintLibrary::RestoreQuestline(const UObject* WorldContext,
 
 void USimpleQuestBlueprintLibrary::ApplyQuestSnapshot(const UObject* WorldContext, const FSimpleQuestSaveSnapshot& Snapshot, bool bRestoreOnNextLevelLoad)
 {
+    TryApplyQuestSnapshot(WorldContext, Snapshot, bRestoreOnNextLevelLoad);
+}
+
+bool USimpleQuestBlueprintLibrary::TryApplyQuestSnapshot(const UObject* WorldContext, const FSimpleQuestSaveSnapshot& Snapshot, bool bRestoreOnNextLevelLoad)
+{
     UQuestStateSubsystem* QSS = GetQuestStateSubsystem(WorldContext);
     if (!QSS)
     {
         UE_LOG(LogSimpleQuest, Warning, TEXT("ApplyQuestSnapshot: no QuestStateSubsystem for the given world context; nothing applied."));
-        return;
+        return false;
     }
 
-    QSS->ApplySnapshot(Snapshot);   // restore facts + registries (synchronous)
+    if (!QSS->ApplySnapshot(Snapshot))
+    {
+        UE_LOG(LogSimpleQuest, Verbose, TEXT("ApplyQuestSnapshot: invalid snapshot or a snapshot operation is in progress."));
+        return false;
+    }
 
     if (UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext))
     {
@@ -285,6 +294,7 @@ void USimpleQuestBlueprintLibrary::ApplyQuestSnapshot(const UObject* WorldContex
             Manager->ArmRestoreOnNextLevelLoad();
         }
     }
+    return true;
 }
 
 void USimpleQuestBlueprintLibrary::RestoreQuestGraphs(const UObject* WorldContext)
@@ -331,14 +341,33 @@ void USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(const UObject* WorldC
 
 FSimpleQuestSaveSnapshot USimpleQuestBlueprintLibrary::CaptureQuestState(const UObject* WorldContext)
 {
-    FSimpleQuestSaveSnapshot Snapshot{};
+    FSimpleQuestSaveSnapshot Snapshot;
+    if (TryCaptureQuestState(WorldContext, Snapshot) != EQuestSnapshotCaptureResult::Captured)
+    {
+        UE_LOG(LogSimpleQuest, Warning, TEXT("CaptureQuestState: no settled quest state to capture. Use TryCaptureQuestState before writing a save."));
+    }
+    return Snapshot;
+}
+
+EQuestSnapshotCaptureResult USimpleQuestBlueprintLibrary::TryCaptureQuestState(const UObject* WorldContext, FSimpleQuestSaveSnapshot& OutSnapshot)
+{
+    OutSnapshot = FSimpleQuestSaveSnapshot{};
+    OutSnapshot.Version = FSimpleQuestSaveSnapshot::InvalidVersion;
 
     UQuestStateSubsystem* QSS = GetQuestStateSubsystem(WorldContext);
-    if (!QSS)
+    UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext);
+    if (!QSS) return EQuestSnapshotCaptureResult::Unavailable;
+
+    if (QSS->bApplyingSnapshot || QSS->bCapturingSnapshot || (Manager &&
+        (Manager->bAdvancingQuestState || Manager->bReplayingParkedActivations || Manager->DeactivationCascadeDepth > 0
+            || !Manager->ChainRecursionTags.IsEmpty()
+            || !Manager->PendingRestoreGraphs.IsEmpty() || Manager->bRestoreBatchInFlight || Manager->ManualRestoresInFlight > 0)))
     {
-        UE_LOG(LogSimpleQuest, Warning, TEXT("CaptureQuestState: no QuestStateSubsystem for the given world context; returning empty snapshot."));
-        return Snapshot;
+        return EQuestSnapshotCaptureResult::Busy;
     }
+    if (Manager && Manager->bRestoreFailed) return EQuestSnapshotCaptureResult::Unavailable;
+
+    const TGuardValue<bool> Capturing(QSS->bCapturingSnapshot, true);
 
     // Drain advancement holds BEFORE the snapshot is taken. Releasing replays every parked activation, so the save
     // records the successor as Live - an ordinary supported state - instead of a pause that would need its own schema.
@@ -346,7 +375,7 @@ FSimpleQuestSaveSnapshot USimpleQuestBlueprintLibrary::CaptureQuestState(const U
     // so no transient-fact mechanism is needed anywhere.
     // THE ORDER IS LOAD-BEARING. Draining after the snapshot would let the released activations change the world after
     // the picture was taken, and they would be lost.
-    if (UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext))
+    if (Manager)
     {
         const int32 Drained = Manager->DrainAdvancementHoldsForCapture();
         if (Drained > 0)
@@ -356,26 +385,28 @@ FSimpleQuestSaveSnapshot USimpleQuestBlueprintLibrary::CaptureQuestState(const U
         }
     }
 
-    Snapshot = QSS->CaptureSnapshot();
+    OutSnapshot = QSS->CaptureSnapshot();
 
     // Record which graphs are in play + which nodes are armed-and-waiting on a prereq, so restore is fully self-driving:
     // the save carries both "which graphs to rebuild" and "which deferred activations to re-arm."
-    if (UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext))
+    if (Manager)
     {
-        Snapshot.ActiveGraphs = Manager->GetKnownLoadedGraphPaths().Array();
-        Manager->CaptureDeferredQuestState(Snapshot);
-        Snapshot.ObjectiveStates = Manager->CaptureObjectiveStates();
+        OutSnapshot.ActiveGraphs = Manager->GetKnownLoadedGraphPaths().Array();
+        Manager->CaptureDeferredQuestState(OutSnapshot);
+        OutSnapshot.ObjectiveStates = Manager->CaptureObjectiveStates();
     }
 
-    return Snapshot;
+    return EQuestSnapshotCaptureResult::Captured;
 }
 
 void USimpleQuestBlueprintLibrary::RestoreQuestState(const UObject* WorldContext, const FSimpleQuestSaveSnapshot& Snapshot)
 {
     // In-place one-shot: apply the data (+ stash) then immediately rebuild the graphs, all in the current level. For a
     // level-transition load, call ApplyQuestSnapshot BEFORE OpenLevel and RestoreQuestGraphs in the target level instead.
-    ApplyQuestSnapshot(WorldContext, Snapshot);
-    RestoreQuestGraphs(WorldContext);
+    if (TryApplyQuestSnapshot(WorldContext, Snapshot, false))
+    {
+        RestoreQuestGraphs(WorldContext);
+    }
 }
 
 void USimpleQuestBlueprintLibrary::LogSimpleQuestMessage(const FString& Message, EQuestLogLevel Level)

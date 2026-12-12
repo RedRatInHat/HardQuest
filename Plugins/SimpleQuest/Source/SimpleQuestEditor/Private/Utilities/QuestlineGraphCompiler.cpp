@@ -970,6 +970,19 @@ bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
 	Pending->CompiledEditorNodes = MoveTemp(AllCompiledEditorNodes);
 	Pending->CompiledQuestTags = MoveTemp(AllCompiledQuestTags);
 	if (bHasErrors) return false;
+
+	for (const auto& [Tag, Node] : Pending->CompiledNodes)
+	{
+		if (!Node) continue;
+		const UQuestNodeBase* Previous = InGraph->GetCompiledNodes().FindRef(Tag).Get();
+		if (Previous && Previous->GetQuestGuid() == Node->GetQuestGuid()) continue;
+		if ((Previous && Previous->GetQuestGuid().IsValid()) || FSimpleQuestEditorUtilities::IsReservedTagRenameSource(Tag))
+		{
+			AddError(FString::Printf(TEXT("Cannot publish '%s': its canonical tag belongs to another node or redirects old references."),
+				*Tag.ToString()), Pending->CompiledEditorNodes.FindRef(Tag));
+		}
+	}
+	if (bHasErrors) return false;
 	
 	// This graph's own questline-level rewards, harvested under its root identity (linked children are harvested
 	// separately inside the LinkedQuestline recursion below, each under its own inner identity).
@@ -1146,11 +1159,19 @@ bool FQuestlineGraphCompiler::PublishCompiledGraph(UQuestlineGraph& Asset, UQues
 	};
 	TArray<FExportLocation> Relocated;
 	Relocated.Reserve(Previous.Num() + Exports.Num());
+	const bool bRecordTransaction = GUndo && Asset.HasAnyFlags(RF_Transactional);
+	const ERenameFlags MoveFlags = bRecordTransaction ? REN_DontCreateRedirectors | REN_DoNotDirty : Flags;
+	if (bRecordTransaction)
+	{
+		// The compiled object pointers and their Outer/name changes must be restored by the same edit transaction.
+		Asset.Modify(false);
+	}
 	auto Move = [&](UObject* Object, UObject* Outer, FName Name)
 	{
 		const FExportLocation Original{Object, Object->GetOuter(), Object->GetFName()};
+		if (bRecordTransaction) Object->SetFlags(RF_Transactional);
 		if ((Name.IsNone() || !FindObjectFast<UObject>(Outer, Name))
-			&& Object->Rename(Name.IsNone() ? nullptr : *Name.ToString(), Outer, Flags))
+			&& Object->Rename(Name.IsNone() ? nullptr : *Name.ToString(), Outer, MoveFlags))
 		{
 			Relocated.Add(Original);
 			return true;
@@ -1316,7 +1337,7 @@ void FQuestlineGraphCompiler::CompileNodeRegistration(
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FQuestlineGraphCompiler_CompileNodeRegistration);
 	
-    TMap<FString, UQuestlineNode_ContentBase*> LabelMap;
+    TSet<FName> UsedLabels;
 
     for (UEdGraphNode* Node : Graph->Nodes)
     {
@@ -1336,7 +1357,8 @@ void FQuestlineGraphCompiler::CompileNodeRegistration(
             AddError(FString::Printf(TEXT("[%s] A content node has an empty label. All Quest and Step nodes must have a label before compiling."), *TagPrefix), ContentNode);
             continue;
         }
-    	if (LabelMap.Contains(Label))
+		const FName CanonicalLabel(*Label);
+		if (UsedLabels.Contains(CanonicalLabel))
     	{
     		AddError(FString::Printf(TEXT("[%s] Duplicate node label '%s'. Labels must be unique within a graph."), *TagPrefix, *Label), ContentNode);
     		continue;
@@ -1355,7 +1377,7 @@ void FQuestlineGraphCompiler::CompileNodeRegistration(
     		AddWarning(FString::Printf(TEXT("[%s] Node label '%s' matches a reserved tag segment - compiles to an ambiguous tag (e.g. SimpleQuest.Questline.<...>.%s). "
 				"Recommend renaming. (Warning only - compile proceeds.)"), *TagPrefix, *Label, *Label), ContentNode);
     	}
-    	LabelMap.Add(Label, ContentNode);
+		UsedLabels.Add(CanonicalLabel);
 
     	// TagName computed up-front so wrapper branches can pass it as their inner CompileGraph's container tag
     	// (see CurrentInnerContainerTag save/restore below). Originally computed after the type-cascade; moved up

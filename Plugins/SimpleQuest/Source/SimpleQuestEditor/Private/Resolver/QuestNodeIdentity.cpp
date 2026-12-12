@@ -89,13 +89,12 @@ FString ResolveQuestLevelToGuid(const FString& LevelName, const TMap<FString, FS
 	return LevelName;   // names no node we know - the caller decides whether that is a create or a refusal
 }
 
-namespace
+FString ExportQuestChildMapKey(const FProperty& KeyProperty, const void* Key)
 {
 	// Child keys travel in tab-separated tables, so a map key's exported text must not carry framing characters.
-	FString SanitizeChildKeySegment(const FString& In)
-	{
-		return In.Replace(TEXT("\t"), TEXT("\\t")).Replace(TEXT("\r"), TEXT("")).Replace(TEXT("\n"), TEXT("\\n"));
-	}
+	FString Exported;
+	KeyProperty.ExportTextItem_Direct(Exported, Key, nullptr, nullptr, PPF_None);
+	return Exported.Replace(TEXT("\t"), TEXT("\\t")).Replace(TEXT("\r"), TEXT("")).Replace(TEXT("\n"), TEXT("\\n"));
 }
 
 bool IsQuestInstancedBearing(const FProperty* Prop)
@@ -217,10 +216,9 @@ void ForEachQuestInstancedChild(
 		FScriptMapHelper Helper(Map, ValuePtr);
 		for (FScriptMapHelper::FIterator It(Helper); It; ++It)
 		{
-			FString KeyExport;
-			Map->KeyProp->ExportTextItem_Direct(KeyExport, Helper.GetKeyPtr(It), nullptr, nullptr, PPF_None);
+			const FString KeyExport = ExportQuestChildMapKey(*Map->KeyProp, Helper.GetKeyPtr(It));
 			ForEachQuestInstancedChild(Map->ValueProp, Helper.GetValuePtr(It), OwnerKey,
-			                           FString::Printf(TEXT("%s[%s]"), *PathPrefix, *SanitizeChildKeySegment(KeyExport)), Visit);
+			                           FString::Printf(TEXT("%s[%s]"), *PathPrefix, *KeyExport), Visit);
 		}
 		return;
 	}

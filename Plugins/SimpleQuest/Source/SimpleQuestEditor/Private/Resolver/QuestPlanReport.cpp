@@ -163,6 +163,7 @@ namespace
 		{
 			case EQuestPropertyChangeKind::ChildAdded:   return TEXT("childAdded");
 			case EQuestPropertyChangeKind::ChildRemoved: return TEXT("childRemoved");
+			case EQuestPropertyChangeKind::ChildReplaced: return TEXT("childReplaced");
 			default:                                     return TEXT("edit");
 		}
 	}

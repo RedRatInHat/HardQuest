@@ -878,6 +878,16 @@ static void MergeTagRenames(TMap<FName, FName>& Pending, const TMap<FName, FName
 	}
 }
 
+bool FSimpleQuestEditor::HasPendingTagRenameSource(FName Tag) const
+{
+	if (PendingRedirectWrites.Contains(Tag)) return true;
+	for (const auto& [Graph, Renames] : UnsavedTagRenames)
+	{
+		if (Graph.IsValid() && Renames.Contains(Tag)) return true;
+	}
+	return false;
+}
+
 void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames)
 {
 	for (auto It = UnsavedTagRenames.CreateIterator(); It; ++It)

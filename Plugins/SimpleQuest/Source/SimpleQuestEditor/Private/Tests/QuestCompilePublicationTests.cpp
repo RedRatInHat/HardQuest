@@ -46,6 +46,7 @@
 #include "Subsystems/WorldStateSubsystem.h"
 #include "Tests/QuestCompileRewardObserver.h"
 #include "Tests/QuestGraphFixture.h"
+#include "TimerManager.h"
 #include "Toolkit/QuestlineGraphEditor.h"
 #include "UObject/Linker.h"
 #include "UObject/LinkerInstancingContext.h"
@@ -197,6 +198,61 @@ namespace QuestCompilePublicationTests
 			FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Reward.Experience")),
 			&Observer, &UQuestCompileRewardObserver::OnReward);
 	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestCompileKeepsCanonicalOwner, "SimpleQuest.Compile.KeepsCanonicalTagOwner",
+	QuestCompilePublicationTests::Flags)
+bool FQuestCompileKeepsCanonicalOwner::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	const FString ID = UniqueName();
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/QL_TagOwner")));
+	Fixture.Graph->SetQuestlineID(ID);
+	TArray<UQuestlineNode_Step*> Steps;
+	Fixture.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
+	auto* Owner = Steps[0];
+	auto* Other = Steps[1];
+	Owner->QuestGuid = FGuid::NewGuid();
+	Other->QuestGuid = FGuid::NewGuid();
+	Owner->NodeLabel = FText::FromString(TEXT("Find Cat"));
+	const FText OtherName = Other->NodeLabel;
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Fixture.Graph)) return false;
+	const FGameplayTag Original = StepTag(*Fixture.Graph, TEXT("Find_Cat"));
+	const FName OldName = Original.GetTagName();
+	const UQuestNodeBase* Published = Fixture.Graph->GetCompiledNodes().FindRef(OldName);
+	if (!TestNotNull(TEXT("The exported tag belongs to the first Step"), Published)) return false;
+	ON_SCOPE_EXIT { FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({OldName}); };
+
+	TArray<uint8> UnloadedReference;
+	{
+		FMemoryWriter Writer(UnloadedReference, true);
+		FObjectAndNameAsStringProxyArchive Archive(Writer, false);
+		FGameplayTag Copy = Original;
+		FGameplayTag::StaticStruct()->SerializeItem(Archive, &Copy, nullptr);
+	}
+	Owner->NodeLabel = FText::FromString(TEXT("Search"));
+	FText Reason;
+	TestFalse(TEXT("A canonicalised label cannot take the other Step's last compiled name"),
+		Other->IsLabelAvailable(TEXT("find cat"), Reason));
+	Other->NodeLabel = FText::FromString(TEXT("Find Cat"));
+	AddExpectedMessagePlain(FString::Printf(TEXT("Cannot publish '%s': its canonical tag"), *OldName.ToString()),
+		EAutomationExpectedMessageFlags::Contains, 1);
+	TestFalse(TEXT("Compiler independently refuses a batch with the old tag assigned to the wrong node"), Compiler.Compile(Fixture.Graph));
+	TestTrue(TEXT("A rejected compile preserves the published owner"), Fixture.Graph->GetCompiledNodes().FindRef(OldName).Get() == Published);
+	TestTrue(TEXT("The rejected compile reports no renames"), Compiler.GetDetectedRenames().IsEmpty());
+
+	Other->NodeLabel = OtherName;
+	if (!TestTrue(TEXT("The legitimate rename can still be compiled"), Compiler.Compile(Fixture.Graph))) return false;
+	const FGameplayTag Renamed = StepTag(*Fixture.Graph, TEXT("Search"));
+	const auto* NewOwner = Fixture.Graph->GetCompiledNodes().FindRef(Renamed.GetTagName()).Get();
+	TestTrue(TEXT("The new canonical tag belongs to the same authored Step"), NewOwner && NewOwner->GetAuthoredNodeGuid() == Owner->QuestGuid);
+	TestFalse(TEXT("The historical name stays reserved after publishing the rename"), Other->IsLabelAvailable(TEXT("Find Cat"), Reason));
+	FGameplayTag Reloaded;
+	FMemoryReader Reader(UnloadedReference, true);
+	FObjectAndNameAsStringProxyArchive Archive(Reader, false);
+	FGameplayTag::StaticStruct()->SerializeItem(Archive, &Reloaded, nullptr);
+	return TestEqual(TEXT("A persisted reference resolves to the original owner's new tag"), Reloaded, Renamed);
 }
 
 // REQ-NARRATIVE-AUTHORING. The saved draft and the last runnable version must survive an invalid Objective.
@@ -1617,7 +1673,7 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestDelayedCompletionIdentity, "SimpleQuest.
 	QuestCompilePublicationTests::Flags)
 void FQuestDelayedCompletionIdentity::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("Gate"), TEXT("GateAfterRestore"), TEXT("Wrapper"), TEXT("WrapperAfterRestore")};
+	Names = Commands = {TEXT("Gate"), TEXT("GateAfterRestore"), TEXT("CaptureInFirstGateReward"), TEXT("Wrapper"), TEXT("WrapperAfterRestore")};
 }
 
 bool FQuestDelayedCompletionIdentity::RunTest(const FString& Scenario)
@@ -1625,6 +1681,7 @@ bool FQuestDelayedCompletionIdentity::RunTest(const FString& Scenario)
 	using namespace QuestCompilePublicationTests;
 	const bool bWrapper = Scenario.StartsWith(TEXT("Wrapper"));
 	const bool bRestore = Scenario.EndsWith(TEXT("AfterRestore"));
+	const bool bCaptureDuringGrant = Scenario == TEXT("CaptureInFirstGateReward");
 	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + UniqueName()));
 	Fixture.Graph->SetQuestlineID(UniqueName());
 	auto& Root = *Fixture.Graph->QuestlineEdGraph;
@@ -1694,16 +1751,35 @@ bool FQuestDelayedCompletionIdentity::RunTest(const FString& Scenario)
 		USimpleQuestBlueprintLibrary::ActivateQuest(Game.World, StepTag(*Fixture.Graph, StepPath));
 		if (!Complete(Game, *Fixture.Graph, StepPath, Solved)) return false;
 		if (!TestEqual(TEXT("Only the direct wrapper route grants before the fact"), Observer->Grants, bWrapper ? 2 : 0)) return false;
-		if (!bRestore) return CheckAfterFact(Game, *Observer, 2);
-		Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(Game.World);
-		if (!TestTrue(TEXT("The save captures both waiting events"), Snapshot.DeferredEntryQueues.Num() == 1
-			&& Snapshot.DeferredEntryQueues.CreateConstIterator().Value().Activations.Num() == 2)) return false;
+		if (bCaptureDuringGrant)
+		{
+			Observer->FirstGrant = [&]
+			{
+				FSimpleQuestSaveSnapshot Partial;
+				TestEqual(TEXT("Capture cannot take a partial Gate dispatch"),
+					USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Partial), EQuestSnapshotCaptureResult::Busy);
+				Game.Instance->GetTimerManager().SetTimerForNextTick([&]
+				{
+					TestEqual(TEXT("Capture after dispatch succeeds"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World,
+						Snapshot), EQuestSnapshotCaptureResult::Captured);
+				});
+			};
+			if (!CheckAfterFact(Game, *Observer, 2)) return false;
+			Game.Instance->GetTimerManager().Tick(0.016f);
+		}
+		else
+		{
+			if (!bRestore) return CheckAfterFact(Game, *Observer, 2);
+			Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(Game.World);
+			if (!TestTrue(TEXT("The save captures both waiting events"), Snapshot.DeferredEntryQueues.Num() == 1
+				&& Snapshot.DeferredEntryQueues.CreateConstIterator().Value().Activations.Num() == 2)) return false;
+		}
 	}
 	const FQuestWorld Restored;
 	TStrongObjectPtr<UQuestCompileRewardObserver> Observer(NewObject<UQuestCompileRewardObserver>());
 	ObserveXP(Restored, *Observer, Reward);
 	USimpleQuestBlueprintLibrary::RestoreQuestState(Restored.World, Snapshot);
-	return CheckAfterFact(Restored, *Observer, bWrapper ? 0 : 2);
+	return CheckAfterFact(Restored, *Observer, bWrapper || bCaptureDuringGrant ? 0 : 2);
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestGateForwardMultiplicity, "SimpleQuest.Compile.GateForwardMultiplicity",

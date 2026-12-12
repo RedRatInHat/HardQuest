@@ -42,12 +42,21 @@ void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
     UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("UQuestNodeBase::Activate : '%s' deferring - prerequisite unsatisfied (bBypassPrerequisites would force it Live)"),
         *InContextualTag.ToString());
     
-    OnNodeActivationRefused.ExecuteIfBound(this, InContextualTag);
     DeferActivation(InContextualTag);
+    // Refusal observers can synchronously cancel this attempt or satisfy its prerequisites.
+    OnNodeActivationRefused.ExecuteIfBound(this, InContextualTag);
 }
 
 void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
 {
+    TOptional<TGuardValue<bool>> Updating;
+    if (UGameInstance* Instance = CachedGameInstance.Get())
+    {
+        if (UQuestManagerSubsystem* Manager = Instance->GetSubsystem<UQuestManagerSubsystem>())
+        {
+            Updating.Emplace(Manager->bAdvancingQuestState, true);
+        }
+    }
     CancelDeferredActivation();
     const FQuestObjectiveRuntimeContext Context = PendingActivationContext;
     TGuardValue<const FQuestObjectiveRuntimeContext*> ActiveContext(ExecutingActivation, &Context);

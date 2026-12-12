@@ -4,12 +4,17 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Editor.h"
+#include "EdGraphSchema_K2.h"
+#include "Engine/Blueprint.h"
 #include "Engine/DataTable.h"
+#include "K2Node_VariableGet.h"
+#include "K2Node_VariableSet.h"
 #include "Graph/QuestlineGraphSchema.h"
 #include "HAL/FileManager.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Nodes/QuestlineNode_Entry.h"
 #include "Nodes/QuestlineNode_Exit.h"
 #include "Nodes/QuestlineNode_Knot.h"
@@ -17,6 +22,7 @@
 #include "Nodes/QuestlineNode_Step.h"
 #include "Nodes/Utility/QuestlineNode_Reward.h"
 #include "Objectives/CountingQuestObjective.h"
+#include "Quests/QuestNodeBase.h"
 #include "Quests/QuestlineGraph.h"
 #include "Resolver/QuestBundleDiff.h"
 #include "Resolver/QuestImportMapping.h"
@@ -37,6 +43,8 @@
 #include "Rewards/XPReward.h"
 #include "ScopedTransaction.h"
 #include "Kismet2/StructureEditorUtils.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "Resolver/QuestDataFormatIO.h"
 #include "Resolver/QuestExportOutput.h"
 #include "Resolver/QuestPlanReport.h"
@@ -1463,6 +1471,191 @@ bool FQuestResolver_ApplyImplicitRoot::RunTest(const FString&)
 	return TestTrue(TEXT("A normalized row without a graph field is created in the root"),
 		!Result.bRefused && Result.EntitiesCreated == 1)
 		&& TestTrue(TEXT("An implicit root never claims an unrelated row for deletion"), Root->Nodes.Contains(Unmentioned));
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_PreserveRewardMembership, "SimpleQuest.Resolver.Apply.PreserveRewardMembership", TestFlags)
+bool FQuestResolver_PreserveRewardMembership::RunTest(const FString&)
+{
+	const FString ID = TEXT("RewardMembership_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
+	Fixture.Graph->SetQuestlineID(ID);
+	FGraphNodeCreator<UQuestlineNode_Reward> Creator(*Fixture.Graph->QuestlineEdGraph);
+	auto* Owner = Creator.CreateNode();
+	Creator.Finalize();
+	for (UEdGraphNode* Node : Fixture.Graph->QuestlineEdGraph->Nodes)
+	{
+		if (auto* QuestNode = Cast<UQuestlineNodeBase>(Node); QuestNode && !QuestNode->QuestGuid.IsValid())
+		{
+			QuestNode->QuestGuid = FGuid::NewGuid();
+		}
+	}
+	auto* Existing = NewObject<UXPReward>(Owner, NAME_None, RF_Transactional);
+	auto* Added = NewObject<UXPReward>(Owner, NAME_None, RF_Transactional);
+	Existing->RewardGuid = FGuid::NewGuid();
+	Added->RewardGuid = FGuid::NewGuid();
+	const auto* Amount = FindFProperty<FIntProperty>(UXPReward::StaticClass(), TEXT("Amount"));
+	if (!Amount) return false;
+	Amount->SetPropertyValue_InContainer(Added, 20);
+	Owner->Rewards = {Existing, Added};
+	TMap<FString, FString> Files;
+	FString Error;
+	TArray<FString> Warnings;
+	auto& Module = ISimpleQuestEditorModule::Get();
+	if (!TestTrue(TEXT("Export the two rewards using the stock TSV exporter"),
+		Module.ExportQuestline(Fixture.Graph, TEXT("TSV"), nullptr, Files, Warnings, Error))) return false;
+	Owner->Rewards.RemoveAt(1);
+	Amount->SetPropertyValue_InContainer(Existing, 10);
+
+	const auto Apply = [&](bool bReset)
+	{
+		FQuestInPlacePlan Reviewed, Applied;
+		if (!Module.PlanInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, bReset, Reviewed, Error))
+		{
+			AddError(Error);
+			return false;
+		}
+		const FScopedTransaction Transaction(NSLOCTEXT("QuestResolverTests", "ApplyRewardMembership", "Apply reward membership"));
+		if (!Module.ApplyInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, bReset, false, Reviewed, Applied, Error))
+		{
+			AddError(Error);
+			return false;
+		}
+		for (const FString& Refusal : Applied.Refusals) AddError(Refusal);
+		return Applied.Refusals.IsEmpty();
+	};
+	const auto Matches = [&](int32 Count, int32 ExpectedAmount)
+	{
+		return Owner->Rewards.Num() == Count && Owner->Rewards[0].Get() == Existing
+			&& Amount->GetPropertyValue_InContainer(Existing) == ExpectedAmount
+			&& (Count == 1 || (Owner->Rewards[1]->RewardGuid == Added->RewardGuid
+				&& Amount->GetPropertyValue_InContainer(Owner->Rewards[1].Get()) == 20));
+	};
+	if (!TestTrue(TEXT("Apply the exported membership with Preserve"), Apply(false))) return false;
+	TestTrue(TEXT("Preserve retains the edited reward object and value"), Matches(2, 10));
+	TestTrue(TEXT("Undo retains A10 and removes B20"), GEditor->UndoTransaction() && Matches(1, 10));
+	TestTrue(TEXT("Redo retains A10 and restores B20"), GEditor->RedoTransaction() && Matches(2, 10));
+	if (!GEditor->UndoTransaction() || !TestTrue(TEXT("Apply the same TSV with Reset"), Apply(true))) return false;
+	TestTrue(TEXT("Reset returns A to zero and restores B20"), Matches(2, 0));
+	TestTrue(TEXT("Undo of Reset restores A10"), GEditor->UndoTransaction() && Matches(1, 10));
+
+	UPackage* Package = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_Blueprint")));
+	UBlueprint* BP = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), Package, TEXT("BP_RewardReference"), BPTYPE_Normal);
+	FEdGraphPinType Type;
+	Type.PinCategory = UEdGraphSchema_K2::PC_Int;
+	Type.ContainerType = EPinContainerType::Array;
+	const FName ArrayName(TEXT("Amounts"));
+	if (!BP || !FBlueprintEditorUtils::AddMemberVariable(BP, ArrayName, Type)) return false;
+	FKismetEditorUtilities::CompileBlueprint(BP);
+	UObject* Defaults = BP->GeneratedClass->GetDefaultObject();
+	Defaults->SetFlags(RF_Transactional);
+	const auto* ArrayProperty = FindFProperty<FArrayProperty>(Defaults->GetClass(), ArrayName);
+	if (!ArrayProperty) return false;
+	const auto Amounts = [&]{ return FScriptArrayHelper(ArrayProperty, ArrayProperty->ContainerPtrToValuePtr<void>(Defaults)); };
+	const auto AppendAmount = [&](int32 Value)
+	{
+		auto Array = Amounts();
+		*reinterpret_cast<int32*>(Array.GetRawPtr(Array.AddValue())) = Value;
+	};
+	const auto NativeMatches = [&](int32 Count)
+	{
+		auto Array = Amounts();
+		return Array.Num() == Count && *reinterpret_cast<const int32*>(Array.GetRawPtr(0)) == 10
+			&& (Count == 1 || *reinterpret_cast<const int32*>(Array.GetRawPtr(1)) == 20);
+	};
+	AppendAmount(10);
+	{
+		const FScopedTransaction Transaction(NSLOCTEXT("QuestResolverTests", "AddBlueprintArrayValue", "Add Blueprint array value"));
+		Defaults->Modify();
+		AppendAmount(20);
+	}
+	TestTrue(TEXT("The native Blueprint edit leaves A10 beside B20"), NativeMatches(2));
+	TestTrue(TEXT("Native Undo and SimpleQuest Undo have the same result"), GEditor->UndoTransaction() && NativeMatches(1));
+	return TestTrue(TEXT("Native Redo and SimpleQuest Redo have the same result"), GEditor->RedoTransaction() && NativeMatches(2));
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_TagRenameUndo, "SimpleQuest.Resolver.Apply.TagRenameUndo", TestFlags)
+bool FQuestResolver_TagRenameUndo::RunTest(const FString&)
+{
+	const FString ID = TEXT("TagRenameUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
+	Fixture.Graph->SetQuestlineID(ID);
+	TArray<UQuestlineNode_Step*> Steps;
+	Fixture.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
+	auto* Step = Steps[0];
+	Step->QuestGuid = FGuid::NewGuid();
+	const FText Original = Step->NodeLabel;
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Fixture.Graph)) return false;
+	const FGameplayTag Old = FSimpleQuestEditorUtilities::FindCompiledTagForNode(Step);
+	if (!TestTrue(TEXT("The original Step has a registered tag"), Old.IsValid())) return false;
+	ON_SCOPE_EXIT { FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({Old.GetTagName()}); };
+
+	UPackage* TablePackage = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_Table")));
+	auto* Table = NewObject<UDataTable>(TablePackage, TEXT("DT_Reference"), RF_Public | RF_Standalone | RF_Transactional);
+	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	const FName RowName(TEXT("Row"));
+	FQuestResolverTestRow Row;
+	Row.outcome = Old;
+	Table->AddRow(RowName, Row);
+	ON_SCOPE_EXIT { TablePackage->SetDirtyFlag(false); };
+	const auto TableTag = [&]
+	{
+		const auto* Value = Table->FindRow<FQuestResolverTestRow>(RowName, TEXT("Tag rename test"));
+		return Value ? Value->outcome : FGameplayTag();
+	};
+	TMap<FString, FString> Files;
+	TArray<FString> Warnings;
+	FString Error;
+	const FText Renamed = FText::FromString(TEXT("Renamed"));
+	Step->NodeLabel = Renamed;
+	auto& Module = ISimpleQuestEditorModule::Get();
+	const bool bExported = Module.ExportQuestline(Fixture.Graph, TEXT("TSV"), nullptr, Files, Warnings, Error);
+	Step->NodeLabel = Original;
+	FQuestInPlacePlan Reviewed, Applied;
+	if (!bExported || !Module.PlanInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, false, Reviewed, Error)) return false;
+	{
+		const FScopedTransaction Transaction(NSLOCTEXT("QuestResolverTests", "ApplyTagRename", "Apply quest tag rename"));
+		if (!Module.ApplyInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, false, false, Reviewed, Applied, Error)) return false;
+	}
+	const FGameplayTag New = FSimpleQuestEditorUtilities::FindCompiledTagForNode(Step);
+	const auto HasCompiledExport = [&](FGameplayTag Tag)
+	{
+		const auto* Node = Fixture.Graph->GetCompiledNodes().FindRef(Tag.GetTagName()).Get();
+		return Node && Node->GetOuter() == Fixture.Graph && Node->GetAuthoredNodeGuid() == Step->QuestGuid;
+	};
+	if (!TestTrue(TEXT("Apply renames the Step and its loaded DataTable reference"),
+		New.IsValid() && New != Old && Step->NodeLabel.EqualTo(Renamed) && TableTag() == New && HasCompiledExport(New))) return false;
+	TestTrue(TEXT("One Undo restores both the old label and the old table value"),
+		GEditor->UndoTransaction() && Step->NodeLabel.EqualTo(Original) && TableTag() == Old);
+	TestTrue(TEXT("The old compiled object still belongs to the asset after Undo"), HasCompiledExport(Old));
+	TestTrue(TEXT("One Redo restores both new values"),
+		GEditor->RedoTransaction() && Step->NodeLabel.EqualTo(Renamed) && TableTag() == New);
+	TestTrue(TEXT("The new compiled object belongs to the asset after Redo"), HasCompiledExport(New));
+
+	UPackage* Package = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_Blueprint")));
+	UBlueprint* BP = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), Package, TEXT("BP_TagReference"), BPTYPE_Normal);
+	const FName OldName(TEXT("Original")), NewName(TEXT("Renamed"));
+	FEdGraphPinType Type;
+	Type.PinCategory = UEdGraphSchema_K2::PC_Int;
+	if (!BP || BP->UbergraphPages.IsEmpty() || !FBlueprintEditorUtils::AddMemberVariable(BP, OldName, Type)) return false;
+	auto* K2 = BP->UbergraphPages[0].Get();
+	FGraphNodeCreator<UK2Node_VariableGet> GetCreator(*K2);
+	auto* Getter = GetCreator.CreateNode();
+	Getter->VariableReference.SetSelfMember(OldName);
+	GetCreator.Finalize();
+	FGraphNodeCreator<UK2Node_VariableSet> SetCreator(*K2);
+	auto* Setter = SetCreator.CreateNode();
+	Setter->VariableReference.SetSelfMember(OldName);
+	SetCreator.Finalize();
+	const auto NativeMatches = [&](FName Name)
+	{
+		return FBlueprintEditorUtils::FindNewVariableIndex(BP, Name) != INDEX_NONE
+			&& Getter->GetVarName() == Name && Setter->GetVarName() == Name;
+	};
+	FBlueprintEditorUtils::RenameMemberVariable(BP, OldName, NewName);
+	TestTrue(TEXT("Native rename updates the declaration, Get and Set together"), NativeMatches(NewName));
+	TestTrue(TEXT("Native Undo rolls back both the declaration and consumers"), GEditor->UndoTransaction() && NativeMatches(OldName));
+	return TestTrue(TEXT("Native Redo restores the declaration and consumers"), GEditor->RedoTransaction() && NativeMatches(NewName));
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyCompiledLabel, "SimpleQuest.Resolver.Apply.CompiledLabelRejectionKeepsCurrentName", TestFlags)

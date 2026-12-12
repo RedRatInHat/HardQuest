@@ -9,6 +9,7 @@
 #include "EngineUtils.h"
 #include "GameplayTagsManager.h"
 #include "GameplayTagsSettings.h"
+#include "ISimpleQuestEditorModule.h"
 #include "ToolMenu.h"
 #include "ToolMenus.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -347,41 +348,41 @@ TArray<FObjectivePathDescriptor> FSimpleQuestEditorUtilities::DiscoverObjectiveP
 	return AllPaths;
 }
 
+bool FSimpleQuestEditorUtilities::IsReservedTagRenameSource(FName Tag)
+{
+	const UGameplayTagsSettings* Settings = GetDefault<UGameplayTagsSettings>();
+	return Settings->GameplayTagRedirects.ContainsByPredicate([Tag](const auto& Redirect) { return Redirect.OldTagName == Tag; })
+		|| ISimpleQuestEditorModule::Get().HasPendingTagRenameSource(Tag);
+}
+
+FName FSimpleQuestEditorUtilities::MakeAuthoredNodeTagName(const UQuestlineNode_ContentBase& Node, const FString& ProposedLabel,
+	const UQuestlineGraph* SourceAsset)
+{
+	const FString NodeLabel = SanitizeQuestlineTagSegment(ProposedLabel);
+	UEdGraph* CurrentGraph = Node.GetGraph();
+	if (NodeLabel.IsEmpty() || !CurrentGraph) return NAME_None;
+
+	TArray<FString> Segments{NodeLabel};
+	UObject* Outer = CurrentGraph->GetOuter();
+	while (const UQuestlineNode_Quest* Container = Cast<UQuestlineNode_Quest>(Outer))
+	{
+		const FString Segment = SanitizeQuestlineTagSegment(Container->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
+		if (Segment.IsEmpty() || !Container->GetGraph()) return NAME_None;
+		Segments.Insert(Segment, 0);
+		Outer = Container->GetGraph()->GetOuter();
+	}
+
+	const UQuestlineGraph* Asset = SourceAsset ? SourceAsset : Cast<UQuestlineGraph>(Outer);
+	if (!Asset) return NAME_None;
+	const FString Segment = SanitizeQuestlineTagSegment(Asset->GetEffectiveID());
+	return Segment.IsEmpty() ? NAME_None : FQuestTagComposer::MakeIdentityTag(Segment, Segments);
+}
+
 FGameplayTag FSimpleQuestEditorUtilities::ReconstructNodeTagInternal(const UQuestlineNode_ContentBase* ContentNode)
 {
 	if (!ContentNode) return FGameplayTag();
-
-	const FString NodeLabel = FSimpleQuestEditorUtilities::SanitizeQuestlineTagSegment(
-		ContentNode->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
-	if (NodeLabel.IsEmpty()) return FGameplayTag();
-
-	UEdGraph* CurrentGraph = ContentNode->GetGraph();
-	if (!CurrentGraph) return FGameplayTag();
-
-	TArray<FString> Segments;
-	Segments.Add(NodeLabel);
-
-	UObject* Outer = CurrentGraph->GetOuter();
-
-	while (UQuestlineNode_Quest* QuestNode = Cast<UQuestlineNode_Quest>(Outer))
-	{
-		const FString QuestLabel = FSimpleQuestEditorUtilities::SanitizeQuestlineTagSegment(
-			QuestNode->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
-		if (QuestLabel.IsEmpty()) return FGameplayTag();
-
-		Segments.Insert(QuestLabel, 0);
-
-		UEdGraph* QuestGraph = QuestNode->GetGraph();
-		if (!QuestGraph) return FGameplayTag();
-		Outer = QuestGraph->GetOuter();
-	}
-
-	const UQuestlineGraph* QuestlineAsset = Cast<UQuestlineGraph>(Outer);
-	if (!QuestlineAsset) return FGameplayTag();
-
-	const FString& QuestlineID = QuestlineAsset->GetQuestlineID();
-	const FString QuestlineSegment = SanitizeQuestlineTagSegment(QuestlineID.IsEmpty() ? QuestlineAsset->GetName() : QuestlineID);
-	return FGameplayTag::RequestGameplayTag(FQuestTagComposer::MakeIdentityTag(QuestlineSegment, Segments), false);
+	return FGameplayTag::RequestGameplayTag(MakeAuthoredNodeTagName(*ContentNode,
+		ContentNode->GetNodeTitle(ENodeTitleType::FullTitle).ToString()), false);
 }
 
 FGameplayTag FSimpleQuestEditorUtilities::ReconstructStepTag(const UQuestlineNode_Step* StepNode)
@@ -520,7 +521,8 @@ namespace
 	// nested USTRUCT fields so adopter types with embedded structs get covered without per-class hooks. Cycle-free
 	// because UE forbids by-value struct self-references (a struct can't contain itself; pointers go through
 	// FObjectProperty, not FStructProperty, and we don't iterate those).
-	int32 ApplyTagRenamesToStructLayout(const UStruct* Struct, void* ContainerPtr, const TMap<FName, FName>& Renames)
+	int32 ApplyTagRenamesToStructLayout(const UStruct* Struct, void* ContainerPtr, const TMap<FName, FName>& Renames,
+		TFunctionRef<void()> BeforeWrite)
 	{
 		if (!Struct || !ContainerPtr) return 0;
 
@@ -536,6 +538,7 @@ namespace
 
 				if (const FName* NewName = Renames.Find(TagPtr->GetTagName()))
 				{
+					BeforeWrite();
 					*TagPtr = FGameplayTag::RequestGameplayTag(*NewName, /*ErrorIfNotFound*/ false);
 					++Swaps;
 				}
@@ -561,6 +564,7 @@ namespace
 				}
 				if (bAnyChanges)
 				{
+					BeforeWrite();
 					*ContainerProp = Rebuilt;
 					++Swaps;
 				}
@@ -570,7 +574,7 @@ namespace
 				// Recurse into nested USTRUCTs. Adopter assets with FGameplayTag fields inside their own struct types
 				// get covered without per-class wiring.
 				void* NestedPtr = StructProp->ContainerPtrToValuePtr<void>(ContainerPtr);
-				Swaps += ApplyTagRenamesToStructLayout(StructProp->Struct, NestedPtr, Renames);
+				Swaps += ApplyTagRenamesToStructLayout(StructProp->Struct, NestedPtr, Renames, BeforeWrite);
 			}
 		}
 		return Swaps;
@@ -581,7 +585,14 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(UObject* Object, cons
 {
 	if (!Object || Renames.Num() == 0) return 0;
 
-	int32 Swaps = ApplyTagRenamesToStructLayout(Object->GetClass(), Object, Renames);
+	bool bRecorded = false;
+	const auto RecordObject = [Object, &bRecorded]
+	{
+		if (bRecorded) return;
+		bRecorded = true;
+		Object->Modify(false);
+	};
+	int32 Swaps = ApplyTagRenamesToStructLayout(Object->GetClass(), Object, Renames, RecordObject);
 
 	// UDataTable special case: rows live in TMap<FName, uint8*> RowMap with layout described by RowStruct. The
 	// struct-layout walk above only sees UDataTable's own UPROPERTYs, not the row data behind the map. Walk each
@@ -590,12 +601,20 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(UObject* Object, cons
 	{
 		if (const UScriptStruct* RowStruct = DataTable->RowStruct)
 		{
+			bool bRowsChanging = false;
+			const auto RecordRows = [&]
+			{
+				if (bRowsChanging) return;
+				bRowsChanging = true;
+				FDataTableEditorUtils::BroadcastPreChange(DataTable, FDataTableEditorUtils::EDataTableChangeInfo::RowList);
+				RecordObject();
+			};
 			int32 RowSwaps = 0;
 			for (const TPair<FName, uint8*>& RowPair : DataTable->GetRowMap())
 			{
 				if (RowPair.Value)
 				{
-					RowSwaps += ApplyTagRenamesToStructLayout(RowStruct, RowPair.Value, Renames);
+					RowSwaps += ApplyTagRenamesToStructLayout(RowStruct, RowPair.Value, Renames, RecordRows);
 				}
 			}
 			if (RowSwaps > 0)
@@ -636,7 +655,6 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(const TMap<FNam
 			const int32 ActorLevelSwaps = ApplyTagRenamesToObject(Actor, Renames);
 			if (ActorLevelSwaps > 0)
 			{
-				Actor->Modify();
 				ActorSwapCount += ActorLevelSwaps;
 				UE_LOG(LogSimpleQuestCompiler, Log, TEXT("  Tag rename: %s on '%s' - %d tag(s) updated (actor-level field)"),
 					*Actor->GetClass()->GetName(), *Actor->GetActorLabel(), ActorLevelSwaps);
@@ -662,7 +680,6 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(const TMap<FNam
 
 				if (CompSwaps > 0)
 				{
-					Comp->Modify();
 					ActorSwapCount += CompSwaps;
 					UE_LOG(LogSimpleQuestCompiler, Log, TEXT("  Tag rename: %s on '%s' - %d tag(s) updated"),
 						*Comp->GetClass()->GetName(), *Actor->GetActorLabel(), CompSwaps);
@@ -1040,7 +1057,6 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(const TM
 		const int32 SwapsInBP = ApplyTagRenamesToObject(CDO, Renames);
 		if (SwapsInBP > 0)
 		{
-			BP->Modify();
 			BP->MarkPackageDirty();
 			++ModifiedBPs;
 			UE_LOG(LogSimpleQuestCompiler, Log, TEXT("ApplyTagRenamesToLoadedBlueprintCDOs: '%s' - %d field(s) updated on CDO"),
@@ -1067,7 +1083,6 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedAssets(const TMap<FNam
 		const int32 Swaps = ApplyTagRenamesToObject(Asset, Renames);
 		if (Swaps > 0)
 		{
-			Asset->Modify();
 			Asset->MarkPackageDirty();
 			++ModifiedAssets;
 			UE_LOG(LogSimpleQuestCompiler, Log, TEXT("ApplyTagRenamesToLoadedAssets: '%s' (%s) - %d field(s) updated"),

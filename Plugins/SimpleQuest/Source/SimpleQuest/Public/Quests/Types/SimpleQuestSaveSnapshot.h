@@ -8,6 +8,7 @@
 #include "Quests/Types/QuestResolutionRecord.h"
 #include "Quests/Types/QuestEntryRecord.h"
 #include "Quests/Types/QuestObjectiveRuntimeContext.h"
+#include "Quests/Types/QuestObjectiveTriggerContext.h"
 #include "Quests/Types/SimpleQuestObjectiveSaveState.h"
 #include "SimpleQuestSaveSnapshot.generated.h"
 
@@ -29,6 +30,38 @@ struct SIMPLEQUEST_API FSimpleQuestGateForwardHistory
 	TSet<FOriginatingEventID> ForwardedEvents;
 };
 
+/** A Step has accepted completion and is waiting for its prerequisite before advancing the graph. */
+USTRUCT()
+struct SIMPLEQUEST_API FSimpleQuestDeferredCompletionState
+{
+	GENERATED_BODY()
+
+	UPROPERTY(SaveGame)
+	FGameplayTag OutcomeTag;
+
+	UPROPERTY(SaveGame)
+	FName PathIdentity = NAME_None;
+
+	UPROPERTY(SaveGame)
+	FQuestObjectiveTriggerContext CompletionContext;
+
+	UPROPERTY(SaveGame)
+	FQuestObjectiveActivationParams ForwardParams;
+
+	/** Live object references in the contexts are cleared before capture. Resolve these paths in the restored world. */
+	UPROPERTY(SaveGame)
+	TSoftObjectPtr<AActor> CompletionInstigator;
+
+	UPROPERTY(SaveGame)
+	TSoftObjectPtr<AActor> TriggeredActor;
+
+	UPROPERTY(SaveGame)
+	TSoftObjectPtr<UActorComponent> TriggerComponent;
+
+	UPROPERTY(SaveGame)
+	TSoftObjectPtr<AActor> ForwardInstigator;
+};
+
 /**
  * Serializable snapshot of all SimpleQuest runtime state, captured via UQuestStateSubsystem::CaptureSnapshot
  * and restored via ApplySnapshot. Consumers embed this in their own USaveGame (a monolithic game save or a
@@ -47,6 +80,7 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 
 	/** Current schema version. Bump on incompatible layout changes; ApplySnapshot branches on Version. */
 	static constexpr int32 CurrentVersion = 1;
+	static constexpr int32 InvalidVersion = -1;
 
 	UPROPERTY(SaveGame)
 	int32 Version = CurrentVersion;
@@ -105,6 +139,10 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	/** Ordered arrivals on deferred containers and forwarding gates, sharing the key in DeferredActivations. */
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FSimpleQuestDeferredEntryQueue> DeferredEntryQueues;
+
+	/** Accepted Step completions keyed by the root asset and placement, independent of live objectives. */
+	UPROPERTY(SaveGame)
+	TMap<FGuid, FSimpleQuestDeferredCompletionState> DeferredCompletions;
 
 	/** Accepted cascades per Prerequisite Gate placement. Delayed copies may arrive after restore. */
 	UPROPERTY(SaveGame)

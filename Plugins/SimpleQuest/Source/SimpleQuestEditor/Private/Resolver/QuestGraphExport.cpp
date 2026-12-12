@@ -73,7 +73,8 @@ static void RecurseInstanced(const FProperty* Prop, const void* ValuePtr, const 
 void CollectQuestEntityRow(const UObject* Entity, const FString& Key, const TMap<FString, FString>& ExtraCells, FQuestDataBundle& Bundle)
 {
 	const UClass* Class = Entity->GetClass();
-	FQuestDataTable& Table = Bundle.TablesByType.FindOrAdd(TypeStem(Class));
+	const FString Stem = TypeStem(Class);
+	FQuestDataTable& Table = Bundle.TablesByType.FindOrAdd(Stem);
 
 	// First row of this type: capture columns from class reflection - "class" leads (a row stays self-describing when
 	// copied out of its file), then injected structural columns, then EditAnywhere non-Transient properties in
@@ -131,7 +132,8 @@ void CollectQuestEntityRow(const UObject* Entity, const FString& Key, const TMap
 		const void* DefaultPtr = DefaultObject ? Prop->ContainerPtrToValuePtr<void>(DefaultObject) : nullptr;
 		Row.Cells.Add(Prop->GetName(), BuildQuestDataValue(Prop, ValuePtr, DefaultPtr));
 	}
-	Table.Rows.Add(MoveTemp(Row));
+	// A child can add another table, invalidating the map's earlier reference.
+	Bundle.TablesByType.FindChecked(Stem).Rows.Add(MoveTemp(Row));
 }
 
 /**
@@ -146,7 +148,8 @@ void CollectQuestStructRow(const UScriptStruct* Type, const void* Memory, const 
 {
 	if (!Type || !Memory) return;
 
-	FQuestDataTable& Table = Bundle.TablesByType.FindOrAdd(TypeStem(Type));
+	const FString Stem = TypeStem(Type);
+	FQuestDataTable& Table = Bundle.TablesByType.FindOrAdd(Stem);
 
 	if (Table.Columns.IsEmpty())
 	{
@@ -197,7 +200,7 @@ void CollectQuestStructRow(const UScriptStruct* Type, const void* Memory, const 
 		}
 		Row.Cells.Add(Prop->GetName(), BuildQuestDataValue(Prop, ValuePtr, Prop->ContainerPtrToValuePtr<void>(DefaultMemory.GetData())));
 	}
-	Table.Rows.Add(MoveTemp(Row));
+	Bundle.TablesByType.FindChecked(Stem).Rows.Add(MoveTemp(Row));
 }
 
 void CollectQuestGraphBundle(const UEdGraph* Graph, const FString& GraphCell, const FQuestlineGraphTraversalPolicy& Policy, FQuestDataBundle& Bundle)

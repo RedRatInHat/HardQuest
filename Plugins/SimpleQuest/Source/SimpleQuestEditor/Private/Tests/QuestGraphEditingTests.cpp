@@ -38,6 +38,7 @@
 #include "DetailLayoutBuilder.h"
 #include "EdGraphNode_Comment.h"
 #include "Editor.h"
+#include "TimerManager.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
@@ -476,6 +477,7 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 		const auto Connected = [&] { return Output->LinkedTo.Contains(Input) && Input->LinkedTo.Contains(Output); };
 		const auto Disconnected = [&] { return !Output->LinkedTo.Contains(Input) && !Input->LinkedTo.Contains(Output); };
 		TestTrue(TEXT("Alt+click disconnects both ends"), Disconnected());
+		TestFalse(TEXT("The schema refuses an invalid wire without adding an undo step"), Graph->GetSchema()->TryCreateConnection(Output, Output));
 		TestTrue(TEXT("Undo disconnect restores both ends"), GEditor->UndoTransaction() && Connected());
 		TestTrue(TEXT("Redo disconnect leaves both ends detached"), GEditor->RedoTransaction() && Disconnected());
 		if (!TestTrue(TEXT("Restore the original wire for reroute"), GEditor->UndoTransaction() && Connected())) return;
@@ -491,6 +493,15 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Undo rerouting restores the original wire"), GEditor->UndoTransaction() && Connected() && Graph->Nodes.Num() == Before);
 		TestTrue(TEXT("Redo reconstructs both parts of the reroute"), GEditor->RedoTransaction() && ViaReroute());
 		TestTrue(TEXT("Restore the original wire after the comparison"), GEditor->UndoTransaction() && Connected());
+		View.ClearSelectionSet();
+		View.SetNodeSelection(Output->GetOwningNode(), true);
+		FMenuSnapshot Menu;
+		if (!TestTrue(TEXT("The node menu can disconnect the wire"), Menu.Read(View, Output->GetOwningNode()) && Menu.Commands
+			&& Menu.Commands->TryExecuteAction(FGraphEditorCommands::Get().BreakNodeLinks.ToSharedRef()))) return;
+		TestTrue(TEXT("The menu command detaches both ends"), Disconnected());
+		TestTrue(TEXT("Undo the menu command restores both ends"), GEditor->UndoTransaction() && Connected());
+		TestTrue(TEXT("Redo the menu command detaches both ends"), GEditor->RedoTransaction() && Disconnected());
+		TestTrue(TEXT("Restore the link for the rest of the comparison"), GEditor->UndoTransaction() && Connected());
 	};
 	CheckSurface(*Native, K2Output, BranchB->GetExecPin());
 	CheckSurface(*Story, QuestOutput, QuestInput);
@@ -1298,6 +1309,8 @@ void FQuestEntryKeepsSourceWire::GetTests(TArray<FString>& Names, TArray<FString
 		TEXT("HoldDeactivationGroupBypass"), TEXT("HoldDeactivationGroupParked"),
 		TEXT("ReentrantDeferredEntry"), TEXT("CaptureReplaysHeldEntryOnce"), TEXT("RefusedActivationKeepsProgressContext"), TEXT("GiveStartsWithFreshContext"),
 		TEXT("DeferredOwnerRemovedDuringPublish"), TEXT("DeferredOwnerCancelledDuringPublish"), TEXT("StepCancelledInStarted"), TEXT("CaptureWhileStartedAddsHold"),
+		TEXT("RefusalCallbackCanCancel"), TEXT("CaptureWaitsForRelease"), TEXT("CaptureWaitsForRestore"),
+		TEXT("DeferredCompletionSave"), TEXT("EndRunCancelsReplayBatch"),
 		TEXT("ImportedRootsOwnTheirSaveState"), TEXT("ImportedRootsLegacyForward"), TEXT("ImportedRootsLegacyReverse"), TEXT("ImportedRootsLegacyAutomatic") };
 }
 
@@ -1321,12 +1334,18 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 	const bool bCaptureHold = Scenario == TEXT("CaptureReplaysHeldEntryOnce");
 	const bool bCaptureAddsHold = Scenario == TEXT("CaptureWhileStartedAddsHold");
 	const bool bStaleDelivery = Scenario.StartsWith(TEXT("DeferredOwner"));
+	const bool bCancelFromRefusal = Scenario == TEXT("RefusalCallbackCanCancel");
+	const bool bCaptureDuringRelease = Scenario == TEXT("CaptureWaitsForRelease");
+	const bool bCaptureDuringRestore = Scenario == TEXT("CaptureWaitsForRestore");
+	const bool bSaveDeferredCompletion = Scenario == TEXT("DeferredCompletionSave");
+	const bool bEndDuringReplay = Scenario == TEXT("EndRunCancelsReplayBatch");
 	const bool bGive = Scenario == TEXT("GiveStartsWithFreshContext");
 	const bool bRefusal = Scenario == TEXT("RefusedActivationKeepsProgressContext");
 	const bool bAmbiguousLegacy = Scenario.StartsWith(TEXT("ImportedRootsLegacy"));
 	const bool bImportedRoots = Scenario == TEXT("ImportedRootsOwnTheirSaveState") || bAmbiguousLegacy;
 	const bool bDeferredRoundTrip = Scenario.StartsWith(TEXT("DeferredEntry")) || bCancelled || bHeld || bImportedRoots
-		|| bReentry || bCaptureHold || bStaleDelivery || bCaptureAddsHold;
+		|| bReentry || bCaptureHold || bStaleDelivery || bCaptureAddsHold || bCancelFromRefusal || bCaptureDuringRelease
+		|| bCaptureDuringRestore || bSaveDeferredCompletion || bEndDuringReplay;
 	const bool bLegacyDeferred = Scenario == TEXT("DeferredEntryLegacy");
 	const bool bDeactivated = Scenario == TEXT("DeactivatedOutput") || bLegacyDeactivation || bUnavailableDestination;
 	FGameplayTag EnteredOutcome, DeactivatedOutcome;
@@ -1689,7 +1708,18 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		OtherTarget->NodeLabel = FText::FromString(TEXT("OtherTarget"));
 		OtherTarget->ObjectiveClass = UCountingQuestObjective::StaticClass();
 		if (!Wire(Entry, PinFor(*Second)->PinName, OtherTarget)) return false;
-		if (bCaptureHold || bStaleDelivery || bCaptureAddsHold)
+		if (bSaveDeferredCompletion)
+		{
+			auto* Level = First->GetInnerGraph();
+			TArray<UQuestlineNode_Step*> Work;
+			Level->GetNodesOfClass(Work);
+			if (Work.Num() != 1) return false;
+			Work[0]->PrerequisiteGateMode = EPrerequisiteGateMode::GatesCompletion;
+			auto* Requirement = AddNode<UQuestlineNode_PrerequisiteFactTag>(*Level);
+			Requirement->FactTag = Solved;
+			if (!Wire(Requirement, TEXT("Exit"), Work[0], TEXT("Prerequisites"))) return false;
+		}
+		else if (bCaptureHold || bStaleDelivery || bCaptureAddsHold)
 		{
 			auto* Prerequisite = AddSource(TEXT("Prerequisite"), false);
 			if (!Wire(Prerequisite, Solved.GetTagName(), Receiver, TEXT("Prerequisites"))) return false;
@@ -1877,6 +1907,188 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		};
 		const FGameplayTag A = Tag(TEXT("Receiver.Target"));
 		const FGameplayTag B = Tag(TEXT("Receiver.OtherTarget"));
+		if (bCancelFromRefusal)
+		{
+			return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+			{
+				auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
+				auto* Facts = Instance.GetSubsystem<UWorldStateSubsystem>();
+				const FGameplayTag ReceiverTag = Tag(TEXT("Receiver"));
+				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+				bool bCancelledInRefusal = false;
+				const FDelegateHandle Handle = State->OnAnyRegistryChanged.AddLambda([&]
+				{
+					if (bCancelledInRefusal || State->GetRefusalHistory(ReceiverTag).IsEmpty()) return;
+					bCancelledInRefusal = true;
+					USimpleQuestBlueprintLibrary::DeactivateQuest(&World, ReceiverTag);
+				});
+				ON_SCOPE_EXIT { State->OnAnyRegistryChanged.Remove(Handle); };
+				if (!CompleteEntrySource(Active(World, TEXT("FirstSource.Work")), Solved)) return false;
+				TestTrue(TEXT("A registry observer cancels during the first refusal"), bCancelledInRefusal);
+				TestTrue(TEXT("The cancelled arrival leaves no deferred save state"),
+					USimpleQuestBlueprintLibrary::CaptureQuestState(&World).DeferredActivations.IsEmpty());
+				Facts->AddFact(Solved);
+				TestNull(TEXT("Meeting the prerequisite cannot resurrect the cancelled arrival"), Active(World, TEXT("Receiver.Target")));
+				return CompleteEntrySource(Active(World, TEXT("SecondSource.Work")), Solved)
+					&& TestNotNull(TEXT("A later arrival still reaches its target"), Active(World, TEXT("Receiver.OtherTarget")));
+			});
+		}
+		if (bSaveDeferredCompletion)
+		{
+			TArray<uint8> Bytes;
+			if (!WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+			{
+				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+				if (!CompleteEntrySource(Active(World, TEXT("FirstSource.Work")), Solved)) return false;
+				TestNull(TEXT("The successor waits for the completion prerequisite"), Active(World, TEXT("Receiver.Target")));
+				auto Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(&World);
+				TestEqual(TEXT("The snapshot contains the accepted completion"), Snapshot.DeferredCompletions.Num(), 1);
+				FMemoryWriter Writer(Bytes);
+				FObjectAndNameAsStringProxyArchive Save(Writer, false);
+				Save.ArIsSaveGame = true;
+				FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Save, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
+				Instance.GetSubsystem<UWorldStateSubsystem>()->AddFact(Solved);
+				return TestFalse(TEXT("Write the accepted completion to bytes"), Save.IsError())
+					&& TestNotNull(TEXT("The prerequisite starts the successor in the original world"), Active(World, TEXT("Receiver.Target")));
+			})) return false;
+			return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+			{
+				FSimpleQuestSaveSnapshot Snapshot;
+				FMemoryReader Reader(Bytes);
+				FObjectAndNameAsStringProxyArchive Load(Reader, false);
+				Load.ArIsSaveGame = true;
+				FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Load, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
+				if (!TestFalse(TEXT("Read the saved completion in a fresh world"), Load.IsError())) return false;
+				USimpleQuestBlueprintLibrary::RestoreQuestState(&World, Snapshot);
+				USimpleQuestBlueprintLibrary::RestoreQuestline(&World, Fixture.Graph);
+				TestNull(TEXT("Restore does not resurrect a completed objective"), Active(World, TEXT("FirstSource.Work")));
+				TestNull(TEXT("The successor still waits for its prerequisite"), Active(World, TEXT("Receiver.Target")));
+				Instance.GetSubsystem<UWorldStateSubsystem>()->AddFact(Solved);
+				const auto* Record = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries().Find(A);
+				return TestTrue(TEXT("The restored completion starts its successor once without another interaction"),
+					Active(World, TEXT("Receiver.Target")) && Record && Record->History.Num() == 1);
+			});
+		}
+		if (bCaptureDuringRestore)
+		{
+			FSimpleQuestSaveSnapshot BeforeRestore, AfterRestore;
+			if (!WithEntryTestWorld(*this, [&](UGameInstance&, UWorld& World)
+			{
+				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+				if (!CompleteEntrySource(Active(World, TEXT("SecondSource.Work")), Solved)
+					|| !CompleteEntrySource(Active(World, TEXT("FirstSource.Work")), Solved)) return false;
+				return USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World, BeforeRestore) == EQuestSnapshotCaptureResult::Captured;
+			})) return false;
+			if (!WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+			{
+				auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
+				bool bRegistryNotified = false;
+				const FDelegateHandle Handle = State->OnAnyRegistryChanged.AddLambda([&]
+				{
+					if (bRegistryNotified) return;
+					bRegistryNotified = true;
+					FSimpleQuestSaveSnapshot Partial;
+					TestEqual(TEXT("The registry observer cannot capture a partial restore"),
+						USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World, Partial), EQuestSnapshotCaptureResult::Busy);
+					TestEqual(TEXT("An incomplete snapshot is invalid"), Partial.Version, FSimpleQuestSaveSnapshot::InvalidVersion);
+				});
+				ON_SCOPE_EXIT { State->OnAnyRegistryChanged.Remove(Handle); };
+				USimpleQuestBlueprintLibrary::ApplyQuestSnapshot(&World, BeforeRestore);
+				TestTrue(TEXT("Restore notified the observer"), bRegistryNotified);
+				TestEqual(TEXT("Capture stays busy until the graphs are rebuilt"),
+					USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World, AfterRestore), EQuestSnapshotCaptureResult::Busy);
+				USimpleQuestBlueprintLibrary::RestoreQuestGraphs(&World);
+				return TestEqual(TEXT("Capture succeeds after the restore batch"),
+					USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World, AfterRestore), EQuestSnapshotCaptureResult::Captured);
+			})) return false;
+			return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+			{
+				USimpleQuestBlueprintLibrary::RestoreQuestState(&World, AfterRestore);
+				Instance.GetSubsystem<UWorldStateSubsystem>()->AddFact(Solved);
+				const auto& Entries = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries();
+				const auto* ArrivalA = Entries.Find(A);
+				const auto* ArrivalB = Entries.Find(B);
+				return TestTrue(TEXT("The next save restores B before A and delivers each once"),
+					ArrivalA && ArrivalB && ArrivalA->History.Num() == 1 && ArrivalB->History.Num() == 1
+					&& ArrivalB->History[0].EntrySequence < ArrivalA->History[0].EntrySequence);
+			});
+		}
+		if (bCaptureDuringRelease || bEndDuringReplay)
+		{
+			FSimpleQuestSaveSnapshot DeferredCapture;
+			if (!WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+			{
+				FCompileFixture Unrelated(*NewPackageName());
+				Unrelated.Graph->SetQuestlineID(UniqueID + TEXT("_Unrelated"));
+				FGameplayTag UnrelatedSource, UnrelatedTarget;
+				if (bEndDuringReplay)
+				{
+					TArray<UQuestlineNode_Step*> Steps;
+					auto* Graph = Unrelated.Graph->QuestlineEdGraph.Get();
+					Graph->GetNodesOfClass(Steps);
+					if (!Wire(EntryOf(Graph), TEXT("Entered"), Steps[0]) || !Wire(Steps[0], TEXT("Any Outcome"), Steps[1])
+						|| !Compiler.Compile(Unrelated.Graph)) return false;
+					const FString Prefix = Unrelated.Graph->GetCompiledIdentityTag().ToString() + TEXT(".");
+					UnrelatedSource = FGameplayTag::RequestGameplayTag(FName(Prefix + Steps[0]->NodeLabel.ToString()));
+					UnrelatedTarget = FGameplayTag::RequestGameplayTag(FName(Prefix + Steps[1]->NodeLabel.ToString()));
+					USimpleQuestBlueprintLibrary::StartQuestline(&World, Unrelated.Graph);
+				}
+				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+				Instance.GetSubsystem<UWorldStateSubsystem>()->AddFact(Solved);
+				const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World,
+					FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Questline")), TEXT("Wait"));
+				const auto UnrelatedHold = bEndDuringReplay ? USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World,
+					Unrelated.Graph->GetIdentityTag(), TEXT("Unrelated")) : FQuestAdvancementHold{};
+				if (!Hold.IsValid() || !CompleteEntrySource(Active(World, TEXT("FirstSource.Work")), Solved)
+					|| !CompleteEntrySource(Active(World, TEXT("SecondSource.Work")), Solved)) return false;
+				if (bEndDuringReplay && !CompleteEntrySource(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedSource), Solved)) return false;
+				if (!TestTrue(TEXT("The targets are still held"), !Active(World, TEXT("Receiver.Target")) && !Active(World, TEXT("Receiver.OtherTarget")))) return false;
+				bool bObserverRan = false;
+				TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+				Observer->FirstStart = [&]
+				{
+					bObserverRan = true;
+					if (bEndDuringReplay)
+					{
+						USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
+						return;
+					}
+					FSimpleQuestSaveSnapshot Partial;
+					TestEqual(TEXT("Capture from Started waits for release to finish"),
+						USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World, Partial), EQuestSnapshotCaptureResult::Busy);
+					Instance.GetTimerManager().SetTimerForNextTick([&]
+					{
+						TestEqual(TEXT("The deferred capture succeeds"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World,
+							DeferredCapture), EQuestSnapshotCaptureResult::Captured);
+					});
+				};
+				Instance.GetSubsystem<USignalSubsystem>()->SubscribeMessage(A, Observer.Get(),
+					&UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+				USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(&World, Hold);
+				if (!TestTrue(TEXT("A's Started observer ran during release"), bObserverRan)) return false;
+				if (bEndDuringReplay)
+				{
+					TestTrue(TEXT("Teardown cancels A and queued B"),
+						!Active(World, TEXT("Receiver.Target")) && !Active(World, TEXT("Receiver.OtherTarget")));
+					TestNull(TEXT("The unrelated route still honors its own hold"),
+						USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedTarget));
+					USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(&World, UnrelatedHold);
+					const auto* Record = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries().Find(UnrelatedTarget);
+					return TestTrue(TEXT("Releasing the unrelated hold starts its target exactly once"),
+						USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedTarget) && Record && Record->History.Num() == 1);
+				}
+				Instance.GetTimerManager().Tick(0.016f);
+				return TestTrue(TEXT("Both targets are active when the save is accepted"),
+					Active(World, TEXT("Receiver.Target")) && Active(World, TEXT("Receiver.OtherTarget")));
+			})) return false;
+			if (bEndDuringReplay) return true;
+			return WithEntryTestWorld(*this, [&](UGameInstance&, UWorld& World)
+			{
+				USimpleQuestBlueprintLibrary::RestoreQuestState(&World, DeferredCapture);
+				return TestTrue(TEXT("The first accepted capture restores both arrivals"),
+					Active(World, TEXT("Receiver.Target")) && Active(World, TEXT("Receiver.OtherTarget")));
+			});
+		}
 		if (bStaleDelivery)
 		{
 			return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)

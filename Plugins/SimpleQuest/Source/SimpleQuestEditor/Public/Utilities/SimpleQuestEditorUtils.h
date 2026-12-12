@@ -82,6 +82,9 @@ public:
 	 * alphanumeric or underscore with an underscore.
 	 */
 	static FString SanitizeQuestlineTagSegment(const FString& InLabel);
+	static FName MakeAuthoredNodeTagName(const UQuestlineNode_ContentBase& Node, const FString& ProposedLabel,
+		const UQuestlineGraph* SourceAsset = nullptr);
+	static bool IsReservedTagRenameSource(FName Tag);
 
 	/**
 	 * Returns the leaf segment of a dotted tag name (everything after the last '.'), display-formatted.

@@ -516,6 +516,7 @@ public:
 
 private:
 	friend class UQuestManagerSubsystem;
+	friend class USimpleQuestBlueprintLibrary;
 	/** Test-only: lets a fixture populate KnownQuests without standing up a manager and a compiled graph. */
 	friend class FQuestObserverDedupeTestAccess;
 	
@@ -525,6 +526,8 @@ private:
 	 */
 	FSimpleMulticastDelegate OnSnapshotApplying;
 	FSimpleMulticastDelegate OnSnapshotApplied;
+	bool bApplyingSnapshot = false;
+	bool bCapturingSnapshot = false;
 	
 	/**
 	 * The lookup behind the three display getters, with one rule for a missing record: a KNOWN tag without one is a

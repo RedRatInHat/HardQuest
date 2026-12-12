@@ -151,6 +151,7 @@ class SIMPLEQUEST_API UQuestManagerSubsystem : public UGameInstanceSubsystem
 
 	/** Deferred activations ask whether a hold applies before going live. */
 	friend class UQuestNodeBase;
+	friend class UQuestObjective;
 	
 protected:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
@@ -365,12 +366,16 @@ protected:
 		const TMap<FGuid, FSimpleQuestObjectiveSaveState>& ObjectiveStates)
 	{
 		++RestoreGeneration;
+		bRestoreBatchInFlight = false;
+		bRestoreFailed = false;
+		ManualRestoresInFlight = 0;
 		PendingRestoreGraphs = Graphs;
 		RestoreSaveRoots = Graphs;
 		bLegacySaveOwnersIndexed = false;
 		LegacySaveOwners.Reset();
 		PendingDeferredActivations = Deferred;
 		PendingDeferredEntryQueues.Reset();
+		PendingDeferredCompletions.Reset();
 		PendingObjectiveStates = ObjectiveStates;
 	}
 
@@ -501,10 +506,15 @@ private:
 	UPROPERTY(Transient)
 	TArray<FQuestActivationRequest> ParkedActivations;
 
+	/** The current replay batch, with the oldest request at the end. Teardown can still cancel entries in this batch. */
+	UPROPERTY(Transient)
+	TArray<FQuestActivationRequest> ReplayingActivations;
+
 	/** True while ReplayParkedActivations is draining, so a re-entrant hold placed mid-replay cannot recurse. */
 	bool bReplayingParkedActivations = false;
 	bool bReplayRequested = false;
 	bool bDrainingAdvancementHoldsForCapture = false;
+	bool bAdvancingQuestState = false;
 
 	/** Releases pacing before a save, including requests from callbacks during the drain. */
 	int32 DrainAdvancementHoldsForCapture();
@@ -977,6 +987,9 @@ private:
 	TArray<FSoftObjectPath> PendingRestoreGraphs;
 	TArray<FSoftObjectPath> RestoreSaveRoots;
 	uint32 RestoreGeneration = 0;
+	bool bRestoreBatchInFlight = false;
+	bool bRestoreFailed = false;
+	int32 ManualRestoresInFlight = 0;
 	const FSoftObjectPath* RestoringSaveRoot = nullptr;
 	bool bLegacySaveOwnersIndexed = false;
 	TMap<FGuid, FSoftObjectPath> LegacySaveOwners;
@@ -987,6 +1000,8 @@ private:
 	TMap<FGuid, FQuestObjectiveRuntimeContext> PendingDeferredActivations;
 	UPROPERTY(Transient)
 	TMap<FGuid, FSimpleQuestDeferredEntryQueue> PendingDeferredEntryQueues;
+	UPROPERTY(Transient)
+	TMap<FGuid, FSimpleQuestDeferredCompletionState> PendingDeferredCompletions;
 	TMap<FGuid, FSimpleQuestObjectiveSaveState> PendingObjectiveStates;
 
 	/**
@@ -1042,6 +1057,7 @@ private:
 	TMap<FGameplayTag, TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles>> DeferredCompletionPrereqHandles;
 
 	void DeferChainToNextNodes(UQuestStep* Step, FGameplayTag OutcomeTag, FName PathIdentity);
+	void RestoreDeferredCompletion(UQuestStep& Step, FSimpleQuestDeferredCompletionState&& Saved);
 	void OnDeferredCompletionPrereqAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event);
 	void OnDeferredCompletionPrereqResolutionRecorded(FGameplayTag Channel, const FQuestResolutionRecordedEvent& Event);
 	void OnDeferredCompletionPrereqEntryRecorded(FGameplayTag Channel, const FQuestEntryRecordedEvent& Event);

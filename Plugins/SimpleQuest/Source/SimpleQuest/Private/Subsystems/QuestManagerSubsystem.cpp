@@ -60,6 +60,7 @@
 #include "Quests/Types/QuestRewardActivationContext.h"
 #include "Rewards/QuestRewardBase.h"
 #include "Algo/AnyOf.h"
+#include "Algo/Reverse.h"
 #if WITH_EDITOR
 #include "Components/QuestGiverComponent.h"
 #endif
@@ -836,7 +837,8 @@ void UQuestManagerSubsystem::EndQuestlineRun(UQuestlineGraph* Graph)
     // Yield to a pending save restore, exactly as ActivateQuestlineGraph does. A level change caused by a load runs the old
     // level's EndPlay AFTER the snapshot was applied, so the state here is the save's, not this level's run - and ending it
     // would undo the load the player just asked for.
-    if (PendingRestoreGraphs.Contains(FSoftObjectPath(Graph)))
+    const FSoftObjectPath GraphPath(Graph);
+    if (PendingRestoreGraphs.Contains(GraphPath) || (bRestoreBatchInFlight && RestoreSaveRoots.Contains(GraphPath)))
     {
         UE_LOG(LogSimpleQuestActivation, Log,
             TEXT("EndQuestlineRun: '%s' is pending a save restore - its state belongs to the save, not to a run. Skipped."),
@@ -930,7 +932,7 @@ void UQuestManagerSubsystem::ResetQuestState()
 
     // A new game is a load with nothing in it. Applying the empty snapshot ends every run first (HandleSnapshotApplying),
     // then clears every fact and all history and restarts quest time at zero.
-    QuestStateSubsystem->ApplySnapshot(FSimpleQuestSaveSnapshot());
+    if (!QuestStateSubsystem->ApplySnapshot(FSimpleQuestSaveSnapshot())) return;
 
     // And nothing is left staged to restore over it on the next level load.
     StashPendingRestore({}, {}, {});
@@ -963,6 +965,7 @@ void UQuestManagerSubsystem::HandleSnapshotApplied()
 
 UQuestManagerSubsystem::FQuestRunTeardownTally UQuestManagerSubsystem::TearDownRun(const TArray<UQuestNodeBase*>& Instances, const TArray<FGameplayTag>& IdentityTags, const bool bPublish)
 {
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     FQuestRunTeardownTally Tally;
 
     TSet<const UQuestNodeBase*> RunInstances;
@@ -973,10 +976,11 @@ UQuestManagerSubsystem::FQuestRunTeardownTally UQuestManagerSubsystem::TearDownR
 
     // 1. PARKED ACTIVATIONS FIRST. Dropping a hold replays the whole parked queue (step 6), so an activation parked on this
     // run's content would otherwise be replayed into the run that is ending.
-    Tally.DroppedParked = ParkedActivations.RemoveAll([this, &RunInstances](const FQuestActivationRequest& Parked)
+    const auto TargetsRun = [this, &RunInstances](const FQuestActivationRequest& Request)
     {
-        return RunInstances.Contains(LoadedNodeInstances.FindRef(Parked.NodeTagName).Get());
-    });
+        return RunInstances.Contains(LoadedNodeInstances.FindRef(Request.NodeTagName).Get());
+    };
+    Tally.DroppedParked = ParkedActivations.RemoveAll(TargetsRun) + ReplayingActivations.RemoveAll(TargetsRun);
 
     // 2. SNAPSHOT WHAT IS ACTIVE BEFORE ANYTHING ENDS. A container's Live and a standalone questline's are derived from their
     // Steps, so they read inactive the moment the last Step goes - and would never be told the run ended.
@@ -1195,6 +1199,7 @@ void UQuestManagerSubsystem::RegisterAllNodePerspectives(const UQuestNodeBase* I
 void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, const FQuestObjectiveActivationParams& Params)
 {
     if (!Graph) return;
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
 
     // Resolve the questline's own identity tag up front - used by the idempotency gate here and the asset-level lifecycle
     // publish further down. *** THE GATE BELOW FAILS OPEN ON AN INVALID TAG, *** so this has to be the identity the
@@ -1235,7 +1240,7 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
     // in a pawn/level BeginPlay fires inside that window, sees the graph still pending here, and yields. New game (no
     // snapshot applied) leaves the set empty, so activation proceeds normally. Net effect: StartQuestline is safe to call
     // unconditionally on level start - it either starts fresh or defers to the restore, with no branching at the caller.
-    if (PendingRestoreGraphs.Contains(GraphPath))
+    if (PendingRestoreGraphs.Contains(GraphPath) || (bRestoreBatchInFlight && RestoreSaveRoots.Contains(GraphPath)))
     {
         UE_LOG(LogSimpleQuestActivation, Log,
             TEXT("ActivateQuestlineGraph: '%s' is pending a save restore this level load - skipping fresh activation; the restore reconstructs it."),
@@ -1414,6 +1419,7 @@ void UQuestManagerSubsystem::IndexLegacySaveOwners(const UQuestlineGraph& Graph,
 void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
 {
     if (!Graph) return;
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
 
     const FSoftObjectPath SavedPath = RestoringSaveRoot ? *RestoringSaveRoot : FSoftObjectPath(Graph);
     if (!bLegacySaveOwnersIndexed && Algo::AnyOf(Graph->GetCompiledNodes(), [this](const auto& Pair)
@@ -1508,6 +1514,14 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
         const FGameplayTag LiveFact = FQuestTagComposer::ResolveStateFactTag(NodeTag, EQuestStateLeaf::Live);
         if (!LiveFact.IsValid() || !WorldState || !WorldState->HasFact(LiveFact)) continue;
 
+        FSimpleQuestDeferredCompletionState DeferredCompletion;
+        if (PendingDeferredCompletions.RemoveAndCopyValue(ScopedKey, DeferredCompletion))
+        {
+            RestoreDeferredCompletion(*Step, MoveTemp(DeferredCompletion));
+            continue;
+        }
+        if (DeferredCompletions.Contains(NodeTag)) continue;
+
         if (Step->GetLiveObjective())
         {
             UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("RestoreQuestlineGraph: '%s' - Step '%s' already has a live objective; skipping"),
@@ -1539,6 +1553,7 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
         UE_LOG(LogSimpleQuestActivation, Log, TEXT("RestoreQuestlineGraph: '%s' - restored live objective for Step '%s'"),
             *Graph->GetName(), *NodeTag.ToString());
     }
+    TryFireAllDeferredCompletions();
 
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("RestoreQuestlineGraph: '%s' - reconstituted %d live objective(s), re-armed %d deferred activation(s)"),
         *Graph->GetName(), RestoredCount, RearmedCount);
@@ -1548,6 +1563,8 @@ void UQuestManagerSubsystem::RestorePendingGraphs()
 {
     const TArray<FSoftObjectPath> Paths = ConsumePendingRestoreGraphs();
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("RestorePendingGraphs: restoring %d stashed graph(s)."), Paths.Num());
+    if (Paths.IsEmpty()) return;
+    bRestoreBatchInFlight = true;
 
     struct FRestoreBatch
     {
@@ -1585,6 +1602,13 @@ void UQuestManagerSubsystem::RestorePendingGraphs()
                 {
                     if (Generation != RestoreGeneration) return;
                     RestoreQuestlineFromSavePath(Asset.Value.Get(), Asset.Key);
+                    Batch->bAllLoaded &= RegisteredQuestlines.Contains(Asset.Value.Get());
+                }
+                if (Generation == RestoreGeneration)
+                {
+                    bRestoreFailed = !Batch->bAllLoaded;
+                    bRestoreBatchInFlight = false;
+                    TryFireAllDeferredCompletions();
                 }
             });
     }
@@ -1665,12 +1689,36 @@ void UQuestManagerSubsystem::CaptureDeferredQuestState(FSimpleQuestSaveSnapshot&
             if (Queue.Activations.IsEmpty()) Queue.Activations = Node->PendingActivations;
         }
     }
+
+    Snapshot.DeferredCompletions.Reset();
+    for (const auto& [Tag, Pending] : DeferredCompletions)
+    {
+        const UQuestStep* Step = Cast<UQuestStep>(LoadedNodeInstances.FindRef(Tag.GetTagName()));
+        if (!Step) continue;
+        const FGuid Key = GetNodeSaveKey(*Step);
+        if (!Key.IsValid()) continue;
+
+        auto& Saved = Snapshot.DeferredCompletions.Add(Key);
+        Saved.OutcomeTag = Pending.OutcomeTag;
+        Saved.PathIdentity = Pending.PathIdentity;
+        Saved.ForwardParams = Step->GetCompletionForwardParams();
+        Saved.CompletionContext = Step->GetCompletionContext();
+        Saved.ForwardInstigator = Saved.ForwardParams.Instigator.Get();
+        Saved.CompletionInstigator = Saved.CompletionContext.Instigator.Get();
+        Saved.TriggeredActor = Saved.CompletionContext.TriggeredActor.Get();
+        Saved.TriggerComponent = Saved.CompletionContext.OriginatingTriggerComponent.Get();
+        Saved.ForwardParams.Instigator.Reset();
+        Saved.CompletionContext.Instigator.Reset();
+        Saved.CompletionContext.TriggeredActor = nullptr;
+        Saved.CompletionContext.OriginatingTriggerComponent.Reset();
+    }
 }
 
 void UQuestManagerSubsystem::StashPendingRestore(const FSimpleQuestSaveSnapshot& Snapshot)
 {
     StashPendingRestore(Snapshot.ActiveGraphs, Snapshot.DeferredActivations, Snapshot.ObjectiveStates);
     PendingDeferredEntryQueues = Snapshot.DeferredEntryQueues;
+    PendingDeferredCompletions = Snapshot.DeferredCompletions;
 }
 
 TMap<FGuid, FSimpleQuestObjectiveSaveState> UQuestManagerSubsystem::CaptureObjectiveStates() const
@@ -2305,6 +2353,7 @@ void UQuestManagerSubsystem::ReleaseQuestAdvancement(const FQuestAdvancementHold
         return;
     }
 
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     RefreshHeldFact(Removed.QuestTag);
 
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("ReleaseQuestAdvancement: '%s' (id=%d, reason='%s') - %d hold(s) remain, %d parked"),
@@ -2389,6 +2438,7 @@ TArray<FName> UQuestManagerSubsystem::GetActiveHoldReasons(FGameplayTag QuestTag
 int32 UQuestManagerSubsystem::ReleaseAllQuestAdvancementHolds()
 {
     if (ActiveHolds.Num() == 0 && ParkedActivations.Num() == 0) return 0;
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
 
     const int32 Dropped = ActiveHolds.Num();
 
@@ -2494,11 +2544,13 @@ void UQuestManagerSubsystem::ReplayParkedActivations()
     do
     {
         bReplayRequested = false;
-        // Callbacks can release another hold while the current batch is being replayed.
-        auto Pending = MoveTemp(ParkedActivations);
-        ParkedActivations.Reset();
-        for (FQuestActivationRequest& Entry : Pending)
+        // A callback can end a run or release another hold. Keep undispatched entries visible to teardown and
+        // let newly parked requests wait for the next pass.
+        Swap(ReplayingActivations, ParkedActivations);
+        Algo::Reverse(ReplayingActivations);
+        while (!ReplayingActivations.IsEmpty())
         {
+            FQuestActivationRequest Entry = ReplayingActivations.Pop(EAllowShrinking::No);
             const auto Provenance = Entry.Context.Provenance;
             ActivateWithContext(Entry.NodeTagName, Provenance, MoveTemp(Entry.Context), Entry.SourceTagName,
                 Entry.bBypassGiverGate, Entry.bBypassPrerequisites);
@@ -2578,6 +2630,7 @@ void UQuestManagerSubsystem::ActivateWithContext(FName NodeTagName, EQuestActiva
 void UQuestManagerSubsystem::ActivateNodeByTag(FName NodeTagName, EQuestActivationProvenance Provenance, FGameplayTag IncomingOutcomeTag, FName IncomingSourceTag, bool bBypassGiverGate, bool bBypassPrerequisites)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(UQuestManagerSubsystem_ActivateNodeByTag);
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
 
     TObjectPtr<UQuestNodeBase>* InstancePtr = LoadedNodeInstances.Find(NodeTagName);
     if (!InstancePtr || !*InstancePtr)
@@ -3497,9 +3550,14 @@ void UQuestManagerSubsystem::PublishQuestEndedEvent(const UQuestNodeBase* Node, 
     if (!QuestSignalSubsystem || !Node->GetContextualTag().IsValid()) return;
 
     FQuestObjectiveTriggerContext CompletionCtx;
+    const FQuestObjectiveActivationParams* ActivationParams = nullptr;
     if (const UQuestStep* Step = Cast<UQuestStep>(Node))
     {
         CompletionCtx = Step->GetCompletionContext();
+        if (Source == EQuestResolutionSource::Graph)
+        {
+            ActivationParams = &Step->GetReceivedRuntimeContext().IncomingParams;
+        }
     }
     else
     {
@@ -3510,7 +3568,7 @@ void UQuestManagerSubsystem::PublishQuestEndedEvent(const UQuestNodeBase* Node, 
         CompletionCtx.CustomTag  = CompleterContext.CustomTag;
     }
 
-    FQuestEventPayload Context = OverlayCallerContext(AssembleEventContext(Node, CompletionCtx), ExternalContext);
+    FQuestEventPayload Context = OverlayCallerContext(AssembleEventContext(Node, CompletionCtx, ActivationParams), ExternalContext);
     FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, FQuestEndedEvent(Node->GetContextualTag(), OutcomeTag, Source, Context));
 
     // Trigger-side completion: per-fire Response(Completed) + per-lifecycle Deactivated(Completed). Steps only - containers
@@ -3822,9 +3880,22 @@ void UQuestManagerSubsystem::HandleQuestlineStartRequest(FGameplayTag Channel, c
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("HandleQuestlineStartRequest: '%s' - load and %s"),
         *Event.Graph.ToString(), Event.bRestoreFromSave ? TEXT("restore") : TEXT("activate"));
 
+    const uint32 Generation = RestoreGeneration;
+    if (Event.bRestoreFromSave) ++ManualRestoresInFlight;
     AsyncLoadAndActivate<UQuestlineGraph>(this, Event.Graph,
-        [this, Params = Event.Params, bRestore = Event.bRestoreFromSave, Path = Event.Graph.ToSoftObjectPath()](UQuestlineGraph* Graph)
+        [this, Params = Event.Params, bRestore = Event.bRestoreFromSave, Path = Event.Graph.ToSoftObjectPath(), Generation](UQuestlineGraph* Graph)
         {
+            if (bRestore && Generation != RestoreGeneration) return;
+            ON_SCOPE_EXIT
+            {
+                if (bRestore && Generation == RestoreGeneration)
+                {
+                    --ManualRestoresInFlight;
+                    PendingRestoreGraphs.Remove(Path);
+                    bRestoreFailed |= !Graph || !RegisteredQuestlines.Contains(Graph);
+                    TryFireAllDeferredCompletions();
+                }
+            };
             if (!Graph)
             {
                 UE_LOG(LogSimpleQuestActivation, Warning, TEXT("HandleQuestlineStartRequest: load completed but graph still null"));
@@ -4118,6 +4189,30 @@ void UQuestManagerSubsystem::OnDeferredCompletionPrereqAdded(FGameplayTag Channe
     TryFireAllDeferredCompletions();
 }
 
+void UQuestManagerSubsystem::RestoreDeferredCompletion(UQuestStep& Step, FSimpleQuestDeferredCompletionState&& Saved)
+{
+    const auto ResolveInWorld = [World = GetWorld()](const auto& Reference)
+    {
+        auto* Object = Reference.Get();
+        return Object && Object->GetWorld() == World ? Object : nullptr;
+    };
+    Saved.CompletionContext.Instigator = ResolveInWorld(Saved.CompletionInstigator);
+    Saved.CompletionContext.TriggeredActor = ResolveInWorld(Saved.TriggeredActor);
+    Saved.CompletionContext.OriginatingTriggerComponent = ResolveInWorld(Saved.TriggerComponent);
+    Saved.ForwardParams.Instigator = ResolveInWorld(Saved.ForwardInstigator);
+    Step.CompletionContext = MoveTemp(Saved.CompletionContext);
+    Step.CompletionForwardParams = MoveTemp(Saved.ForwardParams);
+    Step.ReceivedRuntimeContext = {};
+    Step.ReceivedRuntimeContext.Provenance = EQuestActivationProvenance::Restored;
+    if (QuestStateSubsystem)
+    {
+        const auto Entry = QuestStateSubsystem->GetLatestEntry(Step.GetContextualTag());
+        Step.ReceivedRuntimeContext.IncomingParams = Entry.ActivationParamsSnapshot;
+        Step.ReceivedRuntimeContext.IncomingParams.Instigator = ResolveInWorld(Entry.InstigatorRef);
+    }
+    DeferChainToNextNodes(&Step, Saved.OutcomeTag, Saved.PathIdentity);
+}
+
 void UQuestManagerSubsystem::OnDeferredCompletionPrereqResolutionRecorded(FGameplayTag Channel, const FQuestResolutionRecordedEvent& Event)
 {
     TryFireAllDeferredCompletions();
@@ -4130,6 +4225,7 @@ void UQuestManagerSubsystem::OnDeferredCompletionPrereqEntryRecorded(FGameplayTa
 
 void UQuestManagerSubsystem::TryFireAllDeferredCompletions()
 {
+    if (bRestoreBatchInFlight || !PendingRestoreGraphs.IsEmpty() || ManualRestoresInFlight > 0) return;
     // Try every deferred step: the event that just fired (a fact arrival or a resolution recording) could
     // satisfy any of them; per-step Evaluate inside TryFireDeferredCompletion makes the determination.
     TArray<FGameplayTag> StepTags;

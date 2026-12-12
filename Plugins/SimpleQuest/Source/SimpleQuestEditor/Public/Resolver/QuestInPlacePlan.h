@@ -28,6 +28,7 @@ enum class EQuestPropertyChangeKind : uint8
 	Edit,          // a value differs between the asset and the source
 	ChildAdded,    // the source declares an instanced child the asset does not have
 	ChildRemoved,  // the asset holds an instanced child the source does not mention
+	ChildReplaced, // an addressed child changes its declared type
 };
 
 struct FQuestPropertyChange

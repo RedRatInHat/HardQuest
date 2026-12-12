@@ -30,6 +30,7 @@ public:
 	virtual TUniquePtr<FQuestlineGraphCompiler> CreateCompiler() const override;
 	virtual void RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames) override;
 	virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames) override;
+	virtual bool HasPendingTagRenameSource(FName Tag) const override;
 	virtual void BeginCompileBatch() override;
 	virtual bool BeginStandaloneCompileBatch() override;
 	virtual void BeginSaveCompileBatch() override;

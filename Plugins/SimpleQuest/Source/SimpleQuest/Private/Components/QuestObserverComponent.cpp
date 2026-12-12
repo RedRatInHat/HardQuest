@@ -258,7 +258,8 @@ int32 UQuestObserverComponent::ApplyTagRenames(const TMap<FName, FName>& Renames
 			FGameplayTag NewTag = FGameplayTag::RequestGameplayTag(NewName, false);
 			if (NewTag.IsValid())
 			{
-				FObservedQuestEventSettings Moved = MoveTemp(ObservedTags[FoundMapKey]);
+			if (Count == 0) Modify(false);
+			FObservedQuestEventSettings Moved = MoveTemp(ObservedTags[FoundMapKey]);
 				ObservedTags.Remove(FoundMapKey);
 				ObservedTags.Add(NewTag, MoveTemp(Moved));
 				Count++;

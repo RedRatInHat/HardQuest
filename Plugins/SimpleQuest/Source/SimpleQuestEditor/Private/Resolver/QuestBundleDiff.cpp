@@ -193,6 +193,19 @@ void DiffQuestInstancedChildren(const UStruct* Layout, const void* Container, co
 				Entry.Changes.Add(MoveTemp(Change));
 				return;
 			}
+			const FString DeclaredType = Child.IsStruct() ? ChildRow->Get(TEXT("struct")) : ChildClass;
+			const bool bChangesType = !DeclaredType.IsEmpty() && (Child.IsStruct()
+				? Child.TypeName() != DeclaredType : Child.Layout() != ResolveQuestBundleClass(DeclaredType));
+			if (bChangesType)
+			{
+				FQuestPropertyChange Change;
+				Change.Property = FullPath;
+				Change.Kind = EQuestPropertyChangeKind::ChildReplaced;
+				Change.CurrentText = Child.TypeName();
+				Change.IncomingText = DeclaredType;
+				Entry.Changes.Add(MoveTemp(Change));
+				return;
+			}
 			// One call for both shapes: the row comparison was already written against a layout and a container rather
 			// than against a UObject, so a struct child needs no special case here - only its own layout and memory.
 			const void* ChildContainer = Child.IsStruct() ? Child.Memory : static_cast<const void*>(Child.Object);

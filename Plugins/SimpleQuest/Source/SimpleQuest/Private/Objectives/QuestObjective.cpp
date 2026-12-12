@@ -7,6 +7,7 @@
 #include "SimpleQuestLog.h"
 #include "Quests/Types/QuestObjectiveActivationParams.h"
 #include "Quests/Types/QuestOutcomeTags.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
 
 
@@ -136,6 +137,13 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 	// legitimate completion impossible.
 	if (WarnIfReleased(TEXT("CompleteObjectiveWithOutcome"))) return;
 
+	TOptional<TGuardValue<bool>> Updating;
+	const UWorld* World = GetWorld();
+	const UGameInstance* Instance = World ? World->GetGameInstance() : nullptr;
+	if (UQuestManagerSubsystem* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
+	{
+		Updating.Emplace(Manager->bAdvancingQuestState, true);
+	}
 	bHasCompleted = true;
 	
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(InCompletionContext);

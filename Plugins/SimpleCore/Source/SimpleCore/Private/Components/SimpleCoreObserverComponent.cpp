@@ -219,6 +219,7 @@ int32 USimpleCoreObserverComponent::ApplyTagRenames(const TMap<FName, FName>& Re
 		const FGameplayTag NewTag = FGameplayTag::RequestGameplayTag(Rename.Value, false);
 		if (!NewTag.IsValid()) continue;
 
+		if (Count == 0) Modify(false);
 		FObservedFactSettings Moved = MoveTemp(ObservedFacts[FoundKey]);
 		ObservedFacts.Remove(FoundKey);
 		ObservedFacts.Add(NewTag, MoveTemp(Moved));
