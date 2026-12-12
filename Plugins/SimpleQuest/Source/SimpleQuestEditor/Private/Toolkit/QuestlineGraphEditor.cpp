@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Toolkit/QuestlineGraphEditor.h"
+#include "Misc/ScopeExit.h"
 
 #include "DesktopPlatformModule.h"
 #include "Toolkit/QuestlineGraphPanel.h"
@@ -55,9 +56,13 @@ const FName FQuestlineGraphEditor::PlanTabId(TEXT("QuestlineGraphEditor_Plan"));
 // Walks the editor graph hierarchy looking for the content node whose compiler-combined GUID matches ContentGuid.
 // OuterGuidChain mirrors the compiler's CurrentOuterGuidChain — extended when descending into a LinkedQuestline's graph,
 // preserved when descending into an inline Quest's inner graph.
-static FQuestlineGraphEditor::FEdNodeLocation FindEdNodeInGraph(UEdGraph* Graph, const FGuid& ContentGuid, const FGuid& OuterGuidChain = FGuid())
+static FQuestlineGraphEditor::FEdNodeLocation FindEdNodeInGraph(UEdGraph* Graph, const FGuid& ContentGuid,
+    const FGuid& OuterGuidChain, TSet<const UEdGraph*>& ActiveGraphs)
 {
-    if (!Graph) return {};
+    if (!Graph || ActiveGraphs.Contains(Graph)) return {};
+    // A draft can contain a linked cycle while the Outliner still displays the last good compile.
+    ActiveGraphs.Add(Graph);
+    ON_SCOPE_EXIT { ActiveGraphs.Remove(Graph); };
 
     for (UEdGraphNode* Node : Graph->Nodes)
     {
@@ -73,7 +78,7 @@ static FQuestlineGraphEditor::FEdNodeLocation FindEdNodeInGraph(UEdGraph* Graph,
         {
             if (UEdGraph* InnerGraph = QuestNode->GetInnerGraph())
             {
-                FQuestlineGraphEditor::FEdNodeLocation Inner = FindEdNodeInGraph(InnerGraph, ContentGuid, OuterGuidChain);
+                FQuestlineGraphEditor::FEdNodeLocation Inner = FindEdNodeInGraph(InnerGraph, ContentGuid, OuterGuidChain, ActiveGraphs);
                 if (Inner.IsValid()) return Inner;
             }
         }
@@ -86,7 +91,7 @@ static FQuestlineGraphEditor::FEdNodeLocation FindEdNodeInGraph(UEdGraph* Graph,
                 if (UQuestlineGraph* LinkedAsset = LinkedNode->LinkedGraph.LoadSynchronous())
                 {
                     const FGuid NewChain = FQuestlineGraphCompiler::CombineGuids(OuterGuidChain, LinkedNode->QuestGuid);
-                    FQuestlineGraphEditor::FEdNodeLocation Linked = FindEdNodeInGraph(LinkedAsset->QuestlineEdGraph, ContentGuid, NewChain);
+                    FQuestlineGraphEditor::FEdNodeLocation Linked = FindEdNodeInGraph(LinkedAsset->QuestlineEdGraph, ContentGuid, NewChain, ActiveGraphs);
                     if (Linked.IsValid()) return Linked;
                 }
             }
@@ -1797,7 +1802,8 @@ TArray<FQuestlineBreadcrumb> FQuestlineGraphEditor::BuildBreadcrumbs(UEdGraph* G
 
 FQuestlineGraphEditor::FEdNodeLocation FQuestlineGraphEditor::FindEdNodeLocation(const FGuid& ContentGuid) const
 {
-    return FindEdNodeInGraph(QuestlineGraph->QuestlineEdGraph, ContentGuid);
+    TSet<const UEdGraph*> ActiveGraphs;
+    return FindEdNodeInGraph(QuestlineGraph->QuestlineEdGraph, ContentGuid, FGuid(), ActiveGraphs);
 }
 
 void FQuestlineGraphEditor::PinPrereqExaminer(UEdGraphNode* ContextNode)
@@ -1957,9 +1963,7 @@ void FQuestlineGraphEditor::NavigateToContentNode(const FGuid& ContentGuid)
 
 void FQuestlineGraphEditor::NavigateToEntry()
 {
-    UEdGraph* CurrentGraph = GraphBackwardStack.IsEmpty() ? nullptr : GraphBackwardStack.Last().Get();
-    if (CurrentGraph != QuestlineGraph->QuestlineEdGraph)
-        NavigateTo(QuestlineGraph->QuestlineEdGraph);
+    NavigateTo(QuestlineGraph->QuestlineEdGraph);
 
     if (!GraphEditorWidget.IsValid()) return;
 
@@ -1979,12 +1983,11 @@ void FQuestlineGraphEditor::NavigateToLocation(UEdGraph* HostGraph, UEdGraphNode
 
     UEdGraph* CurrentGraph = GraphBackwardStack.IsEmpty() ? nullptr : GraphBackwardStack.Last().Get();
 
-    if (HostGraph != CurrentGraph)
+    if (HostGraph != CurrentGraph && HostGraph != QuestlineGraph->QuestlineEdGraph && CurrentGraph != QuestlineGraph->QuestlineEdGraph)
     {
-        if (HostGraph != QuestlineGraph->QuestlineEdGraph && CurrentGraph != QuestlineGraph->QuestlineEdGraph)
-            NavigateTo(QuestlineGraph->QuestlineEdGraph);
-        NavigateTo(HostGraph);
+        NavigateTo(QuestlineGraph->QuestlineEdGraph);
     }
+    NavigateTo(HostGraph);
 
     if (GraphEditorWidget.IsValid())
         GraphEditorWidget->JumpToNodeWhenReady(EdNode);

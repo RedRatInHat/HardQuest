@@ -6,6 +6,7 @@
 #include "Quests/QuestlineGraph.h"
 #include "Nodes/QuestlineNode_ContentBase.h"
 #include "Nodes/QuestlineNode_Entry.h"
+#include "Nodes/QuestlineNode_Step.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "Resolver/QuestBundleDiff.h"
@@ -201,7 +202,11 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 		TArray<FQuestDataEdge> LiveEdges;
 		for (const TPair<FString, const UQuestlineNodeBase*>& Pair : NodeByGuid)
 		{
-			CollectQuestWireEdges(Pair.Value, *Policy, LiveEdges);
+			const FString Level = ResolveQuestLevelToGuid(GraphCellByGuid.FindRef(Pair.Key), GuidByKey);
+			if (DeclaredLevels.Contains(Level) || MatchedGuids.Contains(Pair.Key))
+			{
+				CollectQuestWireEdges(Pair.Value, *Policy, LiveEdges);
+			}
 		}
 		// Preview property-driven layouts through the same property reader and pin builder as a fresh import.
 		// Entry defines the incoming signal's output. A content row can expose or hide the target's Deactivate input.
@@ -218,7 +223,8 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 			const bool bContentLayout = NodeClass->IsChildOf(UQuestlineNode_ContentBase::StaticClass()) &&
 				(bCreate || PlanEntry.Changes.ContainsByPredicate([](const FQuestPropertyChange& Change)
 				{
-					return Change.Kind == EQuestPropertyChangeKind::Edit && Change.Property == TEXT("bShowDeactivationPins");
+					return Change.Kind == EQuestPropertyChangeKind::Edit
+						&& (Change.Property == TEXT("bShowDeactivationPins") || Change.Property == TEXT("ObjectiveClass"));
 				}));
 			if (!bEntry && !bContentLayout) continue;
 
@@ -240,11 +246,16 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 				{
 					CastChecked<UQuestlineNode_ContentBase>(Preview)->bShowDeactivationPins =
 						CastChecked<UQuestlineNode_ContentBase>(Live)->bShowDeactivationPins;
+					if (auto* Step = Cast<UQuestlineNode_Step>(Preview))
+					{
+						Step->ObjectiveClass = CastChecked<UQuestlineNode_Step>(Live)->ObjectiveClass;
+					}
 				}
 				for (const FQuestPropertyChange& Change : PlanEntry.Changes)
 				{
 					if (Change.Kind != EQuestPropertyChangeKind::Edit
-						|| (Change.Property != TEXT("bShowDeactivationPins") && !(bEntry && Change.Property == TEXT("IncomingSignals"))))
+						|| (Change.Property != TEXT("bShowDeactivationPins") && !(bEntry && Change.Property == TEXT("IncomingSignals"))
+							&& !(Preview->IsA<UQuestlineNode_Step>() && Change.Property == TEXT("ObjectiveClass"))))
 					{
 						continue;
 					}

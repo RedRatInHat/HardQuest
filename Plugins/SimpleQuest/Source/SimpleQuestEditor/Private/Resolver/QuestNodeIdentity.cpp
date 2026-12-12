@@ -10,6 +10,7 @@
 #include "Graph/QuestlineGraphSchema.h"
 #include "Nodes/QuestlineNodeBase.h"
 #include "Nodes/QuestlineNode_Entry.h"
+#include "Nodes/QuestlineNode_Step.h"
 #include "Nodes/QuestlineNode_Quest.h"
 #include "Resolver/QuestEdgeVerbs.h"
 #include "Rewards/QuestRewardBase.h"
@@ -292,7 +293,8 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 
 		// Text selectors name a pin in the incoming layout. Existing links already know the physical pin they use.
 		const UQuestlineNodeBase* Node = bIncoming && IncomingPinLayouts ? IncomingPinLayouts->FindRef(Result.From) : nullptr;
-		if (!Cast<UQuestlineNode_Entry>(Node)) Node = NodeByGuid.FindRef(Result.From);
+		// Step outcomes can be previewed directly from ObjectiveClass. Container outcomes depend on their child graphs.
+		if (!Cast<UQuestlineNode_Entry>(Node) && !Cast<UQuestlineNode_Step>(Node)) Node = NodeByGuid.FindRef(Result.From);
 		if (!Node) return Result;
 
 		bool bAmbiguous = false;
@@ -341,7 +343,7 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 			}
 			Result.Type = QuestEdgeType(*Pin, TargetCategory);
 		}
-		else if (bIncoming && OutRefusals && (bAmbiguous || Entry))
+		else if (bIncoming && OutRefusals && (bAmbiguous || Entry || Node->IsA<UQuestlineNode_Step>()))
 		{
 			OutRefusals->Add(FString::Printf(TEXT("Cannot identify the output '%s' on '%s' for edge to '%s'. Check the source's pin type and signal."),
 				*Edge.Type, *Edge.From, *Edge.To));

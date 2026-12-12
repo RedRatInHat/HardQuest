@@ -113,13 +113,16 @@ void FQuestlineGraphTraversalPolicy::CollectDownstreamTerminalInputs(const UEdGr
     {
         if (!Connected) continue;
         const UEdGraphNode* Node = Connected->GetOwningNode();
-        if (Visited.Contains(Node)) continue;
-        Visited.Add(Node);
         if (IsPassThroughNode(Node))
         {
+            if (Visited.Contains(Node)) continue;
+            Visited.Add(Node);
             CollectDownstreamTerminalInputs(GetPassThroughOutputPin(Node), OutTerminalPins, Visited);
         }
-        else OutTerminalPins.Add(Connected);
+        else
+        {
+            OutTerminalPins.AddUnique(Connected);
+        }
     }
 }
 
