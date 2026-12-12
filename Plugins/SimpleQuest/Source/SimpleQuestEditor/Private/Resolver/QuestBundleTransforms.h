@@ -18,6 +18,9 @@ struct FQuestDataBundle;
 class UQuestImportMapping;
 class UQuestlineNodeBase;
 
+/** Routing defaults to the root. Only an explicit level declaration authorizes pruning. */
+FString QuestGraphLevel(const FQuestDataRow& Row);
+
 /** Studio-shaped bundle -> canonical: route rows to classes by the discriminator, rename bound columns. False = refused. */
 bool QuestBundle_ApplyMapping(FQuestDataBundle& Bundle, const UQuestImportMapping& Mapping, TArray<FString>& Warnings);
 

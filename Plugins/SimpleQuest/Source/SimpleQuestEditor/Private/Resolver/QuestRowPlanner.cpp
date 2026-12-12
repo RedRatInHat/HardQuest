@@ -132,7 +132,15 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 			{
 				if (!Existing.Value) { continue; }
 				const FString Value = ReadKeyCell(KeyProp, Existing.Value);
-				if (!Value.IsEmpty()) { RowNameByKey.Add(Value, Existing.Key); }
+				if (Value.IsEmpty()) continue;
+				if (const FName* First = RowNameByKey.Find(Value))
+				{
+					OutPlan.AmbiguousKeys.AddUnique(Value);
+					OutPlan.Refusals.Add(FString::Printf(TEXT("Destination key '%s' belongs to rows '%s' and '%s'."),
+						*Value, *First->ToString(), *Existing.Key.ToString()));
+					continue;
+				}
+				RowNameByKey.Add(Value, Existing.Key);
 			}
 		}
 	}

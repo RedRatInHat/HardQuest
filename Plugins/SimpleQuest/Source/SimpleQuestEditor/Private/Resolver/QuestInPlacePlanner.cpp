@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestInPlacePlanner.h"
+#include "Resolver/QuestBundleTransforms.h"
 
 #include "Quests/QuestlineGraph.h"
 #include "Nodes/QuestlineNode_Entry.h"
@@ -125,7 +126,9 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 	TSet<FString> DeclaredLevels;
 	for (const TPair<FString, const FQuestDataRow*>& Pair : NodeRowsByKey)
 	{
-		DeclaredLevels.Add(ResolveQuestLevelToGuid(Pair.Value->Get(TEXT("graph")), GuidByKey));
+		// An implicit root gives a row a destination, but no authority to delete other root rows.
+		if (!Pair.Value->Get(TEXT("graph")).IsEmpty())
+			DeclaredLevels.Add(ResolveQuestLevelToGuid(QuestGraphLevel(*Pair.Value), GuidByKey));
 	}
 
 	TSet<FString> MatchedGuids;
@@ -136,7 +139,7 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 		FQuestNodePlanEntry Entry;
 		Entry.Key			= Row.Key;
 		Entry.ClassName		= Row.Get(TEXT("class"));
-		Entry.GraphCell		= Row.Get(TEXT("graph"));
+		Entry.GraphCell		= QuestGraphLevel(Row);
 		Entry.GraphLabel	= LevelDisplayName(Entry.GraphCell);
 
 		const FString* FoundGuid = GuidByKey.Find(Row.Key);
@@ -297,7 +300,7 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 		{
 			if (const FQuestDataRow* const* Row = NodeRowsByKey.Find(Key))
 			{
-				return ResolveQuestLevelToGuid((*Row)->Get(TEXT("graph")), GuidByKey);
+				return ResolveQuestLevelToGuid(QuestGraphLevel(**Row), GuidByKey);
 			}
 			const FString* Guid = GuidByKey.Find(Key);
 			return Guid ? ResolveQuestLevelToGuid(GraphCellByGuid.FindRef(*Guid), GuidByKey) : FString();

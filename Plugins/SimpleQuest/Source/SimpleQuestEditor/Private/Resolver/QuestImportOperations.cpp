@@ -190,11 +190,10 @@ void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& B
 	ApplyQuestPlan(Target, Out.Plan, Bundle, NodeRowsByKey, Out.ApplyResult, Options);
 	if (Out.ApplyResult.bRefused) Out.Plan.Refusals.Append(Out.ApplyResult.Skipped);
 
-	// An apply that changed the graph leaves the COMPILED model describing the graph as it was. Everything downstream
-	// reads that model - the runtime, the state subsystem, the tag registry - so the asset would be quietly
-	// inconsistent with itself until something else triggered a recompile. Skipped when nothing changed, because the
-	// compiled model is already correct and a needless compile costs a tag-tree rebuild.
-	if (Out.ApplyResult.ChangedAnything())
+	// A no-op describes the editable data only. The last successful runtime image may be older.
+	const uint32 Published = Target.GetCompiledSourceHash();
+	if (!Out.ApplyResult.bRefused && (Out.ApplyResult.ChangedAnything() || !Target.LastCompileErrors.IsEmpty()
+		|| !Published || Published != FQuestlineGraphCompiler::ComputeSourceHash(&Target)))
 	{
 		Out.ApplyResult.bCompileSucceeded =	ISimpleQuestEditorModule::Get().CompileQuestlineAndNeighborhood(&Target, Out.ApplyResult.GraphsCompiled);
 	}
@@ -204,7 +203,7 @@ void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& B
 	if (!Out.ApplyResult.bRefused)
 		for (const FString& Reason : Out.ApplyResult.Skipped) Out.Plan.Warnings.AddUnique(Reason);
 	if (!Out.ApplyResult.bCompileSucceeded)
-		Out.Plan.Warnings.AddUnique(TEXT("The graph was edited but compilation failed. Resolve the compiler diagnostics before publishing."));
+		Out.Plan.Warnings.AddUnique(TEXT("The graph has not compiled successfully. Resolve the compiler diagnostics before publishing."));
 }
 
 bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,

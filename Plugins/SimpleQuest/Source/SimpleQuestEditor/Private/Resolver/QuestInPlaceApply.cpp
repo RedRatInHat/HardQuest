@@ -307,7 +307,7 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 
 	// Shared by the create and move passes, consumed by the single pin-refresh below. Declared out here because a move
 	// can land in a container a create just made, and both have to reach the same refresh.
-	TMap<FString, UEdGraphNode*> CreatedNodes;
+	TMap<FString, UEdGraphNode*> ChangedNodes;
 	TSet<UEdGraph*> ChangedLevels;
 	TArray<FString> SpawnWarnings;
 
@@ -353,7 +353,7 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 						{
 							ClearQuestGraphDefaults(Container->GetInnerGraph());
 						}
-						CreatedNodes.Add(Entry.Key, Node);
+						ChangedNodes.Add(Entry.Key, Node);
 						ChangedLevels.Add(Level);
 						++OutResult.EntitiesCreated;
 					}
@@ -410,9 +410,6 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 		}
 	}
 
-	// Only freshly materialized nodes need pins rebuilt from imported properties.
-	// A reparent keeps the node and its pins intact, including references held by Undo.
-	if (!CreatedNodes.IsEmpty()) RefreshQuestNodePins(Bundle, NodeRowsByKey, CreatedNodes, SpawnWarnings);
 	if (!SpawnWarnings.IsEmpty())
 	{
 		OutResult.bRefused = true;
@@ -556,8 +553,15 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 		{
 			return C.Kind == EQuestPropertyChangeKind::Edit;
 		});
-		OutResult.PropertiesWritten += ApplyQuestChangesToObject(Object, Entry.Key, ValueChanges, OutResult.Skipped, CompiledSource);
+		const int32 Written = ApplyQuestChangesToObject(Object, Entry.Key, ValueChanges, OutResult.Skipped, CompiledSource);
+		OutResult.PropertiesWritten += Written;
+		if (Written || bChildTopologyChanged)
+			if (auto* Node = Cast<UEdGraphNode>(Object)) ChangedNodes.Add(Entry.Key, Node);
 	}
+
+	// Reconcile the authored shape once, after removing obsolete links and before making new ones.
+	// Creation, preview and update all use the node's own AllocateDefaultPins and matching rules.
+	if (!ChangedNodes.IsEmpty()) RefreshQuestNodePins(Bundle, NodeRowsByKey, ChangedNodes, SpawnWarnings);
 
 	// A partial source can move a node that still has neighbours on an undeclared level.
 	for (const FQuestNodePlanEntry& Entry : Plan.Entries)

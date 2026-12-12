@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestGraphBuilder.h"
+#include "Resolver/QuestBundleTransforms.h"
 
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
@@ -92,7 +93,7 @@ void ImportQuestGraphLevel(UEdGraph* TargetGraph, const FString& GraphCell, cons
 	for (const auto& Pair : NodeRowsByKey)
 	{
 		const FQuestDataRow* Row = Pair.Value;
-		if (Row->Get(TEXT("graph")) != GraphCell) continue;
+		if (QuestGraphLevel(*Row) != GraphCell) continue;
 
 		UEdGraphNode* Node = SpawnQuestNodeFromRow(TargetGraph, *Row, Bundle, NodeByKey, Consumed, Warnings);
 		if (!Node) continue;
@@ -116,13 +117,13 @@ void ImportQuestGraphLevel(UEdGraph* TargetGraph, const FString& GraphCell, cons
 static int32 GraphDepthOf(const FQuestDataRow* Row, const TMap<FString, const FQuestDataRow*>& NodeRowsByKey)
 {
 	int32 Depth = 0;
-	FString Cell = Row->Get(TEXT("graph"));
-	while (Cell != TEXT("root") && !Cell.IsEmpty())
+	FString Cell = QuestGraphLevel(*Row);
+	while (Cell != TEXT("root") && Depth < NodeRowsByKey.Num())
 	{
 		++Depth;
 		const FQuestDataRow* const* Parent = NodeRowsByKey.Find(Cell);
 		if (!Parent) break;
-		Cell = (*Parent)->Get(TEXT("graph"));
+		Cell = QuestGraphLevel(**Parent);
 	}
 	return Depth;
 }

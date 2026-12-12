@@ -45,6 +45,8 @@
 #include "Resolver/QuestMappingSource.h"
 #include "Resolver/QuestBundleTransforms.h"
 #include "Resolver/QuestDataBundle.h"
+#include "Resolver/QuestGraphBuilder.h"
+#include "Resolver/QuestImportOperations.h"
 #include "Resolver/QuestExportOperations.h"
 #include "Resolver/QuestFlowConventions.h"
 #include "Resolver/QuestInPlaceApply.h"
@@ -1499,9 +1501,90 @@ bool FQuestResolver_ApplyImplicitRoot::RunTest(const FString&)
 	Options.bDeleteOrphanedNodes = true;
 	FQuestApplyResult Result;
 	ApplyQuestPlan(*Graph, Plan, Bundle, Rows, Result, Options);
+	auto* Fresh = MakeTransientQuestlineGraph();
+	TMap<FString, UEdGraphNode*> Nodes;
+	TSet<FString> Used;
+	TArray<FString> Warnings;
+	ImportQuestGraphLevel(Fresh->QuestlineEdGraph, TEXT("root"), Bundle, Rows, Nodes, Used, Warnings);
+	TestTrue(TEXT("Fresh and updated graphs agree about the implicit root"), Nodes.Contains(TEXT("kill_boss"))
+		&& Nodes.FindRef(TEXT("kill_boss"))->GetGraph() == Fresh->QuestlineEdGraph);
 	return TestTrue(TEXT("A normalized row without a graph field is created in the root"),
 		!Result.bRefused && Result.EntitiesCreated == 1)
 		&& TestTrue(TEXT("An implicit root never claims an unrelated row for deletion"), Root->Nodes.Contains(Unmentioned));
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_ConditionShape, "SimpleQuest.Resolver.Apply.ConditionShape", TestFlags)
+void FQuestResolver_ConditionShape::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = { TEXT("And"), TEXT("Or") };
+}
+bool FQuestResolver_ConditionShape::RunTest(const FString& Kind)
+{
+	auto* Graph = MakeTransientQuestlineGraph();
+	FQuestDataBundle Bundle;
+	auto& Content = Bundle.TablesByType.Add(TEXT("content"));
+	const FString Type = TEXT("QuestlineNode_Prerequisite") + Kind;
+	AddRow(Content, TEXT("join"), {{TEXT("graph"), TEXT("root")}, {TEXT("class"), *Type}, {TEXT("ConditionPinCount"), TEXT("2")}});
+	for (const TCHAR* Key : {TEXT("a"), TEXT("b"), TEXT("c")})
+	{
+		AddRow(Content, Key, {{TEXT("graph"), TEXT("root")}, {TEXT("class"), TEXT("QuestlineNode_PrerequisiteNot")}});
+		if (FString(Key) != TEXT("c")) Bundle.Edges.Add({Key, TEXT("feeds-prereq"), TEXT("join")});
+	}
+	TMap<FString, const FQuestDataRow*> Rows;
+	for (const auto& Row : Content.Rows) Rows.Add(Row.Key, &Row);
+	const auto Apply = [&](int32 ExpectedWires)
+	{
+		FQuestInPlacePlan Plan;
+		PlanQuestInPlace(*Graph, Bundle, Rows, {}, Plan);
+		FQuestApplyResult Result;
+		ApplyQuestPlan(*Graph, Plan, Bundle, Rows, Result, FQuestApplyOptions());
+		if (Result.bRefused || Result.EdgesChanged != ExpectedWires)
+			return TestTrue(*(TEXT("Expected planned condition wires: ") + FString::Join(Plan.Refusals, TEXT(", ")) +
+				FString::Join(Result.Skipped, TEXT(", "))), false);
+		return true;
+	};
+	if (!Apply(2)) return false;
+	Content.Rows[0].Cells.Add(TEXT("ConditionPinCount"), FQuestDataValue::MakeNumber(TEXT("3")));
+	Bundle.Edges.Add({TEXT("c"), TEXT("feeds-prereq"), TEXT("join")});
+	if (!Apply(1)) return false;
+	auto* Found = Graph->QuestlineEdGraph->Nodes.FindByPredicate([&](const UEdGraphNode* Node) { return Node->GetClass()->GetName() == Type; });
+	if (!Found) return false;
+	const auto Wired = [&]
+	{
+		const auto* Pin = (*Found)->FindPin(TEXT("Condition_2"));
+		return Pin && Pin->LinkedTo.Num() == 1 && Pin->LinkedTo[0]->LinkedTo.Contains(Pin);
+	};
+	if (!TestTrue(TEXT("An existing combinator acquired a wired third input"), Wired())) return false;
+	(*Found)->ReconstructNode();
+	return TestTrue(TEXT("Reconstructing the authored shape retains its wire"), Wired()) && Apply(0);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_CompileRetry, "SimpleQuest.Resolver.Apply.CompileRetry", TestFlags)
+bool FQuestResolver_CompileRetry::RunTest(const FString&)
+{
+	const FString ID = TEXT("Uncompiled_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
+	Fixture.Graph->SetQuestlineID(ID);
+	TArray<UQuestlineNode_Step*> Steps;
+	Fixture.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
+	auto* Step = Steps[0];
+	Step->QuestGuid = FGuid::NewGuid();
+	Step->ObjectiveClass = nullptr;
+	const FString Key = Step->QuestGuid.ToString(EGuidFormats::Digits);
+	FQuestDataBundle Bundle;
+	auto& Content = Bundle.TablesByType.Add(TEXT("content"));
+	AddRow(Content, *Key, {{TEXT("class"), TEXT("QuestlineNode_Step")}, {TEXT("DisplayName"), TEXT("Modified")}});
+	const TMap<FString, const FQuestDataRow*> Rows{{Key, &Content.Rows[0]}};
+	for (int32 Pass = 0; Pass < 2; ++Pass)
+	{
+		FQuestImportOutcome Out;
+		AddExpectedError(TEXT("has no Objective Class assigned"), EAutomationExpectedErrorFlags::Contains, 1);
+		PlanQuestInPlace(*Fixture.Graph, Bundle, Rows, {}, Out.Plan);
+		QuestImport_ApplyInPlace(*Fixture.Graph, Bundle, Rows, Out);
+		if (!TestTrue(TEXT("The edit was applied exactly once"), Out.bApplied && Out.ApplyResult.ChangedAnything() == (Pass == 0))) return false;
+		TestFalse(TEXT("Repeating the unchanged source cannot turn a failed compile into success"), Out.ApplyResult.bCompileSucceeded);
+	}
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyReportsIdentity, "SimpleQuest.Resolver.Apply.IdentityReport", TestFlags)
@@ -3939,6 +4022,20 @@ bool FQuestResolver_RowPlanRefusesUnwritableAndAmbiguous::RunTest(const FString&
 	TestTrue(TEXT("A duplicated key is reported ambiguous"), Plan.AmbiguousKeys.Contains(TEXT("twin")));
 	TestFalse(TEXT("...and neither claimant is planned"),
 		Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("twin"); }));
+
+	// Ambiguity on the receiving side is equally destructive: iteration order must not choose an owner.
+	Boss.label = TEXT("kill_boss");
+	Table->AddRow(TEXT("FirstOwner"), Boss);
+	Table->AddRow(TEXT("SecondOwner"), Boss);
+	auto* Keyed = MakeMapping();
+	Keyed->KeyColumn = TEXT("label");
+	FQuestDataBundle Clean;
+	AddRow(Clean.TablesByType.Add(TEXT("content")), TEXT("kill_boss"), {{TEXT("type"), TEXT("step")}});
+	FQuestInPlacePlan KeyPlan;
+	PlanQuestRowsIntoTable(Clean, *Table, *Keyed, KeyPlan);
+	TestTrue(TEXT("A duplicated destination key refuses publication without choosing a row"),
+		KeyPlan.AmbiguousKeys.Contains(TEXT("kill_boss")) && !KeyPlan.Refusals.IsEmpty()
+		&& !KeyPlan.Entries.ContainsByPredicate([](const auto& Entry) { return Entry.Key == TEXT("kill_boss"); }));
 
 	// A table with no row struct has no layout to write into at all - refused before any row is examined.
 	UDataTable* NoStruct = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanNoStruct"));

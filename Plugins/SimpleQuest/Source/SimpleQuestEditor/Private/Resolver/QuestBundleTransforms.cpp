@@ -15,6 +15,12 @@
 #include "SimpleQuestLog.h"
 #include "Utilities/SimpleQuestEditorUtils.h"
 
+FString QuestGraphLevel(const FQuestDataRow& Row)
+{
+	const FString Level = Row.Get(TEXT("graph"));
+	return Level.IsEmpty() ? TEXT("root") : Level;
+}
+
 void QuestBundle_NormalizeLegacyRewards(FQuestDataBundle& Bundle)
 {
 	const FQuestDataTable* Self = Bundle.TablesByType.Find(TEXT("questline_graph"));
@@ -119,7 +125,7 @@ bool QuestBundle_Validate(const FQuestDataBundle& Bundle,
 		const FQuestDataRow* R = Pair.Value;
 		if (R->Get(TEXT("class")) == TEXT("QuestlineNode_Entry"))
 		{
-			EntryCountByGraph.FindOrAdd(R->Get(TEXT("graph")))++;
+			EntryCountByGraph.FindOrAdd(QuestGraphLevel(*R))++;
 		}
 	}
 	for (const TPair<FString, int32>& Pair : EntryCountByGraph)
