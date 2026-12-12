@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026 Greg Bussell
+// Copyright (c) 2026 Greg Bussell
 // SPDX-License-Identifier: MIT
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1831,6 +1831,7 @@ void FQuestObserverRenamePreservesSubscriptions::GetTests(TArray<FString>& Names
 		TEXT("IndependentColdFactObservers"), TEXT("IndependentColdMixedObservers"), TEXT("IndependentColdMixedChain")};
 #if PLATFORM_WINDOWS
 	Names.Add(TEXT("IndependentDeferredMixed"));
+	Names.Add(TEXT("IndependentDeferredMixedRemovedSource"));
 	Commands = Names;
 #endif
 }
@@ -1967,7 +1968,8 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 			const FScopedTransaction Transaction(INVTEXT("Migrate an observer subscription"));
 			return Module.ApplyInPlaceImport(Files, TEXT("TSV"), Fixture.Graph, nullptr, false, false, Reviewed, Applied, Error);
 		};
-		const bool bDeferred = Scenario == TEXT("IndependentDeferredMixed");
+		const bool bDeferred = Scenario.StartsWith(TEXT("IndependentDeferredMixed"));
+		const bool bRemoveSource = Scenario.EndsWith(TEXT("RemovedSource"));
 		const FString TagConfig = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
 		auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
 		const bool bOriginalReadOnly = Platform.IsReadOnly(*TagConfig);
@@ -2003,6 +2005,30 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 		{
 			if (!TestTrue(TEXT("The failed publication leaves each observer on its own tag"), KeysMatch(Blueprint, Old, New))) return false;
 			auto* QuestObserver = CastChecked<UQuestObserverComponent>(GetComponent(Blueprint, TEXT("QuestObserver")));
+			if (bRemoveSource)
+			{
+				{
+					const FScopedTransaction Edit(INVTEXT("Remove the source from both observer subscriptions"));
+					QuestObserver->SetFlags(RF_Transactional);
+					QuestObserver->Modify();
+					QuestObserver->RemoveObservedFact(Old);
+					QuestObserver->RemoveObservedTag(Old);
+				}
+				if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
+				int32 Compiled = 0;
+				if (!TestTrue(TEXT("Retry without resurrecting the deliberately removed subscriptions"),
+					Module.CompileQuestlineAndNeighborhood(Fixture.Graph, Compiled) && Compiled > 0
+					&& QuestObserver->GetObservedFacts().IsEmpty() && QuestObserver->GetObservedTags().IsEmpty())) return false;
+				if (!TestTrue(TEXT("Two Undos restore the originally authored source and its settings"),
+					GEditor->UndoTransaction() && GEditor->UndoTransaction() && KeysMatch(Blueprint, Old, New))) return false;
+				if (!TestTrue(TEXT("Redo the graph rename independently of the separate edit"), GEditor->RedoTransaction())) return false;
+				TestTrue(TEXT("Both subscription keys follow Redo of the graph rename while the removed subscriptions are restored"),
+					KeysMatch(Blueprint, New, New));
+				TestTrue(TEXT("Redo of the separate removal leaves the independent neighbor unchanged"), GEditor->RedoTransaction()
+					&& QuestObserver->GetObservedFacts().IsEmpty() && QuestObserver->GetObservedTags().IsEmpty()
+					&& HasSettings(GetComponent(Blueprint, TEXT("OtherObserver")), New, Removed));
+				return !HasAnyErrors();
+			}
 			{
 				const FScopedTransaction Edit(INVTEXT("Edit observer settings independently"));
 				QuestObserver->SetFlags(RF_Transactional);
@@ -2356,7 +2382,7 @@ void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FStri
 	Commands.Append({TEXT("RetryThenUndo"), TEXT("UndoThenRetry"), TEXT("ReadOnlyDuringUndo"),
 		TEXT("RetryBeforeNextRename"), TEXT("LateLoadedThroughRenameChain"), TEXT("LateOpenedAfterRetryThenSaved"),
 		TEXT("ReadDeniedDuringUndo"), TEXT("ReadDeniedDuringRedo"), TEXT("UndoRedoWhileReadDenied"),
-		TEXT("RetryPreservesUndoneAmountJSON"), TEXT("RetryPreservesUndoneAmountTSV"), TEXT("RetryPreservesContainerAfterIndependentEdit")});
+		TEXT("RetryPreservesUndoneAmountJSON"), TEXT("RetryPreservesUndoneAmountTSV"), TEXT("RetryPreservesContainerAfterIndependentEdit"), TEXT("RetryWithIndependentRowRename")});
 #endif
 	Names = Commands;
 }
@@ -2365,7 +2391,8 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 {
 	const FString ID = TEXT("TagRenameUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	const bool bContainerEdit = Scenario == TEXT("RetryPreservesContainerAfterIndependentEdit");
-	const bool bAuthoredBetween = bContainerEdit || Scenario.StartsWith(TEXT("RetryPreservesUndoneAmount"));
+	const bool bRowMove = Scenario == TEXT("RetryWithIndependentRowRename");
+	const bool bAuthoredBetween = bRowMove || bContainerEdit || Scenario.StartsWith(TEXT("RetryPreservesUndoneAmount"));
 	const FString Format = Scenario.EndsWith(TEXT("JSON")) ? TEXT("JSON") : TEXT("TSV");
 	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
 	Fixture.Graph->SetQuestlineID(ID);
@@ -2641,6 +2668,33 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 			int32 Count = 0;
 			return Module.CompileQuestlineAndNeighborhood(Peer.Graph, Count) && Count > 0;
 		};
+		if (bRowMove)
+		{
+			const FName NewRow(TEXT("AuthorRenamedRow"));
+			if (!TestTrue(TEXT("Rename the row via the same transaction as the DataTable editor"),
+				FDataTableEditorUtils::RenameRow(Table, RowName, NewRow))) return false;
+			if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
+			if (!TestTrue(TEXT("Public Compile retries the migration on the renamed row"),
+				CompilePeer() && ReadLateTag(Table, NewRow) == New && !Table->GetRowMap().Contains(RowName))) return false;
+			if (!TestTrue(TEXT("Both native Undos restore the authored name and original tag"),
+				GEditor->UndoTransaction() && GEditor->UndoTransaction() && TableTag() == Old && HasCompiledExport(Old))) return false;
+			if (!TestTrue(TEXT("Redo T1 restores the graph while the row still has its original name"),
+				GEditor->RedoTransaction() && Table->GetRowMap().Contains(RowName) && HasCompiledExport(New))) return false;
+			TestEqual(TEXT("The live row refers to the canonical tag after only Redo T1"), TableTag(), New);
+			if (!TestTrue(TEXT("Save the table after redoing only the graph rename"), SaveResidentTable())) return false;
+			UPackage* Snapshot = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_MovedRowReadback")));
+			Snapshot->SetPackageFlags(PKG_ForDiffing);
+			FLinkerInstancingContext Instancing;
+			Instancing.AddPackageMapping(TablePackage->GetFName(), Snapshot->GetFName());
+			Snapshot = LoadPackage(Snapshot, *TableName, LOAD_None, nullptr, &Instancing);
+			const auto* Restored = Snapshot ? FindObjectFast<UDataTable>(Snapshot, Table->GetFName()) : nullptr;
+			TestTrue(TEXT("Separately reloading the saved table resolves the original row to the canonical tag"),
+				ReadLateTag(Restored, RowName) == New && ReadLateTag(Restored, DirectRowName) == DirectDestination);
+			if (Snapshot) ResetLoaders(Snapshot);
+			TestTrue(TEXT("Redo of the separate row edit restores the renamed row with the canonical tag"),
+				GEditor->RedoTransaction() && ReadLateTag(Table, NewRow) == New && !Table->GetRowMap().Contains(RowName));
+			return !HasAnyErrors();
+		}
 		if (bAuthoredBetween)
 		{
 			const auto ReadAmount = [&]
