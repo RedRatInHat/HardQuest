@@ -1305,7 +1305,8 @@ bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName
 		{
 			if (const auto* Observer = Cast<UQuestObserverComponent>(Object); Observer && !bConflict)
 				bConflict = CheckObserver(*Observer, SourceName);
-		}, true);
+			Object->ClearFlags(RF_Standalone);
+		});
 		ResetLoaders(Inspection);
 		if (bConflict) return true;
 	}
