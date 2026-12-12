@@ -2,7 +2,9 @@
 #pragma once
 
 #include "Events/QuestProgressEvent.h"
+#include "Events/QuestResolutionRecordedEvent.h"
 #include "Events/QuestStartedEvent.h"
+#include "Objectives/CountingQuestObjective.h"
 #include "Nodes/QuestlineNode_Step.h"
 #include "QuestEditingTestNode.generated.h"
 
@@ -39,7 +41,33 @@ public:
 
 	void Observe(FGameplayTag, const FQuestStartedEvent&)
 	{
+		RunOnce();
+	}
+
+	void ObserveResolution(FGameplayTag, const FQuestResolutionRecordedEvent&)
+	{
+		RunOnce();
+	}
+
+private:
+	void RunOnce()
+	{
 		auto Action = MoveTemp(FirstStart);
 		if (Action) Action();
+	}
+};
+
+UCLASS(Transient)
+class UQuestEditingObjectiveProbe : public UCountingQuestObjective
+{
+	GENERATED_BODY()
+public:
+	static inline int32 Activations = 0;
+
+	virtual void OnObjectiveActivated_Implementation(const FQuestObjectiveAuthoredConfig& Authored,
+		const FQuestObjectiveRuntimeContext& Runtime) override
+	{
+		++Activations;
+		Super::OnObjectiveActivated_Implementation(Authored, Runtime);
 	}
 };

@@ -267,7 +267,7 @@ void UQuestlineNode_ContentBase::GetNodeContextMenuActions(UToolMenu* Menu, UGra
 	FSimpleQuestEditorUtilities::AddExaminePrereqExpressionEntry(Section, const_cast<UQuestlineNode_ContentBase*>(this));
 }
 
-bool UQuestlineNode_ContentBase::IsLabelAvailable(const FString& ProposedLabel, FText& OutError) const
+bool UQuestlineNode_ContentBase::IsLabelAvailable(const FString& ProposedLabel, FText& OutError, const UQuestlineGraph* CompiledSource) const
 {
 	UEdGraph* MyGraph = GetGraph();
 	if (!MyGraph) return true;  // can't validate without a graph context — let it through
@@ -280,7 +280,7 @@ bool UQuestlineNode_ContentBase::IsLabelAvailable(const FString& ProposedLabel, 
 		if (!QuestGraph) break;
 		Outer = QuestGraph->GetOuter();
 	}
-	const UQuestlineGraph* OwningAsset = Cast<UQuestlineGraph>(Outer);
+	const UQuestlineGraph* OwningAsset = CompiledSource ? CompiledSource : Cast<UQuestlineGraph>(Outer);
 
 	for (UEdGraphNode* OtherEdNode : MyGraph->Nodes)
 	{

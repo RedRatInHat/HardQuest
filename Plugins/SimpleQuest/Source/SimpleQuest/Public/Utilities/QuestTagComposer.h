@@ -115,7 +115,7 @@ public:
 	/** Iteration helper for "expand state facts on every identity tag" loops. */
 	inline static constexpr EQuestStateLeaf AllStateLeaves[] = {
 		EQuestStateLeaf::Live, EQuestStateLeaf::Started, EQuestStateLeaf::Completed, EQuestStateLeaf::PendingGiver,
-		EQuestStateLeaf::Deactivated, EQuestStateLeaf::Blocked,
+		EQuestStateLeaf::Deactivated, EQuestStateLeaf::Blocked, EQuestStateLeaf::Held,
 	};
 
 	/**

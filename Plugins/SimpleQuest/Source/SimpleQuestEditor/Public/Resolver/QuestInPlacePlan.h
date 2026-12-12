@@ -159,6 +159,9 @@ struct FQuestInPlacePlan
 	 */
 	TArray<FQuestDataEdge> AddedEdges;
 	TArray<FQuestDataEdge> RemovedEdges;
+
+	/** Existing effective wires owned by levels and rows outside the source. */
+	TMap<FString, FQuestDataEdge> ProtectedEdges;
 	
 	/**
 	 * Every key this plan mentions, as a reader would recognise it. Edges reference nodes by KEY, which in a canonical

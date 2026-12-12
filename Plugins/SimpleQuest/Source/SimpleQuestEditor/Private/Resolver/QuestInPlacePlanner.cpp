@@ -132,7 +132,13 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 			continue;
 		}
 
-		MatchedGuids.Add(*FoundGuid);
+		bool bAlreadyMatched = false;
+		MatchedGuids.Add(*FoundGuid, &bAlreadyMatched);
+		if (bAlreadyMatched)
+		{
+			OutPlan.Refusals.Add(FString::Printf(TEXT("More than one source row addresses node '%s'. Keep one row for that node."), **FoundGuid));
+			continue;
+		}
 		Entry.Action			= EQuestNodePlanAction::Update;
 		Entry.Guid				= *FoundGuid;
 		Entry.CurrentClassName	= Node->GetClass()->GetName();
@@ -156,7 +162,8 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 		// Compare levels in ONE namespace. The two sides spell a level differently by design - the writer names it by the
 		// container's GUID, the asset walk by whatever key that container answers to - so a raw compare would report every
 		// node inside a semantically-keyed container as having moved when it has not.
-		const FString IncomingLevel = ResolveQuestLevelToGuid(Entry.GraphCell, GuidByKey);
+		// A flat import places its named rows in the root. It still makes no claim on unmentioned root rows.
+		const FString IncomingLevel = Entry.GraphCell.IsEmpty() ? TEXT("root") : ResolveQuestLevelToGuid(Entry.GraphCell, GuidByKey);
 		const FString CurrentLevel  = ResolveQuestLevelToGuid(Entry.CurrentGraphCell, GuidByKey);
 		Entry.bMoved = (IncomingLevel != CurrentLevel);
 
@@ -200,6 +207,7 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 	{
 		const TUniquePtr<FQuestlineGraphTraversalPolicy> Policy = MakeUnique<FQuestlineGraphTraversalPolicy>();
 		TArray<FQuestDataEdge> LiveEdges;
+		TArray<FQuestDataEdge> ProtectedEdges;
 		for (const TPair<FString, const UQuestlineNodeBase*>& Pair : NodeByGuid)
 		{
 			const FString Level = ResolveQuestLevelToGuid(GraphCellByGuid.FindRef(Pair.Key), GuidByKey);
@@ -207,7 +215,12 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 			{
 				CollectQuestWireEdges(Pair.Value, *Policy, LiveEdges);
 			}
+			else
+			{
+				CollectQuestWireEdges(Pair.Value, *Policy, ProtectedEdges);
+			}
 		}
+		for (auto& Edge : ProtectedEdges) OutPlan.ProtectedEdges.Add(QuestWireIdentity(Edge), MoveTemp(Edge));
 		// Preview property-driven layouts through the same property reader and pin builder as a fresh import.
 		// Entry defines the incoming signal's output. A content row can expose or hide the target's Deactivate input.
 		TArray<TStrongObjectPtr<UQuestlineNodeBase>> Previews;

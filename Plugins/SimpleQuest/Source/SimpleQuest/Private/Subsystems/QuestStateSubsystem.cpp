@@ -986,6 +986,7 @@ FSimpleQuestSaveSnapshot UQuestStateSubsystem::CaptureSnapshot() const
 	// restore path relies on this - RestoreQuestlineGraph re-derives an objective's IncomingParams from the persisted
 	// snapshot - so do not un-flag it or stop capturing it here.
 	Snapshot.Entries = QuestEntries;
+	Snapshot.GateForwardHistory = GateForwardHistory;
 	Snapshot.PlayTime = GetQuestTime();
 	Snapshot.NextEntrySequence = NextEntrySequence;
 	return Snapshot;
@@ -1015,6 +1016,7 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 
 	QuestResolutions = Snapshot.Resolutions;   // Layer 2 - direct overwrite of the histories
 	QuestEntries = Snapshot.Entries;
+	GateForwardHistory = Snapshot.GateForwardHistory;
 	RebuildRegistryIndices();
 
 	// Continue the clock from the saved value: from here on, the current world's TimeSeconds counts on top of it.

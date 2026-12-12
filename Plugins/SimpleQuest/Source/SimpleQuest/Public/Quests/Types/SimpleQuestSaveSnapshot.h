@@ -20,6 +20,15 @@ struct SIMPLEQUEST_API FSimpleQuestDeferredEntryQueue
 	TArray<FQuestObjectiveRuntimeContext> Activations;
 };
 
+USTRUCT()
+struct SIMPLEQUEST_API FSimpleQuestGateForwardHistory
+{
+	GENERATED_BODY()
+
+	UPROPERTY(SaveGame)
+	TSet<FOriginatingEventID> ForwardedEvents;
+};
+
 /**
  * Serializable snapshot of all SimpleQuest runtime state, captured via UQuestStateSubsystem::CaptureSnapshot
  * and restored via ApplySnapshot. Consumers embed this in their own USaveGame (a monolithic game save or a
@@ -96,6 +105,10 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	/** Ordered arrivals on deferred containers and forwarding gates, sharing the key in DeferredActivations. */
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FSimpleQuestDeferredEntryQueue> DeferredEntryQueues;
+
+	/** Accepted cascades per Prerequisite Gate placement. Delayed copies may arrive after restore. */
+	UPROPERTY(SaveGame)
+	TMap<FGuid, FSimpleQuestGateForwardHistory> GateForwardHistory;
 	
 	/**
 	 * Per-instance objective progress (e.g. a counting objective's CurrentElements), keyed by the owning Step's

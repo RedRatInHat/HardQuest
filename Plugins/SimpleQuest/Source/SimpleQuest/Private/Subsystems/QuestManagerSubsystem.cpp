@@ -40,6 +40,7 @@
 #include "Quests/QuestNodeBase.h"
 #include "Quests/QuestRewardNode.h"
 #include "Quests/QuestStep.h"
+#include "Quests/PrereqGateNode.h"
 #include "Quests/Types/PrereqLeafSubscription.h"
 #include "Quests/Types/QuestEventPayload.h"
 #include "Quests/Types/QuestObjectiveTriggerContext.h"
@@ -1049,6 +1050,10 @@ UQuestManagerSubsystem::FQuestRunTeardownTally UQuestManagerSubsystem::TearDownR
             ClearEnablementWatch(Tag);
             RecentGiverActors.Remove(Tag);
         }
+        if (QuestStateSubsystem && Instance->IsA<UPrereqGateNode>())
+        {
+            QuestStateSubsystem->GateForwardHistory.Remove(GetNodeSaveKey(*Instance));
+        }
         Instance->EndRun();
     }
 
@@ -1440,6 +1445,21 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
 
     UQuestStateSubsystem* StateSubsystem = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestStateSubsystem>() : nullptr;
 
+    if (StateSubsystem && SavedPath != FSoftObjectPath(Graph))
+    {
+        // Use the saved asset path for lookups through a redirect, then keep future events under the live root.
+        for (FName Key : NodeKeys)
+        {
+            const UPrereqGateNode* Gate = Cast<UPrereqGateNode>(LoadedNodeInstances.FindRef(Key));
+            if (!Gate || !Gate->GetQuestGuid().IsValid()) continue;
+            FSimpleQuestGateForwardHistory History;
+            if (StateSubsystem->GateForwardHistory.RemoveAndCopyValue(MakeNodeSaveKey(SavedPath, Gate->GetQuestGuid()), History))
+            {
+                StateSubsystem->GateForwardHistory.FindOrAdd(GetNodeSaveKey(*Gate)).ForwardedEvents.Append(History.ForwardedEvents);
+            }
+        }
+    }
+
     int32 RestoredCount = 0;
     int32 RearmedCount = 0;
     for (FName Key : NodeKeys)
@@ -1764,21 +1784,16 @@ void UQuestManagerSubsystem::HandleOnNodeCompleted(UQuestNodeBase* Node, FGamepl
         return;
     }
 
-    // Mint the cascade event ID at the originating Step's completion. Multi-tag-stable AuthoredNodeGuid (same
-    // authored Step in two compile contexts shares it) + per-tick-stable timestamp distinguishes cascades from
-    // genuinely different gameplay events. Threaded through ChainToNextNodes onto every destination's
-    // PendingActivationContext and into every FireWrapperBoundaryCompletion call.
-    FOriginatingEventID OriginatingEventID;
-    OriginatingEventID.AuthoredNodeGuid = Node->GetAuthoredNodeGuid();
-    OriginatingEventID.ResolutionTimestamp = QuestNow();
-    OriginatingEventID.CompletionGuid = FGuid::NewGuid();
-    UE_LOG(LogSimpleQuestActivation, Verbose,
-        TEXT("HandleOnNodeCompleted: '%s' minted cascade event ID - guid=%s ts=%.3f"),
-        *Node->GetContextualTag().ToString(),
-        *OriginatingEventID.AuthoredNodeGuid.ToString(EGuidFormats::Short),
-        OriginatingEventID.ResolutionTimestamp);
+    ChainToNextNodes(Node, OutcomeTag, PathIdentity, MakeOriginatingEventID(Node));
+}
 
-    ChainToNextNodes(Node, OutcomeTag, PathIdentity, OriginatingEventID);
+FOriginatingEventID UQuestManagerSubsystem::MakeOriginatingEventID(const UQuestNodeBase* Node) const
+{
+    FOriginatingEventID Event;
+    if (Node) Event.AuthoredNodeGuid = Node->GetAuthoredNodeGuid();
+    Event.ResolutionTimestamp = QuestNow();
+    Event.CompletionGuid = FGuid::NewGuid();
+    return Event;
 }
 
 void UQuestManagerSubsystem::HandleOnNodeProgress(UQuestStep* Step, FQuestObjectiveTriggerContext ProgressData)
@@ -1904,6 +1919,8 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
     TRACE_CPUPROFILER_EVENT_SCOPE(UQuestManagerSubsystem_HandleOnNodeStarted);
 
     UQuest* QuestNode = Cast<UQuest>(Node);
+    UQuestStep* Step = Cast<UQuestStep>(Node);
+    const uint64 StepRun = Step ? Step->ObjectiveRunSerial : 0;
     TArray<FQuestObjectiveRuntimeContext> DrainedCascades;
     if (QuestNode)
     {
@@ -1911,13 +1928,14 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
         DrainedCascades = QuestNode->DrainPendingActivations();
     }
 
-    if (Node->GetContextualTag().IsValid() && Node->IsStepNode())
+    if (Node->GetContextualTag().IsValid() && Step)
     {
         // Only Steps own a direct Live fact; containers' Live state is derived from inner Step state by
         // DeriveContainerLive (triggered by the Step's SetQuestLive ancestor walk). Containers still publish
         // FQuestStartedEvent below so subscribers see the activation, just without an accompanying intrinsic Live
         // fact write. The Live fact arrives later when an inner Step activates and walks up.
         SetQuestLive(Node->GetContextualTag());
+        if (Step->ObjectiveRunSerial != StepRun) return;
     }
     if (QuestSignalSubsystem)
     {
@@ -1957,8 +1975,10 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
                 // PrereqStatus carries the satisfied = true semantics. Adopters can still call
                 // QuestStateSubsystem::QueryQuestActivationBlockers if they want the live snapshot.
                 FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, FQuestActivatedEvent(Node->GetContextualTag(), Context, FQuestPrereqStatus{}));
+                if (Step && Step->ObjectiveRunSerial != StepRun) return;
             }
             FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, FQuestStartedEvent(Node->GetContextualTag(), Context, GiverActor));
+            if (Step && Step->ObjectiveRunSerial != StepRun) return;
             
             // Durable Started anchor on scope entry. Writing the anchor here - where the Started event already fires -
             // lets catch-up (which keys Activated/Started replay on Started) reconstruct an entered-but-never-Live
@@ -1972,8 +1992,9 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
                 *Node->GetContextualTag().ToString());
         }
         
-        if (UQuestStep* Step = Cast<UQuestStep>(Node))
+        if (Step)
         {
+            if (Step->ObjectiveRunSerial != StepRun) return;
             // Wire the trigger→objective bridge (step-tag + class-filtered target subscriptions). Factored so save
             // restore re-establishes the identical wiring for a rebuilt objective (see WireStepTriggerSubscriptions).
             WireStepTriggerSubscriptions(Step);
@@ -2157,6 +2178,18 @@ void UQuestManagerSubsystem::HandleOnNodeForwardActivated(UQuestNodeBase* Node)
         ? *Node->ExecutingActivation : Node->PendingActivationContext;
     const FOriginatingEventID& InheritedEventID = ForwardContext.IncomingParams.OriginatingEventID;
 
+    if (QuestStateSubsystem && Node->IsA<UPrereqGateNode>() && InheritedEventID.IsValid())
+    {
+        const FGuid Key = GetNodeSaveKey(*Node);
+        if (Key.IsValid())
+        {
+            // Record before any downstream observer can send another copy back through this Gate.
+            bool bAlreadyForwarded = false;
+            QuestStateSubsystem->GateForwardHistory.FindOrAdd(Key).ForwardedEvents.Add(InheritedEventID, &bAlreadyForwarded);
+            if (bAlreadyForwarded) return;
+        }
+    }
+
     // Fire questline-asset resolutions for any Exit/Outcome terminals the utility's Forward output reaches at
     // asset root scope. Done before boundary completions + downstream chaining so the asset's resolution
     // record + bus event land before any cascade off the utility's other forward destinations.
@@ -2226,12 +2259,14 @@ static constexpr float AbandonedHoldCheckIntervalSeconds = 5.f;
 FQuestAdvancementHold UQuestManagerSubsystem::HoldQuestAdvancement(FGameplayTag QuestTag, FName Reason, bool bHoldDeactivation)
 {
     FQuestAdvancementHold Handle;
+    if (bDrainingAdvancementHoldsForCapture) return Handle;
     if (!QuestTag.IsValid())
     {
         UE_LOG(LogSimpleQuestActivation, Warning, TEXT("HoldQuestAdvancement: refused - invalid QuestTag (reason '%s')"), *Reason.ToString());
         return Handle;
     }
 
+    const bool bFirstHoldForTag = !HasDirectAdvancementHold(QuestTag);
     Handle.Id = NextHoldId++;
     FQuestHoldRecord& Record = ActiveHolds.Add(Handle.Id);
     Record.QuestTag          = QuestTag;
@@ -2249,7 +2284,7 @@ FQuestAdvancementHold UQuestManagerSubsystem::HoldQuestAdvancement(FGameplayTag 
         }
     }
 
-    AddStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Held);
+    if (bFirstHoldForTag) AddStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Held);
 
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("HoldQuestAdvancement: '%s' (id=%d, reason='%s', deactivation=%s) - %d hold(s) active"),
         *QuestTag.ToString(), Handle.Id, *Reason.ToString(), bHoldDeactivation ? TEXT("held") : TEXT("allowed"), ActiveHolds.Num());
@@ -2375,6 +2410,13 @@ int32 UQuestManagerSubsystem::ReleaseAllQuestAdvancementHolds()
     return Dropped;
 }
 
+int32 UQuestManagerSubsystem::DrainAdvancementHoldsForCapture()
+{
+    // Capture settles pacing before collecting durable state. Callbacks during replay can request another hold.
+    const TGuardValue<bool> Guard(bDrainingAdvancementHoldsForCapture, true);
+    return ReleaseAllQuestAdvancementHolds();
+}
+
 bool UQuestManagerSubsystem::NodeMatchesHoldTag(const UQuestNodeBase* Instance, FName NodeTagName, FGameplayTag HoldTag) const
 {
     if (!HoldTag.IsValid()) return false;
@@ -2427,13 +2469,17 @@ bool UQuestManagerSubsystem::ShouldHoldActivation(const UQuestNodeBase* Instance
 void UQuestManagerSubsystem::RefreshHeldFact(FGameplayTag QuestTag)
 {
     if (!QuestTag.IsValid()) return;
+    if (!HasDirectAdvancementHold(QuestTag)) RemoveStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Held);
+}
 
+bool UQuestManagerSubsystem::HasDirectAdvancementHold(FGameplayTag QuestTag) const
+{
     // Another hold may still name this exact tag. The fact is per-tag, not per-hold, so it survives until the last one.
     for (const TPair<int32, FQuestHoldRecord>& Pair : ActiveHolds)
     {
-        if (Pair.Value.QuestTag == QuestTag) return;
+        if (Pair.Value.QuestTag == QuestTag) return true;
     }
-    RemoveStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Held);
+    return false;
 }
 
 void UQuestManagerSubsystem::ReplayParkedActivations()
@@ -3342,6 +3388,7 @@ void UQuestManagerSubsystem::MarkQuestDeactivated(FGameplayTag QuestTag, UQuestN
     if (Node)
     {
         FQuestEventPayload EffectiveContext = OverlayCallerContext(AssembleEventContext(Node, FQuestObjectiveTriggerContext()), Context);
+        if (Source != EDeactivationSource::RunEnded) EffectiveContext.OriginatingEventID = MakeOriginatingEventID(Node);
         FQuestDeactivatedEvent Event(QuestTag, Source, EffectiveContext);
         FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, Event);
 
@@ -3399,9 +3446,11 @@ void UQuestManagerSubsystem::CascadeDeactivation(FGameplayTag QuestTag, EDeactiv
         TEXT("CascadeDeactivation: questline '%s' - activating %d, cascading deactivation to %d"),
         *QuestTag.ToString(), ActivateCount, DeactivateCount);
 
+    FQuestObjectiveRuntimeContext Context;
+    Context.IncomingParams.OriginatingEventID = MakeOriginatingEventID(nullptr);
     for (const FName& Tag : ActivateTags)
     {
-        ActivateNodeByTag(Tag, EQuestActivationProvenance::DeactivationCascade, FGameplayTag(), QuestTag.GetTagName());
+        ActivateWithContext(Tag, EQuestActivationProvenance::DeactivationCascade, Context, QuestTag.GetTagName());
     }
     DeactivateEach(DeactivateTags);
 }
@@ -4111,15 +4160,7 @@ void UQuestManagerSubsystem::TryFireDeferredCompletion(FGameplayTag StepTag)
         DeferredCompletionPrereqHandles.Remove(StepTag);
     }
 
-    // Mint the cascade event ID at the deferred fire moment - that's when the gameplay event actually happens
-    // in player-perceptible time (the original completion was deferred until prereqs satisfied). Mirrors
-    // HandleOnNodeCompleted's minting pattern.
-    FOriginatingEventID OriginatingEventID;
-    OriginatingEventID.AuthoredNodeGuid = Step->GetAuthoredNodeGuid();
-    OriginatingEventID.ResolutionTimestamp = QuestNow();
-    OriginatingEventID.CompletionGuid = FGuid::NewGuid();
-
-    ChainToNextNodes(Step, Pending.OutcomeTag, Pending.PathIdentity, OriginatingEventID);
+    ChainToNextNodes(Step, Pending.OutcomeTag, Pending.PathIdentity, MakeOriginatingEventID(Step));
 }
 
 void UQuestManagerSubsystem::HandleGiverRegisteredEvent(FGameplayTag Channel, const FQuestGiverRegisteredEvent& Event)

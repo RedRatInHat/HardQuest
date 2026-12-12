@@ -858,6 +858,13 @@ void FSimpleQuestEditor::BeginSaveCompileBatch()
 	bWaitForPackageSave = true;
 }
 
+bool FSimpleQuestEditor::BeginStandaloneCompileBatch()
+{
+	if (bBatchActive) return false;
+	BeginCompileBatch();
+	return true;
+}
+
 static void MergeTagRenames(TMap<FName, FName>& Pending, const TMap<FName, FName>& Renames)
 {
 	for (auto It = Pending.CreateIterator(); It; ++It)
@@ -877,9 +884,22 @@ void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const 
 	{
 		if (!It.Key().IsValid()) It.RemoveCurrent();
 	}
-	TMap<FName, FName>& Destination = bWaitForPackageSave || UnsavedTagRenames.Contains(&Graph)
-		? UnsavedTagRenames.FindOrAdd(&Graph) : PendingRedirectWrites;
-	MergeTagRenames(Destination, Renames);
+	if (bWaitForPackageSave)
+	{
+		MergeTagRenames(UnsavedTagRenames.FindOrAdd(&Graph), Renames);
+		return;
+	}
+
+	// Explicit Compile publishes this model immediately. Include renames from any earlier save preview of it.
+	TMap<FName, FName> GraphRenames;
+	UnsavedTagRenames.RemoveAndCopyValue(&Graph, GraphRenames);
+	MergeTagRenames(GraphRenames, Renames);
+	MergeTagRenames(PendingRedirectWrites, GraphRenames);
+	TArray<FName> PreviewTags;
+	if (UnpublishedTagsByPackage.RemoveAndCopyValue(Graph.GetOutermost()->GetName(), PreviewTags))
+	{
+		BatchStaleNames.Append(PreviewTags);
+	}
 }
 
 void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* Package, FObjectPostSaveContext Context)

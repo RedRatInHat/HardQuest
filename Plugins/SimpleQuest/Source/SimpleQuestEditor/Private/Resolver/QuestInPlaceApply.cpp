@@ -111,12 +111,13 @@ static bool IsIdentityBearingProperty(const FQuestApplyTarget& Target, const FSt
 	return !Target.IsStructContents() && Target.Owner && Target.Owner->IsA<UQuestlineGraph>() && PropertyName == TEXT("QuestlineID");
 }
 
-int32 ApplyQuestChangesToObject(UObject* Owner, const FString& OwnerKey, const TArray<FQuestPropertyChange>& Changes, TArray<FString>& OutSkipped)
+int32 ApplyQuestChangesToObject(UObject* Owner, const FString& OwnerKey, const TArray<FQuestPropertyChange>& Changes,
+	TArray<FString>& OutSkipped, const UQuestlineGraph* CompiledSource)
 {
 	if (!Owner) return 0;
 
 	TMap<FString, FQuestApplyTarget> ByPath;
-	CollectApplyTargets(Owner, Owner->GetClass(), Owner, OwnerKey, FString(), ByPath);;
+	CollectApplyTargets(Owner, Owner->GetClass(), Owner, OwnerKey, FString(), ByPath);
 
 	int32 Written = 0;
 	
@@ -148,9 +149,23 @@ int32 ApplyQuestChangesToObject(UObject* Owner, const FString& OwnerKey, const T
 			continue;
 		}
 
+		if (const auto* ContentNode = Cast<UQuestlineNode_ContentBase>(Target->Owner);
+			ContentNode && !Target->IsStructContents() && Prop->GetFName() == GET_MEMBER_NAME_CHECKED(UQuestlineNode_ContentBase, NodeLabel))
+		{
+			FText Label;
+			FText Error;
+			if (RestoreQuestCell(Prop, &Label, Change.IncomingValue)
+				&& !ContentNode->IsLabelAvailable(Label.ToString(), Error, CompiledSource))
+			{
+				OutSkipped.Add(Error.ToString());
+				continue;
+			}
+		}
+
 		// Modify the OWNING OBJECT even when the write lands in a struct inside it - undo records objects, and a struct
 		// has nothing of its own to record.
 		Target->Owner->Modify();
+		Target->Owner->PreEditChange(Prop);
 		if (!RestoreQuestCell(Prop, Prop->ContainerPtrToValuePtr<void>(Target->Memory), Change.IncomingValue))
 		{
 			OutSkipped.Add(FString::Printf(TEXT("'%s' could not be written to '%s' - the value does not fit that property"),
@@ -268,7 +283,9 @@ static const UEdGraph* FindReadOnlyApplyTarget(UQuestlineGraph& Target, const FQ
 	return nullptr;
 }
 
-static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, const FQuestDataBundle& Bundle, const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestApplyResult& OutResult, const FQuestApplyOptions& Options)
+static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, const FQuestDataBundle& Bundle,
+	const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestApplyResult& OutResult, const FQuestApplyOptions& Options,
+	const UQuestlineGraph* CompiledSource = nullptr)
 {
 	// A plan carrying refusals or contested keys is untrustworthy in ANY part - those say the planner could not describe
 	// the source, not merely that one row is odd. Acting on the rest would be acting on a description known to be wrong.
@@ -552,7 +569,7 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 		{
 			return C.Kind == EQuestPropertyChangeKind::Edit;
 		});
-		OutResult.PropertiesWritten += ApplyQuestChangesToObject(Object, Entry.Key, ValueChanges, OutResult.Skipped);
+		OutResult.PropertiesWritten += ApplyQuestChangesToObject(Object, Entry.Key, ValueChanges, OutResult.Skipped, CompiledSource);
 	}
 
 	// A partial source can move a node that still has neighbours on an undeclared level.
@@ -663,7 +680,7 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 		FQuestApplyResult Simulated;
 		{
 			TGuardValue<ITransaction*> SuppressTransactions(GUndo, nullptr);
-			ApplyQuestPlanToGraph(*Preview, Plan, Bundle, NodeRowsByKey, Simulated, Options);
+			ApplyQuestPlanToGraph(*Preview, Plan, Bundle, NodeRowsByKey, Simulated, Options, &Target);
 		}
 		if (Simulated.bRefused)
 		{
@@ -677,6 +694,27 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 		FQuestInPlacePlan Remaining;
 		PlanQuestInPlace(*Preview, Bundle, NodeRowsByKey, {}, Remaining);
 		OutResult.Skipped.Append(Remaining.Refusals);
+		auto ReportProtectedWire = [&OutResult](const FQuestInPlacePlan& Owner, const FQuestDataEdge& Edge)
+		{
+			const auto Label = [&Owner](const FString& Key)
+			{
+				const FString* Name = Owner.LabelByKey.Find(Key);
+				return Name ? *Name : Key;
+			};
+			OutResult.Skipped.Add(FString::Printf(TEXT("Include the affected graph level before changing '%s' %s '%s'."),
+				*Label(Edge.From), *Edge.Type, *Label(Edge.To)));
+		};
+		for (const auto& [Id, Edge] : Plan.ProtectedEdges)
+		{
+			// Explicit deletion of an enclosing container includes its inner nodes.
+			if (Remaining.ProtectedEdges.Contains(Id) || !Remaining.LabelByKey.Contains(Edge.From)
+				|| !Remaining.LabelByKey.Contains(Edge.To)) continue;
+			ReportProtectedWire(Plan, Edge);
+		}
+		for (const auto& [Id, Edge] : Remaining.ProtectedEdges)
+		{
+			if (!Plan.ProtectedEdges.Contains(Id)) ReportProtectedWire(Remaining, Edge);
+		}
 		for (const auto* Edges : {&Remaining.AddedEdges, &Remaining.RemovedEdges})
 		{
 			for (const auto& Edge : *Edges)
@@ -688,6 +726,11 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 		}
 		for (const FQuestNodePlanEntry& Entry : Remaining.Entries)
 		{
+			if (Entry.Changes.ContainsByPredicate([](const FQuestPropertyChange& Change)
+				{ return Change.Property == GET_MEMBER_NAME_STRING_CHECKED(UQuestlineNode_ContentBase, NodeLabel); }))
+			{
+				OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would reject the label for '%s'."), *Entry.Label));
+			}
 			if (Entry.Action != EQuestNodePlanAction::Create && !Entry.bMoved) continue;
 			OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would not contain '%s' in '%s'."), *Entry.Key, *Entry.GraphCell));
 		}
@@ -695,6 +738,7 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 		if (!OutResult.Skipped.IsEmpty())
 		{
 			OutResult.bRefused = true;
+			OutResult.Skipped.Append(MoveTemp(Simulated.Skipped));
 			return;
 		}
 	}

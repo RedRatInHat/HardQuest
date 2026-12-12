@@ -551,20 +551,12 @@ private:
 
     /** Per-leaf-channel subscription handles; cleared when prerequisites are satisfied */
     TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles> PrereqSubscriptionHandles;
+    uint64 PrerequisiteWaitSerial = 0;
 
-    /**
-     * Cascade event ID associated with the most recent wake-up of this node - either a cascade arrival
-     * (stamped via PendingActivationContext.IncomingParams.OriginatingEventID) or a prereq-subscription wake-up
-     * (from the triggering FQuestResolutionRecordedEvent / FQuestEntryRecordedEvent payload).
-     * Read by subclasses with per-event-ID deduplication logic (UPrereqGateNode); invalid when the wake-up was
-     * not cascade-driven (raw Fact event with no OriginatingEventID plumbed).
-     */
-    FOriginatingEventID LastIncomingEventID;
-
-    void OnPrereqFactAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event);
-    void OnPrereqFactRemoved(FGameplayTag Channel, const FWorldStateFactRemovedEvent& Event);
-    void OnPrereqResolutionRecorded(FGameplayTag Channel, const FQuestResolutionRecordedEvent& Event);
-    void OnPrereqEntryRecorded(FGameplayTag Channel, const FQuestEntryRecordedEvent& Event);
+    void OnPrereqFactAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event, uint64 WaitSerial);
+    void OnPrereqFactRemoved(FGameplayTag Channel, const FWorldStateFactRemovedEvent& Event, uint64 WaitSerial);
+    void OnPrereqResolutionRecorded(FGameplayTag Channel, const FQuestResolutionRecordedEvent& Event, uint64 WaitSerial);
+    void OnPrereqEntryRecorded(FGameplayTag Channel, const FQuestEntryRecordedEvent& Event, uint64 WaitSerial);
     void TryActivateDeferred();
 
     /**
@@ -637,7 +629,6 @@ public:
     FORCEINLINE const FText& GetDisplayName() const { return DisplayName; }
     FORCEINLINE const FText& GetDescription() const { return Description; }
     FORCEINLINE UQuestDisplayData* GetDisplayData() const { return DisplayData; }
-    FORCEINLINE const FOriginatingEventID& GetLastIncomingEventID() const { return LastIncomingEventID; }
     FORCEINLINE const TMap<FName, FQuestNodeTagList>& GetNextNodesToDeactivateByPath() const { return NextNodesToDeactivateByPath; }
     FORCEINLINE const TSet<FName>& GetNextNodesToDeactivateOnAnyOutcome() const { return NextNodesToDeactivateOnAnyOutcome; }
 };

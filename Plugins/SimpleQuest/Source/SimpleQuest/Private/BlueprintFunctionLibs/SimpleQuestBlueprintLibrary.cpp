@@ -348,7 +348,7 @@ FSimpleQuestSaveSnapshot USimpleQuestBlueprintLibrary::CaptureQuestState(const U
     // the picture was taken, and they would be lost.
     if (UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext))
     {
-        const int32 Drained = Manager->ReleaseAllQuestAdvancementHolds();
+        const int32 Drained = Manager->DrainAdvancementHoldsForCapture();
         if (Drained > 0)
         {
             UE_LOG(LogSimpleQuest, Log,

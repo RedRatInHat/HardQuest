@@ -7,7 +7,7 @@
 #include "OriginatingEventID.generated.h"
 
 
-/** Identity carried through every route of one completion. Older saves use the authored node and quest time. */
+/** Identity carried through every route of one quest transition. Older saves use the authored node and quest time. */
 USTRUCT(BlueprintType)
 struct SIMPLEQUEST_API FOriginatingEventID
 {
@@ -21,7 +21,7 @@ struct SIMPLEQUEST_API FOriginatingEventID
     UPROPERTY(BlueprintReadOnly, SaveGame)
     double ResolutionTimestamp = 0.0;
 
-    /** Distinguishes independent completions in the same frame. Existing saves have an empty value. */
+    /** Distinguishes independent transitions in the same frame. Existing saves have an empty value. */
     UPROPERTY(BlueprintReadOnly, SaveGame)
     FGuid CompletionGuid;
 

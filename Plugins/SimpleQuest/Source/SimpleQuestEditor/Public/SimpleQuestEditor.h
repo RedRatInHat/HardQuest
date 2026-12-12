@@ -31,6 +31,7 @@ public:
 	virtual void RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames) override;
 	virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames) override;
 	virtual void BeginCompileBatch() override;
+	virtual bool BeginStandaloneCompileBatch() override;
 	virtual void BeginSaveCompileBatch() override;
 	virtual void EndCompileBatch() override;
 	TMap<FString, TArray<FName>> CompiledTagRegistry; // keyed by graph package path

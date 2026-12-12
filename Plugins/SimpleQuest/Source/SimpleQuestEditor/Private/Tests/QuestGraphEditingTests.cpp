@@ -9,6 +9,8 @@
 #include "Framework/Commands/GenericCommands.h"
 #include "Framework/Commands/InputBindingManager.h"
 #include "GraphEditorActions.h"
+#include "Nodes/Groups/QuestlineNode_ActivationGroupEntry.h"
+#include "Nodes/Groups/QuestlineNode_ActivationGroupExit.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "K2Node_IfThenElse.h"
 #include "NativeGameplayTags.h"
@@ -27,6 +29,7 @@
 #include "Nodes/Prerequisites/QuestlineNode_PrerequisiteAnd.h"
 #include "Nodes/Prerequisites/QuestlineNode_PrerequisiteFactTag.h"
 #include "Nodes/Prerequisites/QuestlineNode_PrerequisiteOr.h"
+#include "Algo/AllOf.h"
 #include "Algo/Reverse.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
@@ -423,16 +426,18 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 				Actual.Commands->GetActionForCommand(Command) != nullptr);
 			TestEqual(*Command->GetCommandName().ToString(), Actual.Commands->CanExecuteAction(Command.ToSharedRef()), bReference);
 		}
-		Steps[0]->NodePosY = 64;
-		Steps[1]->NodePosY = 384;
-		if (Actual.Commands->TryExecuteAction(GraphCommands.AlignNodesTop.ToSharedRef()))
+		auto CheckAlignment = [&](SGraphEditor& View, const FUICommandList& Commands, UEdGraphNode* A, UEdGraphNode* B)
 		{
-			TestEqual(TEXT("Native layout moves the actual story nodes"), Steps[0]->NodePosY, Steps[1]->NodePosY);
-			TestTrue(TEXT("Alignment is undoable"), GEditor->UndoTransaction());
-			TestEqual(TEXT("Undo restores original Y"), Steps[1]->NodePosY, 384);
-			TestTrue(TEXT("Alignment can be redone"), GEditor->RedoTransaction());
-		}
-		else AddError(TEXT("Story cannot execute native alignment"));
+			Select(View, A, B);
+			A->NodePosY = 64;
+			B->NodePosY = 384;
+			if (!TestTrue(TEXT("The graph executes native Align Top"), Commands.TryExecuteAction(GraphCommands.AlignNodesTop.ToSharedRef()))) return;
+			TestEqual(TEXT("Align Top puts both nodes at one height"), A->NodePosY, B->NodePosY);
+			TestTrue(TEXT("Undo restores the initial heights"), GEditor->UndoTransaction() && A->NodePosY == 64 && B->NodePosY == 384);
+			TestTrue(TEXT("Redo restores the aligned heights"), GEditor->RedoTransaction() && A->NodePosY == B->NodePosY);
+		};
+		CheckAlignment(*Native, *Reference.Commands, BranchA, BranchB);
+		CheckAlignment(*Story, *Actual.Commands, Steps[0], Steps[1]);
 	}
 	FMenuSnapshot StockPin, StoryPin;
 	FocusView(*Native);
@@ -468,13 +473,24 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 		const FPointerEvent AltClick(0, Where, Where, {EKeys::LeftMouseButton}, EKeys::LeftMouseButton, 0.f,
 			FModifierKeysState(false, false, false, false, true, false, false, false, false));
 		Pin->OnPinMouseDown(Pin->GetCachedGeometry(), AltClick);
-		TestFalse(TEXT("Alt+click disconnects real edge"), Output->LinkedTo.Contains(Input));
-		TestTrue(TEXT("Undo disconnect restores edge"), GEditor->UndoTransaction() && Output->LinkedTo.Contains(Input));
+		const auto Connected = [&] { return Output->LinkedTo.Contains(Input) && Input->LinkedTo.Contains(Output); };
+		const auto Disconnected = [&] { return !Output->LinkedTo.Contains(Input) && !Input->LinkedTo.Contains(Output); };
+		TestTrue(TEXT("Alt+click disconnects both ends"), Disconnected());
+		TestTrue(TEXT("Undo disconnect restores both ends"), GEditor->UndoTransaction() && Connected());
+		TestTrue(TEXT("Redo disconnect leaves both ends detached"), GEditor->RedoTransaction() && Disconnected());
+		if (!TestTrue(TEXT("Restore the original wire for reroute"), GEditor->UndoTransaction() && Connected())) return;
 		const int32 Before = Graph->Nodes.Num();
 		Graph->GetSchema()->OnPinConnectionDoubleCicked(Output, Input, Where);
-		TestEqual(TEXT("Double-click wire inserts one reroute"), Graph->Nodes.Num(), Before + 1);
-		TestFalse(TEXT("Original edge now passes through the reroute"), Output->LinkedTo.Contains(Input));
-		TestTrue(TEXT("Undo rerouting restores the original edge"), GEditor->UndoTransaction() && Output->LinkedTo.Contains(Input));
+		const auto ViaReroute = [&]
+		{
+			return Graph->Nodes.Num() == Before + 1 && Disconnected()
+				&& Output->LinkedTo.Num() == 1 && Input->LinkedTo.Num() == 1
+				&& Output->LinkedTo[0]->GetOwningNode() == Input->LinkedTo[0]->GetOwningNode();
+		};
+		TestTrue(TEXT("Double-click splits the wire through one reroute"), ViaReroute());
+		TestTrue(TEXT("Undo rerouting restores the original wire"), GEditor->UndoTransaction() && Connected() && Graph->Nodes.Num() == Before);
+		TestTrue(TEXT("Redo reconstructs both parts of the reroute"), GEditor->RedoTransaction() && ViaReroute());
+		TestTrue(TEXT("Restore the original wire after the comparison"), GEditor->UndoTransaction() && Connected());
 	};
 	CheckSurface(*Native, K2Output, BranchB->GetExecPin());
 	CheckSurface(*Story, QuestOutput, QuestInput);
@@ -516,11 +532,21 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Internal link survives clipboard round trip"), bInternalEdge);
 		Press(View, EKeys::Delete);
 		TestEqual(TEXT("Delete affects the pasted pair only"), Graph->Nodes.Num(), Before);
+		TestTrue(TEXT("Undo Delete restores those exact pasted nodes"),
+			GEditor->UndoTransaction() && Graph->Nodes.Num() == Before + 2 && Algo::AllOf(Copies, [Graph](UObject* Node)
+				{ return Graph->Nodes.Contains(Cast<UEdGraphNode>(Node)); }));
+		TestTrue(TEXT("Redo Delete removes the restored pair"), GEditor->RedoTransaction() && Graph->Nodes.Num() == Before);
 		Select(View, A, B);
 		Press(View, EKeys::D, true);
 		TestEqual(TEXT("Duplicate creates a pair"), Graph->Nodes.Num(), Before + 2);
+		const auto Duplicates = View.GetSelectedNodes();
 		TestTrue(TEXT("Undo duplicate"), GEditor->UndoTransaction());
 		TestEqual(TEXT("Undo recovers the original graph"), Graph->Nodes.Num(), Before);
+		const bool bRedone = GEditor->RedoTransaction();
+		TestTrue(TEXT("Redo restores both duplicated identities"), bRedone && Graph->Nodes.Num() == Before + 2
+			&& Duplicates.Num() == 2 && Algo::AllOf(Duplicates, [Graph](UObject* Node)
+				{ return Graph->Nodes.Contains(Cast<UEdGraphNode>(Node)); }));
+		TestTrue(TEXT("Undo leaves the original graph for read-only checks"), GEditor->UndoTransaction() && Graph->Nodes.Num() == Before);
 	};
 	CheckClipboard(*Native, BranchA, BranchB);
 	CheckClipboard(*Story, Steps[0], Steps[1]);
@@ -1269,7 +1295,9 @@ void FQuestEntryKeepsSourceWire::GetTests(TArray<FString>& Names, TArray<FString
 		TEXT("DeferredEntryRoundTrip"), TEXT("DeferredEntryLegacy"), TEXT("CancelledEntry"), TEXT("QualifiedPrerequisite"),
 		TEXT("EnteredGatePrerequisite"), TEXT("HiddenDeactivationInput"), TEXT("HeldEntryOrder"),
 		TEXT("HoldDeactivationHandoff"), TEXT("HoldDeactivationForwardBypass"), TEXT("HoldDeactivationForwardParked"), TEXT("DeactivationDoesNotQualifyAsOutcome"),
+		TEXT("HoldDeactivationGroupBypass"), TEXT("HoldDeactivationGroupParked"),
 		TEXT("ReentrantDeferredEntry"), TEXT("CaptureReplaysHeldEntryOnce"), TEXT("RefusedActivationKeepsProgressContext"), TEXT("GiveStartsWithFreshContext"),
+		TEXT("DeferredOwnerRemovedDuringPublish"), TEXT("DeferredOwnerCancelledDuringPublish"), TEXT("StepCancelledInStarted"), TEXT("CaptureWhileStartedAddsHold"),
 		TEXT("ImportedRootsOwnTheirSaveState"), TEXT("ImportedRootsLegacyForward"), TEXT("ImportedRootsLegacyReverse"), TEXT("ImportedRootsLegacyAutomatic") };
 }
 
@@ -1291,11 +1319,14 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 	const bool bHeld = Scenario == TEXT("HeldEntryOrder");
 	const bool bReentry = Scenario == TEXT("ReentrantDeferredEntry");
 	const bool bCaptureHold = Scenario == TEXT("CaptureReplaysHeldEntryOnce");
+	const bool bCaptureAddsHold = Scenario == TEXT("CaptureWhileStartedAddsHold");
+	const bool bStaleDelivery = Scenario.StartsWith(TEXT("DeferredOwner"));
 	const bool bGive = Scenario == TEXT("GiveStartsWithFreshContext");
 	const bool bRefusal = Scenario == TEXT("RefusedActivationKeepsProgressContext");
 	const bool bAmbiguousLegacy = Scenario.StartsWith(TEXT("ImportedRootsLegacy"));
 	const bool bImportedRoots = Scenario == TEXT("ImportedRootsOwnTheirSaveState") || bAmbiguousLegacy;
-	const bool bDeferredRoundTrip = Scenario.StartsWith(TEXT("DeferredEntry")) || bCancelled || bHeld || bImportedRoots || bReentry || bCaptureHold;
+	const bool bDeferredRoundTrip = Scenario.StartsWith(TEXT("DeferredEntry")) || bCancelled || bHeld || bImportedRoots
+		|| bReentry || bCaptureHold || bStaleDelivery || bCaptureAddsHold;
 	const bool bLegacyDeferred = Scenario == TEXT("DeferredEntryLegacy");
 	const bool bDeactivated = Scenario == TEXT("DeactivatedOutput") || bLegacyDeactivation || bUnavailableDestination;
 	FGameplayTag EnteredOutcome, DeactivatedOutcome;
@@ -1398,6 +1429,31 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		return USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, TagOf(Path));
 	};
 
+	if (Scenario == TEXT("StepCancelledInStarted"))
+	{
+		TArray<UQuestlineNode_Step*> Steps;
+		First->GetInnerGraph()->GetNodesOfClass(Steps);
+		if (Steps.Num() != 1) return false;
+		Steps[0]->ObjectiveClass = UQuestEditingObjectiveProbe::StaticClass();
+		FQuestlineGraphCompiler Compiler;
+		if (!Compiler.Compile(Fixture.Graph)) return false;
+		return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+		{
+			const FGameplayTag Step = TagOf(TEXT("FirstSource.Work"));
+			TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+			Observer->FirstStart = [&] { USimpleQuestBlueprintLibrary::DeactivateQuest(&World, Step); };
+			Instance.GetSubsystem<USignalSubsystem>()->SubscribeMessage(Step, Observer.Get(),
+				&UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+			UQuestEditingObjectiveProbe::Activations = 0;
+			USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+			const auto* Facts = Instance.GetSubsystem<UWorldStateSubsystem>();
+			TestFalse(TEXT("Cancellation during Started clears Live"), FQuestLifecycleQuery::IsLive(Facts, Step));
+			TestTrue(TEXT("Cancellation publishes the Deactivated state"), FQuestLifecycleQuery::IsDeactivated(Facts, Step));
+			TestNull(TEXT("The cancelled Step has no objective"), Active(World, TEXT("FirstSource.Work")));
+			return TestEqual(TEXT("The cancelled objective was never activated"), UQuestEditingObjectiveProbe::Activations, 0);
+		});
+	}
+
 	if (Scenario.StartsWith(TEXT("HoldDeactivation")))
 	{
 		auto* SourceLevel = First->GetInnerGraph();
@@ -1410,8 +1466,16 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		Next->NodeLabel = FText::FromString(TEXT("Next"));
 		Next->ObjectiveClass = UCountingQuestObjective::StaticClass();
 		const bool bForward = Scenario.StartsWith(TEXT("HoldDeactivationForward"));
-		const bool bHoldDeactivation = Scenario != TEXT("HoldDeactivationForwardBypass");
-		if (bForward)
+		const bool bHoldDeactivation = !Scenario.EndsWith(TEXT("Bypass"));
+		if (Scenario.StartsWith(TEXT("HoldDeactivationGroup")))
+		{
+			auto* Sender = AddNode<UQuestlineNode_ActivationGroupEntry>(*SourceLevel);
+			auto* Listener = AddNode<UQuestlineNode_ActivationGroupExit>(*SourceLevel);
+			Sender->SetGroupTag(Solved);
+			Listener->SetGroupTag(Solved);
+			if (!Wire(Work, TEXT("Deactivated"), Sender, TEXT("Enter")) || !Wire(Listener, TEXT("Exit"), Next)) return false;
+		}
+		else if (bForward)
 		{
 			auto* Relay = AddNode<UQuestlineNode_AddFact>(*SourceLevel);
 			if (!Wire(Work, TEXT("Deactivated"), Relay, TEXT("Enter")) || !Wire(Relay, TEXT("Forward"), Next)) return false;
@@ -1625,7 +1689,7 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		OtherTarget->NodeLabel = FText::FromString(TEXT("OtherTarget"));
 		OtherTarget->ObjectiveClass = UCountingQuestObjective::StaticClass();
 		if (!Wire(Entry, PinFor(*Second)->PinName, OtherTarget)) return false;
-		if (bCaptureHold)
+		if (bCaptureHold || bStaleDelivery || bCaptureAddsHold)
 		{
 			auto* Prerequisite = AddSource(TEXT("Prerequisite"), false);
 			if (!Wire(Prerequisite, Solved.GetTagName(), Receiver, TEXT("Prerequisites"))) return false;
@@ -1813,6 +1877,58 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		};
 		const FGameplayTag A = Tag(TEXT("Receiver.Target"));
 		const FGameplayTag B = Tag(TEXT("Receiver.OtherTarget"));
+		if (bStaleDelivery)
+		{
+			return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+			{
+				const FGameplayTag ReceiverTag = Tag(TEXT("Receiver"));
+				const bool bCancel = Scenario.EndsWith(TEXT("CancelledDuringPublish"));
+				TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+				Observer->FirstStart = [&]
+				{
+					if (bCancel) USimpleQuestBlueprintLibrary::DeactivateQuest(&World, ReceiverTag);
+					else TestTrue(TEXT("The first listener delivers B during the same publish"),
+						CompleteEntrySource(Active(World, TEXT("SecondSource.Work")), Solved));
+				};
+				Instance.GetSubsystem<USignalSubsystem>()->SubscribeMessage(Tag(TEXT("Prerequisite")), Observer.Get(),
+					&UQuestEditingStartObserver::ObserveResolution, FSignalRoutingDefaults::ExactOnly);
+				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+				if (!CompleteEntrySource(Active(World, TEXT("FirstSource.Work")), Solved)) return false;
+				TestNull(TEXT("A is still waiting for P"), Active(World, TEXT("Receiver.Target")));
+				if (!CompleteEntrySource(Active(World, TEXT("Prerequisite.Work")), Solved)) return false;
+				const auto* Record = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries().Find(ReceiverTag);
+				return TestEqual(TEXT("A callback copied before disarming cannot accept a new arrival"),
+					Record ? Record->History.Num() : 0, bCancel ? 0 : 2);
+			});
+		}
+		if (bCaptureAddsHold)
+		{
+			FSimpleQuestSaveSnapshot Snapshot;
+			if (!WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+			{
+				const FGameplayTag ReceiverTag = Tag(TEXT("Receiver"));
+				TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+				Observer->FirstStart = [&]
+				{
+					USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World, ReceiverTag, TEXT("Replay"));
+				};
+				Instance.GetSubsystem<USignalSubsystem>()->SubscribeMessage(ReceiverTag, Observer.Get(),
+					&UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+				if (!CompleteEntrySource(Active(World, TEXT("Prerequisite.Work")), Solved)) return false;
+				const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World, Tag(TEXT("FirstSource")), TEXT("Original"));
+				if (!Hold.IsValid() || !CompleteEntrySource(Active(World, TEXT("FirstSource.Work")), Solved)) return false;
+				TestNull(TEXT("The initial hold keeps A parked"), Active(World, TEXT("Receiver.Target")));
+				Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(&World);
+				TestNotNull(TEXT("A transition triggered during capture advances before the snapshot"), Active(World, TEXT("Receiver.Target")));
+				return true;
+			})) return false;
+			return WithEntryTestWorld(*this, [&](UGameInstance&, UWorld& World)
+			{
+				USimpleQuestBlueprintLibrary::RestoreQuestState(&World, Snapshot);
+				return TestNotNull(TEXT("The first snapshot restores the successor"), Active(World, TEXT("Receiver.Target")));
+			});
+		}
 		if (bReentry || bCaptureHold)
 		{
 			return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)

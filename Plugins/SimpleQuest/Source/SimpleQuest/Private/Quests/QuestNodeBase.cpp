@@ -19,10 +19,6 @@ UWorld* UQuestNodeBase::GetWorld() const
 
 void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
 {
-    // Stash the cascade's event ID so subclasses (UPrereqGateNode) can read it during ActivateInternal for
-    // per-event-ID dedupe. PendingActivationContext was populated by the manager before Activate runs.
-    LastIncomingEventID = PendingActivationContext.IncomingParams.OriginatingEventID;
-    
     // Prerequisite bypass - a caller asked to activate ignoring prereqs (a deliberate jump / unlock / replay press).
     // Consume the one-shot flag and, crucially, cancel any deferral this instance is still holding from an earlier
     // armed activation. Without the cancel, that lingering subscription would fire a SECOND ActivateInternal later
@@ -102,12 +98,12 @@ void UQuestNodeBase::ResetTransientState()
     // Handles reference a SignalSubsystem from the previous PIE session - now dead. Clearing the map without
     // unsubscribing is safe: the owning subsystem is gone, there's nothing left to unsubscribe from.
     PrereqSubscriptionHandles.Reset();
+    ++PrerequisiteWaitSerial;
     DeferredContextualTag = FGameplayTag::EmptyTag;
     bWasGiverGated = false;
     bBypassPrerequisitesOnce = false;
     PendingActivationContext = FQuestObjectiveRuntimeContext{};
     PendingActivations.Reset();
-    LastIncomingEventID = FOriginatingEventID{};
 }
 
 bool UQuestNodeBase::CancelDeferredActivation()
@@ -115,6 +111,7 @@ bool UQuestNodeBase::CancelDeferredActivation()
     DeferredContextualTag = FGameplayTag::EmptyTag;
     if (!IsAwaitingPrerequisite()) return false;
 
+    ++PrerequisiteWaitSerial;
     const int32 Channels = PrereqSubscriptionHandles.Num();
     USignalSubsystem* Signals = CachedGameInstance.IsValid() ? CachedGameInstance->GetSubsystem<USignalSubsystem>() : nullptr;
     FPrereqLeafSubscription::UnsubscribeAll(Signals, PrereqSubscriptionHandles);
@@ -132,7 +129,6 @@ void UQuestNodeBase::EndRun()
     bBypassPrerequisitesOnce = false;
     PendingActivationContext = FQuestObjectiveRuntimeContext{};
     PendingActivations.Reset();
-    LastIncomingEventID = FOriginatingEventID{};
 }
 
 void UQuestNodeBase::DeferActivation(FGameplayTag InContextualTag)
@@ -147,6 +143,8 @@ void UQuestNodeBase::DeferActivation(FGameplayTag InContextualTag)
     FPrereqLeafSubscription::UnsubscribeAll(Signals, PrereqSubscriptionHandles);
 
     DeferredContextualTag = InContextualTag;
+    // A publish can still hold a copy of a previous binding after we cancel or start a new wait.
+    const uint64 WaitSerial = ++PrerequisiteWaitSerial;
     if (UseSymmetricPrereqSubscription())
     {
         // Symmetric path: Fact leaves get the Removed handler too, so NOT(Fact) wakes when the fact is removed.
@@ -159,7 +157,7 @@ void UQuestNodeBase::DeferActivation(FGameplayTag InContextualTag)
             &UQuestNodeBase::OnPrereqFactRemoved,
             &UQuestNodeBase::OnPrereqResolutionRecorded,
             &UQuestNodeBase::OnPrereqEntryRecorded,
-            PrereqSubscriptionHandles);
+            PrereqSubscriptionHandles, WaitSerial);
     }
     else
     {
@@ -169,39 +167,24 @@ void UQuestNodeBase::DeferActivation(FGameplayTag InContextualTag)
             &UQuestNodeBase::OnPrereqFactAdded,
             &UQuestNodeBase::OnPrereqResolutionRecorded,
             &UQuestNodeBase::OnPrereqEntryRecorded,
-            PrereqSubscriptionHandles);
+            PrereqSubscriptionHandles, WaitSerial);
     }
 }
 
-void UQuestNodeBase::OnPrereqFactAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event)
+void UQuestNodeBase::OnPrereqFactAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event, uint64 WaitSerial)
 {
+    if (WaitSerial != PrerequisiteWaitSerial) return;
     UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("OnPrereqFactAdded: subscriber='%s' wokeOnChannel='%s' eventFactTag='%s'"),
     DeferredContextualTag.IsValid() ? *DeferredContextualTag.ToString() : TEXT("(utility)"),
     *Channel.ToString(),
     *Event.StateTag.ToString());
 
-    // A WorldState fact-added event carries no quest event identity, so recover the identity of the resolution that
-    // wrote this prerequisite's mirror fact from the quest state registry. The resolution and entry wake-paths take
-    // this identity directly from their events; the fact wake-path is the only one that must look it up. Without it,
-    // a Prerequisite Gate woken by this fact fires under a stale identity and fails to recognize the same resolution
-    // arriving through its direct Enter wire, resolving its wrapper twice for a single completion.
-    if (CachedGameInstance.IsValid())
-    {
-        if (UQuestStateSubsystem* StateSubsystem = CachedGameInstance->GetSubsystem<UQuestStateSubsystem>())
-        {
-            const FOriginatingEventID FactEventID = StateSubsystem->GetPathFactWriteEventID(Event.StateTag);
-            if (FactEventID.IsValid())
-            {
-                LastIncomingEventID = FactEventID;
-            }
-        }
-    }
-
     TryActivateDeferred();
 }
 
-void UQuestNodeBase::OnPrereqFactRemoved(FGameplayTag Channel, const FWorldStateFactRemovedEvent& Event)
+void UQuestNodeBase::OnPrereqFactRemoved(FGameplayTag Channel, const FWorldStateFactRemovedEvent& Event, uint64 WaitSerial)
 {
+    if (WaitSerial != PrerequisiteWaitSerial) return;
     UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("OnPrereqFactRemoved: subscriber='%s' wokeOnChannel='%s' eventFactTag='%s'"),
     DeferredContextualTag.IsValid() ? *DeferredContextualTag.ToString() : TEXT("(utility)"),
     *Channel.ToString(),
@@ -209,9 +192,9 @@ void UQuestNodeBase::OnPrereqFactRemoved(FGameplayTag Channel, const FWorldState
     TryActivateDeferred();
 }
 
-void UQuestNodeBase::OnPrereqResolutionRecorded(FGameplayTag Channel, const FQuestResolutionRecordedEvent& Event)
+void UQuestNodeBase::OnPrereqResolutionRecorded(FGameplayTag Channel, const FQuestResolutionRecordedEvent& Event, uint64 WaitSerial)
 {
-    LastIncomingEventID = Event.OriginatingEventID;
+    if (WaitSerial != PrerequisiteWaitSerial) return;
     UE_LOG(LogSimpleQuestActivation, Verbose,
         TEXT("OnPrereqResolutionRecorded: subscriber='%s' wokeOnChannel='%s' eventQuestTag='%s' eventGuid=%s"),
         DeferredContextualTag.IsValid() ? *DeferredContextualTag.ToString() : TEXT("(utility)"),
@@ -221,9 +204,9 @@ void UQuestNodeBase::OnPrereqResolutionRecorded(FGameplayTag Channel, const FQue
     TryActivateDeferred();
 }
 
-void UQuestNodeBase::OnPrereqEntryRecorded(FGameplayTag Channel, const FQuestEntryRecordedEvent& Event)
+void UQuestNodeBase::OnPrereqEntryRecorded(FGameplayTag Channel, const FQuestEntryRecordedEvent& Event, uint64 WaitSerial)
 {
-    LastIncomingEventID = Event.OriginatingEventID;
+    if (WaitSerial != PrerequisiteWaitSerial) return;
     UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("OnPrereqEntryRecorded: subscriber='%s' wokeOnChannel='%s' eventQuestTag='%s'"),
         DeferredContextualTag.IsValid() ? *DeferredContextualTag.ToString() : TEXT("(utility)"),
         *Channel.ToString(),

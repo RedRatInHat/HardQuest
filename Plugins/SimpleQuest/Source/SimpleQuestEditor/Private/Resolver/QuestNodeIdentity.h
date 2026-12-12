@@ -113,6 +113,8 @@ FString QuestEdgeVerb(FName PinCategory, FName TargetCategory = NAME_None);
  */
 void CollectQuestWireEdges(const UQuestlineNodeBase* Node, const FQuestlineGraphTraversalPolicy& Policy, TArray<FQuestDataEdge>& OutEdges);
 
+FString QuestWireIdentity(const FQuestDataEdge& Edge);
+
 /**
  * Which wire edges would a re-import add, and which would it remove? Both sides are canonicalized through the key index
  * first: live edges are always GUID-keyed, while a source's edges carry whatever keys that source uses, so comparing them

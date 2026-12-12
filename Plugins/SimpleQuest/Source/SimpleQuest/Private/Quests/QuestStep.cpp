@@ -21,7 +21,7 @@ void UQuestStep::Activate(FGameplayTag InContextualTag)
 	}
 
 	// No giver: activate immediately and let prerequisites gate progression or completion according to PrerequisiteGateMode.
-	ActivateInternal(InContextualTag);
+	ExecuteActivation(InContextualTag);
 }
 
 void UQuestStep::ActivateInternal(FGameplayTag InContextualTag)
@@ -31,7 +31,8 @@ void UQuestStep::ActivateInternal(FGameplayTag InContextualTag)
 	// provenance over which values are authored vs caller-supplied. ReceivedRuntimeContext (the runtime half) is set
 	// BEFORE Super::ActivateInternal so OnNodeStarted's handler reads a populated snapshot for the registry's start record.
 	const FQuestObjectiveAuthoredConfig Authored = BuildAuthoredConfig();
-	const FQuestObjectiveRuntimeContext Runtime = PendingActivationContext;   // caller input + framework-stamped provenance/outcome
+	const FQuestObjectiveRuntimeContext Runtime = ExecutingActivation ? *ExecutingActivation : PendingActivationContext;
+	const uint64 Run = ++ObjectiveRunSerial;
 
 	ReceivedRuntimeContext = Runtime;
 
@@ -40,7 +41,9 @@ void UQuestStep::ActivateInternal(FGameplayTag InContextualTag)
 	// PendingActivationContext during that call, so clear it only after Super returns.
 	Super::ActivateInternal(InContextualTag);
 
-	PendingActivationContext = FQuestObjectiveRuntimeContext{};   // consume + clear (already copied into Runtime above)
+	// Started listeners can interrupt or replace this run before its objective exists.
+	if (Run != ObjectiveRunSerial) return;
+	PendingActivationContext = {};
 
 	InstantiateLiveObjective(Authored, Runtime, InContextualTag);
 }
@@ -92,6 +95,7 @@ void UQuestStep::InstantiateLiveObjective(const FQuestObjectiveAuthoredConfig& A
 
 void UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag)
 {
+	++ObjectiveRunSerial;
 	// Rebuild the runtime context from the saved snapshot: the caller's incoming half, plus a Restored provenance stamp
 	// so the objective can suppress first-activation side effects. The authored half re-derives from this Step.
 	FQuestObjectiveRuntimeContext Runtime;
@@ -108,6 +112,7 @@ void UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& Incomin
 
 void UQuestStep::DeactivateInternal(FGameplayTag InContextualTag)
 {
+	++ObjectiveRunSerial;
 	// *** ONLY THE INTERRUPTION PATH RELEASES HERE. *** A completed objective was already dispatched and unregistered
 	// at completion and is already queued for release at the end of that frame. Deactivation can arrive inside the
 	// same frame - a completion whose cascade tears this step down - and releasing here would undo the very boundary
@@ -129,6 +134,7 @@ void UQuestStep::DeactivateInternal(FGameplayTag InContextualTag)
 
 void UQuestStep::ResetTransientState()
 {
+	++ObjectiveRunSerial;
 	Super::ResetTransientState();
 	
 	// LiveObjective was a weak tie to the prior PIE's world - don't touch it (GC cleaned up the UObject), just
@@ -143,6 +149,7 @@ void UQuestStep::ResetTransientState()
 
 void UQuestStep::EndRun()
 {
+	++ObjectiveRunSerial;
 	// An objective still held here belongs to the run that is ending. A running one is interrupted - the same hook and
 	// unregister DeactivateInternal performs - so an adapter that subscribed to game systems unsubscribes now, while those
 	// systems still exist. A completed one is only waiting for its end-of-frame release and already heard its Completed

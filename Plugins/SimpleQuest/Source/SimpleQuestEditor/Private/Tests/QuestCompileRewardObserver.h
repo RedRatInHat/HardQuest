@@ -40,6 +40,18 @@ public:
 };
 
 UCLASS()
+class UQuestCompileVictoryObjective : public UCountingQuestObjective
+{
+	GENERATED_BODY()
+
+public:
+	TArray<FGameplayTag> GetPossibleOutcomes() const override
+	{
+		return {FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Victory"))};
+	}
+};
+
+UCLASS()
 class UQuestCompileUnmovableReward : public UXPReward
 {
 	GENERATED_BODY()

@@ -443,6 +443,7 @@ private:
 	 * domain and cannot drift back to world time. Zero before the state subsystem is resolved.
 	 */
 	double QuestNow() const;
+	FOriginatingEventID MakeOriginatingEventID(const UQuestNodeBase* Node) const;
 
 	void CheckQuestObjectives(FGameplayTag Channel, const FInstancedStruct& RawEvent);
 
@@ -503,6 +504,10 @@ private:
 	/** True while ReplayParkedActivations is draining, so a re-entrant hold placed mid-replay cannot recurse. */
 	bool bReplayingParkedActivations = false;
 	bool bReplayRequested = false;
+	bool bDrainingAdvancementHoldsForCapture = false;
+
+	/** Releases pacing before a save, including requests from callbacks during the drain. */
+	int32 DrainAdvancementHoldsForCapture();
 
 	/** Would this activation be held? Cascade provenances only; see the hold API for the matching rules. */
 	bool ShouldHoldActivation(const UQuestNodeBase* Instance, FName NodeTagName, EQuestActivationProvenance Provenance, FName IncomingSourceTag) const;
@@ -521,6 +526,7 @@ private:
 
 	/** Recomputes the Held fact for one tag from the surviving holds. Removes it when the last hold on that tag clears. */
 	void RefreshHeldFact(FGameplayTag QuestTag);
+	bool HasDirectAdvancementHold(FGameplayTag QuestTag) const;
 
 	/**
 	 * Live questlines by their identity tag (SimpleQuest.Questline.<EffectiveID>), populated in RegisterQuestlineGraph.

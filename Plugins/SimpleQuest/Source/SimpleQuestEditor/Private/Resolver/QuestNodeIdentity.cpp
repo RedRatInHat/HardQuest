@@ -271,18 +271,19 @@ void CollectQuestWireEdges(const UQuestlineNodeBase* Node, const FQuestlineGraph
 	}
 }
 
+FString QuestWireIdentity(const FQuestDataEdge& Edge)
+{
+	const FString Source = Edge.EntrySignalGuid.IsValid()
+		? FString::Printf(TEXT("%s@%s"), *Edge.EntrySignalGuid.ToString(EGuidFormats::Digits),
+			*QuestEdgeVerbs::Parse(Edge.Type).TargetCategory().ToString())
+		: Edge.Type;
+	return FString::Printf(TEXT("%s|%s|%s"), *Edge.From, *Source, *Edge.To);
+}
+
 void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQuestDataEdge>& Live, const TMap<FString, FString>& GuidByKey,
 					   const TMap<FString, const UQuestlineNodeBase*>& NodeByGuid, TArray<FQuestDataEdge>& OutAdded, TArray<FQuestDataEdge>& OutRemoved,
 					   const TMap<FString, UQuestlineNodeBase*>* IncomingPinLayouts, TArray<FString>* OutRefusals)
 {
-	auto Id = [](const FQuestDataEdge& Edge)
-	{
-		const FString Source = Edge.EntrySignalGuid.IsValid()
-			? FString::Printf(TEXT("%s@%s"), *Edge.EntrySignalGuid.ToString(EGuidFormats::Digits),
-				*QuestEdgeVerbs::Parse(Edge.Type).TargetCategory().ToString())
-			: Edge.Type;
-		return FString::Printf(TEXT("%s|%s|%s"), *Edge.From, *Source, *Edge.To);
-	};
 	TMap<FString, FQuestDataEdge> LiveById;
 
 	auto Canonical = [&](const FQuestDataEdge& Edge, bool bIncoming)
@@ -320,14 +321,14 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 				}
 				// An existing default-role wire resolves the legacy selector even if another role is also wired.
 				Result.Type = QuestEdgeType(*Pin, TargetCategory);
-				if (LiveById.Contains(Id(Result))) return Result;
+				if (LiveById.Contains(QuestWireIdentity(Result))) return Result;
 
 				// A legacy selector must not retarget an existing connection whose input differs from its default.
 				for (const FName Alternative : { FName(TEXT("QuestActivation")), FName(TEXT("QuestDeactivate")), FName(TEXT("QuestPrerequisite")) })
 				{
 					if (Alternative == TargetCategory) continue;
 					Result.Type = QuestEdgeType(*Pin, Alternative);
-					if (!LiveById.Contains(Id(Result))) continue;
+					if (!LiveById.Contains(QuestWireIdentity(Result))) continue;
 					if (OutRefusals)
 					{
 						OutRefusals->Add(FString::Printf(TEXT("Legacy edge '%s' from '%s' to '%s' leaves the destination unspecified. "
@@ -360,12 +361,12 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 
 	for (const FQuestDataEdge& Edge : Live)
 	{
-		if (IsWiring(Edge)) { const FQuestDataEdge C = Canonical(Edge, false); LiveById.Add(Id(C), C); }
+		if (IsWiring(Edge)) { const FQuestDataEdge C = Canonical(Edge, false); LiveById.Add(QuestWireIdentity(C), C); }
 	}
 	TMap<FString, FQuestDataEdge> IncomingById;
 	for (const FQuestDataEdge& Edge : Incoming)
 	{
-		if (IsWiring(Edge)) { const FQuestDataEdge C = Canonical(Edge, true); IncomingById.Add(Id(C), C); }
+		if (IsWiring(Edge)) { const FQuestDataEdge C = Canonical(Edge, true); IncomingById.Add(QuestWireIdentity(C), C); }
 	}
 
 	for (const TPair<FString, FQuestDataEdge>& Pair : IncomingById) { if (!LiveById.Contains(Pair.Key))     { OutAdded.Add(Pair.Value); } }

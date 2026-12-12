@@ -66,6 +66,9 @@ public:
      */
     virtual void BeginCompileBatch() = 0;
 
+    /** The public single-graph compiler uses the same publication boundary as a multi-graph operation. */
+    virtual bool BeginStandaloneCompileBatch() { return false; }
+
     /** Compile native preview tags now and persist them only after Unreal confirms a package save. */
     virtual void BeginSaveCompileBatch() { BeginCompileBatch(); }
     virtual void EndCompileBatch() = 0;

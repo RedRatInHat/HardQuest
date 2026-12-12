@@ -16,6 +16,7 @@
 #include "Nodes/QuestlineNode_Quest.h"
 #include "Nodes/QuestlineNode_Step.h"
 #include "Nodes/Utility/QuestlineNode_Reward.h"
+#include "Objectives/CountingQuestObjective.h"
 #include "Quests/QuestlineGraph.h"
 #include "Resolver/QuestBundleDiff.h"
 #include "Resolver/QuestImportMapping.h"
@@ -42,6 +43,9 @@
 #include "Rewards/LootTableReward.h"
 #include "Rewards/AmountReward.h"
 #include "Tests/QuestResolverTestRow.h"
+#include "Tests/QuestGraphFixture.h"
+#include "Utilities/QuestlineGraphCompiler.h"
+#include "Utilities/ScopedFixtureGameplayTags.h"
 #include "Utilities/SimpleQuestEditorUtils.h"
 
 
@@ -1314,7 +1318,8 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_RejectsUnsafeGraphApply, "Simpl
 void FQuestResolver_RejectsUnsafeGraphApply::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
 	Names = Commands = {TEXT("MissingContainerOutcome"), TEXT("RerouteRoleConflict"),
-		TEXT("MoveAcrossUndeclaredLevel"), TEXT("ReplaceEntryWithoutDeletion")};
+		TEXT("MoveAcrossUndeclaredLevel"), TEXT("ReplaceEntryWithoutDeletion"),
+		TEXT("NestedExitHidesExternalWire"), TEXT("NestedExitRestoresExternalWire")};
 }
 
 bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
@@ -1341,6 +1346,11 @@ bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
 	const bool bReplaceEntry = Scenario == TEXT("ReplaceEntryWithoutDeletion");
 	const bool bMove = Scenario == TEXT("MoveAcrossUndeclaredLevel");
 	const bool bReroute = Scenario == TEXT("RerouteRoleConflict");
+	const bool bProtectedParent = Scenario.StartsWith(TEXT("NestedExit"));
+	const bool bRestoreParentPin = Scenario == TEXT("NestedExitRestoresExternalWire");
+	FGameplayTag Alternate;
+	const FScopedFixtureGameplayTags Tags(TEXT("SimpleQuest"), TEXT("SimpleQuest"),
+		{{Alternate, TEXT("SimpleQuest.Outcome.ResolverAlternate")}});
 	UQuestlineNode_Quest* Container = nullptr;
 	if (!bReplaceEntry)
 	{
@@ -1359,7 +1369,8 @@ bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
 	{
 		AddRow(Content, *NewKey, {{TEXT("graph"), TEXT("root")}, {TEXT("class"), *Node->GetClass()->GetName()}});
 	};
-	Declare(Step, Key(Step));
+	if (!bProtectedParent) Declare(Step, Key(Step));
+	UQuestlineNode_Exit* ChangedExit = nullptr;
 	if (bReplaceEntry || bMove)
 	{
 		auto* Entry = EntryOf(StartLevel);
@@ -1380,7 +1391,14 @@ bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
 		Exit->OutcomeTag = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
 		Container->RebuildOutcomePinsFromInnerGraph();
 		OldOutput = Container->FindPinChecked(Exit->OutcomeTag.GetTagName());
-		Declare(Container, Key(Container));
+		if (bProtectedParent)
+		{
+			ChangedExit = Exit;
+			const FString IncomingOutcome = bRestoreParentPin ? Exit->OutcomeTag.ToString() : Alternate.ToString();
+			AddRow(Content, *Key(Exit), {{TEXT("graph"), *Key(Container)},
+				{TEXT("class"), *Exit->GetClass()->GetName()}, {TEXT("OutcomeTag"), *IncomingOutcome}});
+		}
+		else Declare(Container, Key(Container));
 		if (bReroute)
 		{
 			auto* Knot = NewObject<UQuestlineNode_Knot>(Root, NAME_None, RF_Transactional);
@@ -1392,13 +1410,20 @@ bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
 			Step->EnsureDeactivationPinsForAutowire();
 			Bundle.Edges.Add({Key(Container), TEXT("outcome@QuestDeactivate(Solved)"), Key(Step)});
 		}
-		else
+		else if (!bProtectedParent)
 		{
 			Bundle.Edges.Add({Key(Container), TEXT("outcome(Nonexistent)"), Key(Step)});
 		}
 	}
 	if (!TestTrue(TEXT("The graph editor accepts the existing connection"),
 		StartLevel->GetSchema()->TryCreateConnection(OldOutput, OldInput))) return false;
+	if (bRestoreParentPin)
+	{
+		ChangedExit->OutcomeTag = Alternate;
+		Container->RebuildOutcomePinsFromInnerGraph();
+		OldOutput = OldInput->LinkedTo.Num() == 1 ? OldInput->LinkedTo[0] : nullptr;
+		if (!TestTrue(TEXT("The unchecked root keeps the physical orphaned wire"), OldOutput && OldOutput->bOrphanedPin)) return false;
+	}
 
 	TMap<FString, const FQuestDataRow*> Rows;
 	for (const FQuestDataRow& Row : Content.Rows) Rows.Add(Row.Key, &Row);
@@ -1411,7 +1436,125 @@ bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
 		Result.bRefused && !Result.ChangedAnything());
 	const bool bPreserved = TestTrue(TEXT("The original endpoints and graph still own the wire"),
 		StartLevel->Nodes.Contains(Step) && OldInput->LinkedTo.Num() == 1 && OldInput->LinkedTo.Contains(OldOutput));
-	return bRefused && bPreserved;
+	const bool bExitPreserved = !bProtectedParent || TestEqual(TEXT("The existing compiled meaning of the wire stays intact"),
+		OldInput->LinkedTo.Num() == 1 && OldInput->LinkedTo[0]->bOrphanedPin, bRestoreParentPin);
+	return bRefused && bPreserved && bExitPreserved;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyImplicitRoot, "SimpleQuest.Resolver.Apply.ImplicitRootKeepsUnmentionedRows", TestFlags)
+bool FQuestResolver_ApplyImplicitRoot::RunTest(const FString&)
+{
+	auto* Graph = MakeTransientQuestlineGraph();
+	auto* Root = Graph->QuestlineEdGraph.Get();
+	auto* Unmentioned = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
+	Root->AddNode(Unmentioned);
+	Unmentioned->PostPlacedNewNode();
+	Unmentioned->AllocateDefaultPins();
+	FQuestDataBundle Bundle;
+	auto& Content = Bundle.TablesByType.Add(TEXT("content"));
+	AddRow(Content, TEXT("kill_boss"), {{TEXT("class"), TEXT("QuestlineNode_Step")}, {TEXT("NodeLabel"), TEXT("Boss")}});
+	const TMap<FString, const FQuestDataRow*> Rows{{TEXT("kill_boss"), &Content.Rows[0]}};
+	FQuestInPlacePlan Plan;
+	PlanQuestInPlace(*Graph, Bundle, Rows, {}, Plan);
+	FQuestApplyOptions Options;
+	Options.bDeleteOrphanedNodes = true;
+	FQuestApplyResult Result;
+	ApplyQuestPlan(*Graph, Plan, Bundle, Rows, Result, Options);
+	return TestTrue(TEXT("A normalized row without a graph field is created in the root"),
+		!Result.bRefused && Result.EntitiesCreated == 1)
+		&& TestTrue(TEXT("An implicit root never claims an unrelated row for deletion"), Root->Nodes.Contains(Unmentioned));
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyCompiledLabel, "SimpleQuest.Resolver.Apply.CompiledLabelRejectionKeepsCurrentName", TestFlags)
+bool FQuestResolver_ApplyCompiledLabel::RunTest(const FString&)
+{
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+	auto* Graph = Fixture.Graph;
+	auto* Root = Graph->QuestlineEdGraph.Get();
+	const auto AddStep = [&](const TCHAR* Label)
+	{
+		auto* Step = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
+		Root->AddNode(Step);
+		Step->PostPlacedNewNode();
+		Step->AllocateDefaultPins();
+		Step->QuestGuid = FGuid::NewGuid();
+		Step->NodeLabel = FText::FromString(Label);
+		Step->ObjectiveClass = UCountingQuestObjective::StaticClass();
+		return Step;
+	};
+	auto* Edited = AddStep(TEXT("Before"));
+	auto* Owner = AddStep(TEXT("Taken"));
+	const auto SetInDetails = [](UQuestlineNode_Step& Step, const TCHAR* Label)
+	{
+		auto* Property = FindFProperty<FProperty>(Step.GetClass(), GET_MEMBER_NAME_CHECKED(UQuestlineNode_ContentBase, NodeLabel));
+		Step.PreEditChange(Property);
+		Step.NodeLabel = FText::FromString(Label);
+		FPropertyChangedEvent Change(Property, EPropertyChangeType::ValueSet);
+		Step.PostEditChangeProperty(Change);
+	};
+	SetInDetails(*Edited, TEXT("Current"));
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Graph)) return false;
+	SetInDetails(*Owner, TEXT("Free"));
+
+	const FString Key = Edited->QuestGuid.ToString(EGuidFormats::Digits);
+	const auto ApplyLabel = [&](const TCHAR* Label)
+	{
+		FQuestDataBundle Bundle;
+		auto& Content = Bundle.TablesByType.Add(TEXT("content"));
+		AddRow(Content, *Key, {{TEXT("graph"), TEXT("root")}, {TEXT("class"), TEXT("QuestlineNode_Step")}, {TEXT("NodeLabel"), Label}});
+		const TMap<FString, const FQuestDataRow*> Rows{{Key, &Content.Rows[0]}};
+		FQuestInPlacePlan Plan;
+		PlanQuestInPlace(*Graph, Bundle, Rows, {}, Plan);
+		FQuestApplyResult Result;
+		ApplyQuestPlan(*Graph, Plan, Bundle, Rows, Result, {});
+		return Result;
+	};
+	const auto Refused = ApplyLabel(TEXT("Taken"));
+	TestTrue(TEXT("The compiled owner blocks Apply before it mutates the original"), Refused.bRefused && !Refused.ChangedAnything());
+	TestEqual(TEXT("Refusing a label keeps the current value from Details"), Edited->NodeLabel.ToString(), FString(TEXT("Current")));
+	{
+		const FScopedTransaction Transaction(NSLOCTEXT("QuestResolverTests", "ApplyNewLabel", "Apply New Node Label"));
+		const auto Applied = ApplyLabel(TEXT("Available"));
+		TestTrue(TEXT("A free label still applies"), !Applied.bRefused && Applied.PropertiesWritten == 1);
+	}
+	TestEqual(TEXT("A free label reaches the live node"), Edited->NodeLabel.ToString(), FString(TEXT("Available")));
+	GEditor->UndoTransaction();
+	TestEqual(TEXT("Undo returns to the value from Details"), Edited->NodeLabel.ToString(), FString(TEXT("Current")));
+	GEditor->RedoTransaction();
+	return TestEqual(TEXT("Redo restores the applied value"), Edited->NodeLabel.ToString(), FString(TEXT("Available")));
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyRejectsTwoKeysForNode, "SimpleQuest.Resolver.Apply.RejectsTwoKeysForNode", TestFlags)
+bool FQuestResolver_ApplyRejectsTwoKeysForNode::RunTest(const FString&)
+{
+	auto* Graph = MakeTransientQuestlineGraph();
+	auto* Root = Graph->QuestlineEdGraph.Get();
+	auto* Step = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
+	Root->AddNode(Step);
+	Step->PostPlacedNewNode();
+	Step->AllocateDefaultPins();
+	Step->QuestGuid = FGuid::NewGuid();
+	Step->NodeLabel = FText::FromString(TEXT("Original"));
+	Step->ImportSourceKey = TEXT("kill_boss");
+	const FString Guid = Step->QuestGuid.ToString(EGuidFormats::Digits);
+	for (bool bGuidFirst : {false, true})
+	{
+		FQuestDataBundle Bundle;
+		auto& Content = Bundle.TablesByType.Add(TEXT("content"));
+		AddRow(Content, bGuidFirst ? *Guid : TEXT("kill_boss"),
+			{{TEXT("class"), TEXT("QuestlineNode_Step")}, {TEXT("NodeLabel"), TEXT("First")}});
+		AddRow(Content, bGuidFirst ? TEXT("kill_boss") : *Guid,
+			{{TEXT("class"), TEXT("QuestlineNode_Step")}, {TEXT("NodeLabel"), TEXT("Second")}});
+		TMap<FString, const FQuestDataRow*> Rows;
+		for (const auto& Row : Content.Rows) Rows.Add(Row.Key, &Row);
+		FQuestInPlacePlan Plan;
+		PlanQuestInPlace(*Graph, Bundle, Rows, {}, Plan);
+		FQuestApplyResult Result;
+		ApplyQuestPlan(*Graph, Plan, Bundle, Rows, Result);
+		TestTrue(TEXT("Two spellings of one node are refused in either row order"), Result.bRefused && !Result.ChangedAnything());
+	}
+	return TestEqual(TEXT("Neither competing row changes the actual node"), Step->NodeLabel.ToString(), FString(TEXT("Original")));
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_ValidateMoveDestination, "SimpleQuest.Resolver.Apply.ValidateMoveDestination", TestFlags)

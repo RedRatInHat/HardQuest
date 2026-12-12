@@ -43,18 +43,9 @@ void UActivationGroupListenerNode::OnRegisteredWithManager()
 
 void UActivationGroupListenerNode::OnGroupSignalReceived(FGameplayTag Channel, const FQuestActivationGroupTriggeredEvent& Event)
 {
-	// Stamp the signal payload onto own PendingActivationContext. The manager's HandleOnNodeForwardActivated
-	// threads this onto each NextNodesOnForward destination, mirroring ChainToNextNodes::StampAndActivate.
-	// OriginChain is preserved verbatim — group is transparent to chain bookkeeping, so the Listener does NOT
-	// append its own tag. OriginatingEventID is similarly transparent: the cascade event ID identifies the
-	// gameplay event that originated the cascade reaching the Setter, and the Listener forwards that identity
-	// unchanged so the wrapper-completion gate downstream sees the same event we received. The wholesale
-	// ForwardParams assignment already carries both fields; the explicit re-stamps mirror the documented
-	// ForwardParams-vs-event-field duplication pattern (event field takes precedence). SourceTag from the
-	// event is informational only.
-	PendingActivationContext.IncomingParams = Event.ForwardParams;
-	PendingActivationContext.IncomingParams.OriginChain = Event.OriginChain;
-	PendingActivationContext.IncomingParams.OriginatingEventID = Event.OriginatingEventID;
+	// The group forwards a single scoped arrival, even when a listener synchronously publishes another signal.
+	const FQuestObjectiveRuntimeContext Context = Event.GetActivationContext();
+	const TGuardValue<const FQuestObjectiveRuntimeContext*> Guard(ExecutingActivation, &Context);
 
 	UE_LOG(LogSimpleQuestActivation, Verbose,
 		TEXT("ActivationGroupListener '%s' received signal — source='%s' chain-depth=%d eventGuid=%s"),

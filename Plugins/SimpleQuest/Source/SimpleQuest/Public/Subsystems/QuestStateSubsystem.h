@@ -15,9 +15,9 @@
 #include "Quests/Types/QuestRuntimeRecord.h"
 #include "Quests/Types/QuestDisplayDataRecord.h"
 #include "Quests/Types/QuestPhase.h"
+#include "Quests/Types/SimpleQuestSaveSnapshot.h"
 #include "QuestStateSubsystem.generated.h"
 
-struct FSimpleQuestSaveSnapshot;
 struct FQuestRoleSourceInfo;
 
 class UQuestDisplayData;
@@ -551,6 +551,7 @@ private:
 		}
 	};
 	TSet<FGraphCompletion> PublishedGraphCompletions;
+	TMap<FGuid, FSimpleQuestGateForwardHistory> GateForwardHistory;
 
 	/** Refused activation attempts by perspective, written by RecordActivationRefusal. Session-scoped, not saved. */
 	UPROPERTY()

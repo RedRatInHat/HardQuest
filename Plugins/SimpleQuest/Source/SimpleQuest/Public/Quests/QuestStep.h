@@ -23,6 +23,7 @@ class SIMPLEQUEST_API UQuestStep : public UQuestNodeBase
 	GENERATED_BODY()
 
 	friend class FQuestlineGraphCompiler; 
+	friend class UQuestManagerSubsystem;
 
 public:
 	DECLARE_DYNAMIC_DELEGATE_TwoParams(FOnNodeProgress, UQuestStep*, Step, FQuestObjectiveTriggerContext, ProgressData);
@@ -126,6 +127,8 @@ public:
 	FQuestObjectiveActivationParams CompletionForwardParams;
 	
 private:
+	uint64 ObjectiveRunSerial = 0;
+
 	UPROPERTY()
 	TObjectPtr<UQuestObjective> LiveObjective;
 

@@ -820,6 +820,13 @@ bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
         return false;
     }
 
+    const UPackage* SourcePackage = InGraph->GetOutermost();
+    const bool bCanPublish = SourcePackage != GetTransientPackage() && !SourcePackage->HasAnyFlags(RF_Transient)
+        && FPackageName::IsValidLongPackageName(SourcePackage->GetName());
+    auto& Editor = ISimpleQuestEditorModule::Get();
+    const bool bOwnsBatch = bCanPublish && Editor.BeginStandaloneCompileBatch();
+    ON_SCOPE_EXIT { if (bOwnsBatch) Editor.EndCompileBatch(); };
+
 	// A running play session keeps the compile it started with - the manager holds the previous instances and rewards, and
 	// only the next session sees this one. Say so, because from the viewport nothing changed and that reads as a failed
 	// compile rather than a deferred one.
@@ -1046,6 +1053,11 @@ bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
         NumErrors,
         NumWarnings);
 
+    if (bOwnsBatch)
+    {
+        Editor.RecordCompiledTagRenames(*InGraph, GetDetectedRenames());
+        Editor.AccumulateCompiledDisplay(InGraph);
+    }
     return true;
 }
 
