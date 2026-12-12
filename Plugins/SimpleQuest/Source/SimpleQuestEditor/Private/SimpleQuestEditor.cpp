@@ -26,6 +26,7 @@
 #include "Toolkit/QuestGraphEditing.h"
 #include "Utilities/QuestTagComposer.h"
 #include "Engine/Blueprint.h"
+#include "Quests/QuestNodeBase.h"
 #include "Quests/QuestlineGraph.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Framework/Notifications/NotificationManager.h"
