@@ -2771,9 +2771,10 @@ static bool ReadRestartFixture(FAutomationTestBase& Check, const FString& SaveRo
 	if (Files.Copy(*Ini, *(ArchiveDir / TEXT("Tags.ini"))) != COPY_OK
 		|| !FPlatformFileManager::Get().GetPlatformFile().CopyDirectoryTree(*QuestPublication::RedirectDirectory(), *(ArchiveDir / TEXT("Redirects")), true)) return false;
 	FAssetRegistryModule::GetRegistry().ScanFilesSynchronous({File}, true);
-	FString Before, After, Pair;
-	if (!FFileHelper::LoadFileToString(Before, *Ini) || !FFileHelper::LoadFileToString(Pair, *(ArchiveDir / TEXT("Source.txt")))
-		|| !Check.TestTrue(TEXT("The first process left its redirect on disk"), Before.Contains(Pair))) return false;
+	FString Before, After;
+	TArray<FString> Sources;
+	if (!FFileHelper::LoadFileToString(Before, *Ini)
+		|| !FFileHelper::LoadFileToStringArray(Sources, *(ArchiveDir / TEXT("Source.txt"))) || Sources.Num() != 2) return false;
 	// Recreate the normal startup inputs for this isolated mount, including the stale INI.
 	const auto Asset = FAssetRegistryModule::GetRegistry().GetAssetByObjectPath(Path);
 	TArray<FString> Compiled;
@@ -2783,13 +2784,18 @@ static bool ReadRestartFixture(FAutomationTestBase& Check, const FString& SaveRo
 	if (!Check.TestTrue(TEXT("The saved graph exported its startup tags"), Names.Num() > 0)) return false;
 	ISimpleQuestEditorModule::Get().RegisterCompiledTags(Asset.PackageName.ToString(), Names);
 	auto& Settings = GetMutableDefault<UGameplayTagsSettings>()->GameplayTagRedirects;
-	FString OldName, NewName;
-	const FString Entry = Before.Mid(Before.Find(Pair));
-	if (!FParse::Value(*Entry, TEXT("OldTagName="), OldName) || !FParse::Value(*Entry, TEXT("NewTagName="), NewName)) return false;
-	auto& Stale = Settings.AddDefaulted_GetRef();
-	const FName Key(*OldName);
-	Stale.OldTagName = Key;
-	Stale.NewTagName = FName(*NewName);
+	TSet<FName> Keys;
+	for (const FString& Pair : Sources)
+	{
+		if (!Check.TestTrue(TEXT("The first process left its redirect on disk"), Before.Contains(Pair))) return false;
+		FString OldName, NewName;
+		const FString Entry = Before.Mid(Before.Find(Pair));
+		if (!FParse::Value(*Entry, TEXT("OldTagName="), OldName) || !FParse::Value(*Entry, TEXT("NewTagName="), NewName)) return false;
+		auto& Stale = Settings.AddDefaulted_GetRef();
+		Stale.OldTagName = FName(*OldName);
+		Stale.NewTagName = FName(*NewName);
+		Keys.Add(Stale.OldTagName);
+	}
 	UGameplayTagsManager::Get().EditorRefreshGameplayTagTree();
 	auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
 	if (!Platform.SetReadOnly(*Ini, true)) return false;
@@ -2798,10 +2804,11 @@ static bool ReadRestartFixture(FAutomationTestBase& Check, const FString& SaveRo
 	if (!Platform.SetReadOnly(*Ini, false)) return false;
 	Check.TestTrue(TEXT("The original redirect stays on disk until a write succeeds"), FFileHelper::LoadFileToString(After, *Ini) && After == Before);
 	Check.TestFalse(TEXT("The running editor must not keep the stale redirect while retrying"), Settings.ContainsByPredicate(
-		[Key](const FGameplayTagRedirect& R) { return R.OldTagName == Key; }));
+		[&Keys](const FGameplayTagRedirect& R) { return Keys.Contains(R.OldTagName); }));
 	if (!FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()) return false;
 	return Check.TestTrue(TEXT("Recovery used the saved graph and removed its stale redirect in a fresh process"),
-		Path.ResolveObject() && FFileHelper::LoadFileToString(After, *Ini) && !After.Contains(Pair));
+		Path.ResolveObject() && FFileHelper::LoadFileToString(After, *Ini)
+		&& !Sources.ContainsByPredicate([&After](const FString& Pair) { return After.Contains(Pair); }));
 }
 void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
@@ -3535,12 +3542,23 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		return TestEqual(TEXT("The next publication reconciles the disk with the editor"), HasDiskRedirect(), bReadDeniedOnRedo || bFold);
 	}
 #endif
+	const FString NextRedirect = FString::Printf(TEXT("OldTagName=\"%s\""), *New.ToString());
+	if (bRestart)
+	{
+		FReviewedRename Next(*Fixture.Graph, TEXT("TSV"));
+		if (!Next.Prepare(*Step, INVTEXT("RenamedAgain")) || !Next.Apply()) return false;
+		FString Contents;
+		if (!TestTrue(TEXT("The second redirect is also on disk"), FFileHelper::LoadFileToString(Contents, *TagConfig)
+			&& Contents.Contains(NextRedirect))) return false;
+	}
 	if (bUndoFileLocked)
 	{
 		if (!TestTrue(TEXT("The applied redirect is on disk before the INI is locked"), HasDiskRedirect())
 			|| !TestTrue(TEXT("Make the tag INI unwritable during Undo"), Platform.SetReadOnly(*TagConfig, true))) return false;
 		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, bRestart ? 0 : 1);
 	}
+	if (bRestart && !TestTrue(TEXT("Undo the second rename while the file is locked"),
+		GEditor->UndoTransaction() && Step->NodeLabel.EqualTo(Renamed) && TableTag() == New)) return false;
 	TestTrue(TEXT("One Undo restores both the old label and the old table value"),
 		GEditor->UndoTransaction() && Step->NodeLabel.EqualTo(Original) && TableTag() == Old);
 	CheckDestinations(Old);
@@ -3581,13 +3599,15 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 				return TestTrue(TEXT("Keep a restart fixture outside the editor's temporary configuration"),
 					Files.MakeDirectory(*ArchiveDir, true) && Files.Copy(*(ArchiveDir / TEXT("Tags.ini")), *TagConfig) == COPY_OK
 					&& FPlatformFileManager::Get().GetPlatformFile().CopyDirectoryTree(*(ArchiveDir / TEXT("Redirects")), *QuestPublication::RedirectDirectory(), true)
-					&& FFileHelper::SaveStringToFile(OldRedirect, *(ArchiveDir / TEXT("Source.txt"))));
+					&& FFileHelper::SaveStringToFile(OldRedirect + TEXT("\n") + NextRedirect, *(ArchiveDir / TEXT("Source.txt"))));
 			}
 			// Simulate a new module with no live transactions. Recovery must use the saved asset and disk state.
 			auto Discard = QuestPublication::IsolateRedirectTransactions();
 			QuestPublication::RecoverUndoWrites();
 			RetryPublication();
-			return TestFalse(TEXT("A saved Undo survives the loss of the in-memory retry queue"), HasDiskRedirect());
+			FString Contents;
+			return TestTrue(TEXT("Saving the graph after two Undos preserves both disk repairs"),
+				FFileHelper::LoadFileToString(Contents, *TagConfig) && !Contents.Contains(OldRedirect) && !Contents.Contains(NextRedirect));
 		}
 		if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly)) return false;
 		RetryPublication();

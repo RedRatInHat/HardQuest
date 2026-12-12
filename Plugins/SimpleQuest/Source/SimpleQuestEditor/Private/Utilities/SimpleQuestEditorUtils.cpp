@@ -1152,8 +1152,17 @@ struct FTagReferencePackageRevision
 	}
 };
 
+struct FRedirectOwner
+{
+	FSoftObjectPath Graph;
+	FGuid Placement;
+};
+
 struct FQuestTagRedirectTransaction
 {
+	// A batch can publish several graphs. Names (including intermediate ones) need not
+	// survive the next Undo, but the placement within its owning asset stays the same.
+	TMap<FName, FRedirectOwner> Owners;
 	FGuid NativeTransactionId;
 	TMap<FName, FName> Before;
 	TMap<FName, FName> After;
@@ -1490,6 +1499,7 @@ namespace
 	{
 		FName Expected;
 		FName Desired;
+		FRedirectOwner Owner;
 		// Assigned only when the graph for this endpoint is committed to a package.
 		FString Receipt;
 
@@ -1666,7 +1676,7 @@ namespace
 			for (const auto& [Old, New] : Restored)
 			{
 				if (const auto* Prior = PendingUndoWrites.Find(Old)) Prior->DiscardReceipt();
-				if (!bWritten && Updates.Contains(Old)) PendingUndoWrites.Add(Old, {ExpectedOnDisk.FindChecked(Old), New, {}});
+				if (!bWritten && Updates.Contains(Old)) PendingUndoWrites.Add(Old, {ExpectedOnDisk.FindChecked(Old), New, Changes->Owners.FindRef(Old), {}});
 				else PendingUndoWrites.Remove(Old);
 			}
 			// UE has already committed to undoing the asset. Keep the live tag projection consistent even if the INI
@@ -1824,20 +1834,34 @@ void FSimpleQuestEditorUtilities::ReconcileTagReferencesAfterUndo()
 	ReconcileTagLoads();
 }
 
+void QuestPublication::RecordRedirectOwner(const TSharedPtr<FQuestTagRedirectTransaction>& Transaction,
+	FName Source, const UQuestlineGraph& Graph, FGuid Placement)
+{
+	if (Transaction) Transaction->Owners.Add(Source, {FSoftObjectPath(&Graph), Placement});
+}
+
 void QuestPublication::StageUndoWrites(const UQuestlineGraph& Graph)
 {
+	if (PendingUndoWrites.IsEmpty()) return;
+	const FSoftObjectPath Path(&Graph);
+	TMap<FGuid, FName> CurrentNames;
+	for (const auto& [Name, Node] : Graph.GetCompiledNodes())
+	{
+		if (Node) CurrentNames.Add(Node->GetQuestGuid(), Name);
+	}
 	for (auto& [Source, Write] : PendingUndoWrites)
 	{
-		const FName Anchor = Write.Desired.IsNone() ? Source : Write.Desired;
-		if (!Graph.GetCompiledNodes().Contains(Anchor)) continue;
-		StageUndoWrite(Graph, Anchor, {Source, Write.Expected, Write.Desired}, Write.Receipt);
+		if (Write.Owner.Graph != Path) continue;
+		const FName* Name = CurrentNames.Find(Write.Owner.Placement);
+		if (!Name) continue;
+		StageUndoWrite(Graph, *Name, {Source, Write.Expected, Write.Desired}, Write.Receipt);
 	}
 }
 
 void QuestPublication::ResumeUndoWrite(const FRedirectDelta& Delta, const FString& Receipt)
 {
 	if (PendingUndoWrites.Contains(Delta.Source)) return;
-	PendingUndoWrites.Add(Delta.Source, {Delta.Expected, Delta.Desired, Receipt});
+	PendingUndoWrites.Add(Delta.Source, {Delta.Expected, Delta.Desired, {}, Receipt});
 }
 
 bool FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo()

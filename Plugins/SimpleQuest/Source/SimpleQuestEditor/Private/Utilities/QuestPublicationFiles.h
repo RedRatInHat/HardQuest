@@ -4,6 +4,7 @@
 #include "CoreMinimal.h"
 
 class UQuestlineGraph;
+struct FQuestTagRedirectTransaction;
 
 namespace QuestPublication
 {
@@ -17,6 +18,8 @@ namespace QuestPublication
 		FName Expected;
 		FName Desired;
 	};
+	void RecordRedirectOwner(const TSharedPtr<FQuestTagRedirectTransaction>& Transaction, FName Source,
+		const UQuestlineGraph& Graph, FGuid Placement);
 	void StageUndoWrites(const UQuestlineGraph& Graph);
 	void RecoverUndoWrites();
 	void ResumeUndoWrite(const FRedirectDelta& Delta, const FString& Receipt);

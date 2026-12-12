@@ -958,6 +958,7 @@ void FSimpleQuestEditor::QueueTagRenames(UQuestlineGraph& Graph, const TMap<FNam
 		const UQuestNodeBase* Node = Nodes.FindRef(New);
 		if (Old == New || !Node || !Node->GetQuestGuid().IsValid()) continue;
 		if (const auto* Prior = PendingRedirectWrites.Find(Old); Prior && Prior->Graph.Get() != &Graph && Prior->IsCurrent(Old)) continue;
+		QuestPublication::RecordRedirectOwner(Transaction, Old, Graph, Node->GetQuestGuid());
 		PendingRedirectWrites.Add(Old, {&Graph, Node->GetQuestGuid(), New, Transaction});
 		if (bPartOfCompile) BatchTagRenameSources.Add(Old);
 	}
