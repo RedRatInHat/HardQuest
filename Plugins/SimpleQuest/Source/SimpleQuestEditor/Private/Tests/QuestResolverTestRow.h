@@ -45,4 +45,7 @@ struct FQuestTagRenameTestRow : public FQuestResolverTestRow
 
 	UPROPERTY()
 	FGameplayTagContainer ReferencedTags;
+
+	UPROPERTY()
+	FGameplayTag Destinations[2];
 };

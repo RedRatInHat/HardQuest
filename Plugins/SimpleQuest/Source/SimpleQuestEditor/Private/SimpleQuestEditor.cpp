@@ -31,6 +31,7 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "Misc/FileHelper.h"
+#include "Misc/SecureHash.h"
 #include "HAL/FileManager.h"
 #include "Interfaces/IPluginManager.h"
 #include "Nodes/QuestlineNode_Step.h"
@@ -312,9 +313,14 @@ void FSimpleQuestEditor::StartupModule()
 	AR.OnAssetRemoved().AddRaw(this, &FSimpleQuestEditor::OnAssetRemoved);
 	AssetDuplicateHandle = UQuestlineGraph::OnAuthoredGraphDuplicated.AddStatic(&FQuestGraphEditing::RemapDuplicatedAsset);
 	FEditorDelegates::PostUndoRedo.AddRaw(this, &FSimpleQuestEditor::OnQuestUndoRedo);
-	TagReferencePreSaveHandle = FCoreUObjectDelegates::OnObjectPreSave.AddStatic(&FSimpleQuestEditorUtilities::PreserveTagReferenceRevision);
+	TagReferencePreSaveHandle = FCoreUObjectDelegates::OnObjectPreSave.AddRaw(this, &FSimpleQuestEditor::BeforeAssetSave);
 	TagReferenceAssetLoadedHandle = FCoreUObjectDelegates::OnAssetLoaded.AddStatic(&FSimpleQuestEditorUtilities::RememberLoadedTagReferenceAsset);
 	UPackage::PackageSavedWithContextEvent.AddRaw(this, &FSimpleQuestEditor::OnQuestPackageSaved);
+	if (!IsRunningCommandlet())
+	{
+		RenameRecoveryTicker = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateRaw(this, &FSimpleQuestEditor::RecoverSavedRenames));
+	}
 	if (!AR.IsLoadingAssets())
 	{
 		RegisterTagsFromAssetRegistry();
@@ -701,6 +707,7 @@ void FSimpleQuestEditor::ShutdownModule()
 	FCoreUObjectDelegates::OnObjectPreSave.Remove(TagReferencePreSaveHandle);
 	FCoreUObjectDelegates::OnAssetLoaded.Remove(TagReferenceAssetLoadedHandle);
 	FTSTicker::RemoveTicker(SavedCompilationTicker);
+	FTSTicker::RemoveTicker(RenameRecoveryTicker);
 	FEditorDelegates::MapChange.RemoveAll(this);
 
 	FQuestDataFormatRegistry::Get().Reset();
@@ -1000,6 +1007,114 @@ void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const 
 	}
 }
 
+namespace
+{
+	// Only the gap between durable package and redirect publication needs a receipt.
+	// Never serialize transaction objects, consumer contents or the user's undo stack.
+	struct FPendingRedirectReceipt
+	{
+		FSoftObjectPath Graph;
+		FGuid Placement;
+		FName Source;
+		FName Destination;
+
+		static FString Directory() { return FPaths::ProjectSavedDir() / TEXT("SimpleQuest/Redirects"); }
+		FString Payload() const
+		{
+			return FString::Join(TArray<FString>{Graph.ToString(), Placement.ToString(), Source.ToString(), Destination.ToString()}, TEXT("\n"));
+		}
+		FString Filename() const
+		{
+			const FString Text = Payload();
+			const FTCHARToUTF8 Data(*Text);
+			return Directory() / (FMD5::HashBytes(reinterpret_cast<const uint8*>(Data.Get()), Data.Length()) + TEXT(".pending"));
+		}
+		void Stage() const
+		{
+			IFileManager& Files = IFileManager::Get();
+			const FString File = Filename();
+			if (Files.FileExists(*File)) return;
+			const FString Temp = File + TEXT(".tmp");
+			if (!Files.MakeDirectory(*Directory(), true)
+				|| !FFileHelper::SaveStringToFile(Payload(), *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)
+				|| !Files.Move(*File, *Temp))
+				UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("Cannot stage '%s' -> '%s'. Retry publication before closing the editor."),
+					*Source.ToString(), *Destination.ToString());
+		}
+		bool Read(const FString& File)
+		{
+			TArray<FString> Fields;
+			if (!FFileHelper::LoadFileToStringArray(Fields, *File) || Fields.Num() != 4 ||
+				!FGuid::Parse(Fields[1], Placement) || !Placement.IsValid()) return false;
+			Graph = FSoftObjectPath(Fields[0]);
+			Source = FName(*Fields[2]);
+			Destination = FName(*Fields[3]);
+			return Graph.IsAsset() && !Source.IsNone() && !Destination.IsNone() && Source != Destination && Filename() == File;
+		}
+	};
+}
+
+void FSimpleQuestEditor::BeforeAssetSave(UObject* Asset, FObjectPreSaveContext Context)
+{
+	FSimpleQuestEditorUtilities::PreserveTagReferenceRevision(Asset, Context);
+	auto* Graph = Cast<UQuestlineGraph>(Asset);
+	if (!IsInGameThread() || !Graph || !Graph->IsAsset() || !Context.IsUpdatingLoadedPath() || Context.IsProceduralSave()
+		|| (Context.GetSaveFlags() & SAVE_FromAutosave) != 0) return;
+	FString Package;
+	if (!FPackageName::TryConvertFilenameToLongPackageName(Context.GetTargetFilename(), Package)
+		|| Package != Graph->GetPackage()->GetName()) return;
+
+	TMap<FName, FName> Names = UnsavedTagRenames.FindRef(Graph);
+	for (const auto& [Source, Pending] : PendingRedirectWrites)
+		if (Pending.Graph.Get() == Graph && Pending.IsCurrent(Source)) Names.Add(Source, Pending.Destination);
+	for (const auto& [Old, New] : Names)
+	{
+		const UQuestNodeBase* Node = Graph->GetCompiledNodes().FindRef(New);
+		if (Node && Node->GetQuestGuid().IsValid() && !Graph->GetCompiledNodes().Contains(Old))
+			FPendingRedirectReceipt{FSoftObjectPath(Graph), Node->GetQuestGuid(), Old, New}.Stage();
+	}
+}
+
+bool FSimpleQuestEditor::RecoverSavedRenames(float)
+{
+	if (bBatchActive || FAssetRegistryModule::GetRegistry().IsLoadingAssets()) return true;
+	RenameRecoveryTicker.Reset();
+	TArray<FString> Files;
+	const FString Directory = FPendingRedirectReceipt::Directory();
+	IFileManager::Get().FindFiles(Files, *(Directory / TEXT("*.pending")), true, false);
+	bool bRetry = false;
+	for (const auto& Leaf : Files)
+	{
+		const FString File = Directory / Leaf;
+		FPendingRedirectReceipt Receipt;
+		if (!Receipt.Read(File))
+		{
+			UE_LOG(LogSimpleQuestCompiler, Warning, TEXT("Invalid pending redirect receipt: %s"), *File);
+			continue;
+		}
+		const FAssetData Asset = FAssetRegistryModule::GetRegistry().GetAssetByObjectPath(Receipt.Graph);
+		if (!Asset.IsValid() || !Asset.IsInstanceOf(UQuestlineGraph::StaticClass())) continue;
+		auto* Graph = Cast<UQuestlineGraph>(Asset.GetAsset());
+		if (!Graph || Graph->GetPackage()->IsDirty()) continue;
+		const FPendingTagRename Candidate{Graph, Receipt.Placement, Receipt.Destination, nullptr};
+		if (!Candidate.IsCurrent(Receipt.Source))
+		{
+			// The package was never saved or has since been reverted/replaced.
+			IFileManager::Get().Delete(*File);
+			continue;
+		}
+		if (PendingRedirectWrites.Contains(Receipt.Source)) continue;
+		QueueTagRenames(*Graph, {{Receipt.Source, Receipt.Destination}}, false);
+		bRetry = true;
+	}
+	if (bRetry)
+	{
+		BeginCompileBatch();
+		EndCompileBatch();
+	}
+	return false;
+}
+
 void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* Package, FObjectPostSaveContext Context)
 {
 	if (!Context.SaveSucceeded() || !Context.IsUpdatingLoadedPath()
@@ -1141,7 +1256,15 @@ void FSimpleQuestEditor::PublishTagRenames(const TMap<FName, FName>& Renames,
 {
 	int32 Added = 0;
 	if (Renames.IsEmpty() || !FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(Renames, Added, Transaction)) return;
-	for (const auto& [Old, New] : Renames) PendingRedirectWrites.Remove(Old);
+	for (const auto& [Old, New] : Renames)
+	{
+		FPendingTagRename Published;
+		if (PendingRedirectWrites.RemoveAndCopyValue(Old, Published) && Published.Graph.IsValid())
+		{
+			const FPendingRedirectReceipt Receipt{FSoftObjectPath(Published.Graph.Get()), Published.PlacementGuid, Old, New};
+			IFileManager::Get().Delete(*Receipt.Filename());
+		}
+	}
 	const int32 UpdatedActors = FSimpleQuestEditorUtilities::ApplyPublishedTagRenames(Renames, Transaction, bLate);
 	FNotificationInfo Info(FText::Format(NSLOCTEXT("SimpleQuestEditor", "SavedTagRenames",
 		"{0} tag(s) renamed. {1} actor(s) updated in loaded levels."), Renames.Num(), UpdatedActors));

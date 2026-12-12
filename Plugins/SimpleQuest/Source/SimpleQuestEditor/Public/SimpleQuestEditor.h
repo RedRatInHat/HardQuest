@@ -126,6 +126,9 @@ private:
 	void FlushTagRenames();
 	void OnQuestUndoRedo();
 	FTSTicker::FDelegateHandle SavedCompilationTicker;
+	FTSTicker::FDelegateHandle RenameRecoveryTicker;
+	void BeforeAssetSave(UObject* Asset, class FObjectPreSaveContext Context);
+	bool RecoverSavedRenames(float);
 	FDelegateHandle TagReferencePreSaveHandle;
 	FDelegateHandle TagReferenceAssetLoadedHandle;
 	TArray<FName> UndoRedoTagNames;
