@@ -3727,6 +3727,23 @@ void UQuestManagerSubsystem::PublishQuestEndedEvent(const UQuestNodeBase* Node, 
     }
 }
 
+TArray<TPair<FGameplayTag, FQuestRunToken>>
+UQuestManagerSubsystem::CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags) const
+{
+    // Aliases of one runtime instance are one target. Separate placements keep independent run tokens.
+    TSet<UQuestNodeBase*> SeenInstances;
+    TArray<TPair<FGameplayTag, FQuestRunToken>> Targets;
+    for (FGameplayTag Tag : CanonicalTags)
+    {
+        if (!Tag.IsValid()) continue;
+        UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(Tag.GetTagName());
+        if (!Instance || SeenInstances.Contains(Instance)) continue;
+        SeenInstances.Add(Instance);
+        Targets.Emplace(Tag, CaptureRun(GetRunRoot(*Instance)));
+    }
+    return Targets;
+}
+
 void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQuestGivenEvent& Event)
 {
     const FGameplayTag QuestTag = Event.GetQuestTag();
@@ -3790,21 +3807,12 @@ void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQ
         Event.Params.CustomData.IsValid() ? TEXT("populated") : TEXT("empty"),
         Event.Params.Instigator.IsValid() ? *Event.Params.Instigator->GetName() : TEXT("null"));
 
-    // Deduplication by Instance pointer - same rationale as HandleActivationRequest's loop. ResolveCanonicalTags returns
-    // multiple entries when input is an alias; for multi-alias-of-single-Instance scenarios all entries resolve
-    // to the same pointer and the per-canonical work would be redundantly applied to the same Instance. State
-    // writes (ClearQuestPendingGiver) already fan out across perspectives via RemoveStateFactAcrossPerspectives;
-    // the attribution block already iterates Instance.GetAssetScopedAliasTags so all perspectives are covered in
-    // one iteration. Deduplication keeps multi-PLACEMENT iterations distinct since their pointers genuinely differ.
-    TSet<UQuestNodeBase*> SeenInstances;
-    for (const FGameplayTag& CanonicalTag : CanonicalTags)
+    const auto Targets = CaptureActivationTargets(CanonicalTags);
+    for (const auto& [CanonicalTag, Run] : Targets)
     {
-        if (!CanonicalTag.IsValid()) continue;
-
-        UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName());
-        if (!Instance) continue;  // Skip canonicals with no loaded instance - avoids ActivateNodeByTag's noisy warning.
-        if (SeenInstances.Contains(Instance)) continue;
-        SeenInstances.Add(Instance);
+        if (!IsCurrentRun(Run)) continue;
+        const UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName());
+        if (!Instance) continue;
 
         if (Event.Params.Instigator.IsValid())
         {
@@ -3831,6 +3839,7 @@ void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQ
         }
 
         ClearQuestPendingGiver(CanonicalTag);
+        if (!IsCurrentRun(Run)) continue;
         ClearEnablementWatch(CanonicalTag);
 
         FQuestObjectiveRuntimeContext Context;
@@ -3857,25 +3866,7 @@ void UQuestManagerSubsystem::HandleActivationRequest(FGameplayTag Channel, const
         CanonicalTags.Num(),
         Event.Params.CustomData.IsValid() ? TEXT("populated") : TEXT("empty"));
 
-    // Deduplication by Instance pointer. ResolveCanonicalTags returns multiple entries when the input tag is registered
-    // as an alias (input + every canonical the alias represents). For multi-PLACEMENT scenarios (standalone +
-    // LinkedQuestline inlined contextual placements) these resolve to distinct Instances and each iteration
-    // dispatches a real, distinct activation. For multi-alias-of-single-Instance scenarios the entries all
-    // resolve to the same pointer; without deduplication, ActivateNodeByTag is called once per redundant alias, hitting
-    // the diamond / Block guards on subsequent iterations and producing duplicate FQuestActivationFailedEvent
-    // publishes - one per over-iteration. Deduplication by pointer collapses those into a single dispatch.
-    TSet<UQuestNodeBase*> SeenInstances;
-    TArray<TPair<FGameplayTag, FQuestRunToken>> Targets;
-    for (const FGameplayTag& CanonicalTag : CanonicalTags)
-    {
-        if (!CanonicalTag.IsValid()) continue;
-
-        UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName());
-        if (!Instance) continue;
-        if (SeenInstances.Contains(Instance)) continue;
-        SeenInstances.Add(Instance);
-        Targets.Emplace(CanonicalTag, CaptureRun(GetRunRoot(*Instance)));
-    }
+    const auto Targets = CaptureActivationTargets(CanonicalTags);
     for (const auto& [Target, Run] : Targets)
     {
         if (!IsCurrentRun(Run)) continue;

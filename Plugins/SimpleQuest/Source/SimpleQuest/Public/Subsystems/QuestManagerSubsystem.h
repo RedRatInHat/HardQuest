@@ -580,6 +580,7 @@ private:
 	UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
 	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
 	FQuestRunToken CaptureRun(UQuestlineGraph* Root) const;
+	TArray<TPair<FGameplayTag, FQuestRunToken>> CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags) const;
 	bool IsCurrentRun(const FQuestRunToken& Token) const;
 	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
 

@@ -6,6 +6,7 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "BlueprintFunctionLibs/SimpleQuestBlueprintLibrary.h"
+#include "Components/QuestGiverComponent.h"
 #include "Components/QuestRewardRecipientComponent.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraphNode_Comment.h"
@@ -2795,6 +2796,95 @@ bool FQuestAliasedActivationsKeepTheirSession::RunTest(const FString& Scenario)
 	return TestTrue(TEXT("End of one root leaves delivery to the other accepted placement intact"),
 		ListenerA->Starts == 1 && ListenerB->Starts == 1 && State->GetEntryCount(TagA) + State->GetEntryCount(TagB) >= ExpectedLive
 		&& int32(IsExactObjectiveActive(TagA)) + int32(IsExactObjectiveActive(TagB)) == ExpectedLive);
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestGiveKeepsItsSession, "SimpleQuest.Runtime.GiveKeepsItsSession",
+	QuestCompilePublicationTests::Flags)
+void FQuestGiveKeepsItsSession::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("Ordinary"), TEXT("ResetFromPendingRemoval"), TEXT("ResetBetweenPlacements"), TEXT("EndFirstPlacement")};
+}
+
+bool FQuestGiveKeepsItsSession::RunTest(const FString& Scenario)
+{
+	using namespace QuestCompilePublicationTests;
+	const bool bTwoPlacements = Scenario == TEXT("ResetBetweenPlacements") || Scenario == TEXT("EndFirstPlacement");
+	const bool bReset = Scenario.StartsWith(TEXT("Reset"));
+	QuestTestFixtures::FCompileFixture Child(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture A(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture B(*(TEXT("/Temp/") + UniqueName()));
+	Child.Graph->SetQuestlineID(UniqueName());
+	FQuestlineGraphCompiler Compiler;
+	if (!StartFirst(*Child.Graph) || !Compiler.Compile(Child.Graph)) return false;
+	const FGameplayTag Offered = StepTag(*Child.Graph, TEXT("First"));
+	TArray<TPair<UQuestlineGraph*, FGameplayTag>> Placements;
+	if (bTwoPlacements)
+	{
+		for (UQuestlineGraph* Parent : {A.Graph, B.Graph})
+		{
+			Parent->SetQuestlineID(UniqueName());
+			auto& Root = *Parent->QuestlineEdGraph;
+			auto* Placement = AddNode<UQuestlineNode_LinkedQuestline>(Root);
+			Placement->NodeLabel = INVTEXT("Placement");
+			Placement->LinkedGraph = Child.Graph;
+			if (!Wire(EntryOf(Root), TEXT("Entered"), Placement, TEXT("Activate")) || !Compiler.Compile(Parent)) return false;
+			Placements.Emplace(Parent, StepTag(*Parent, TEXT("Placement.First")));
+		}
+	}
+	else Placements.Emplace(Child.Graph, Offered);
+
+	const FQuestWorld Game;
+	if (!Game.World) return false;
+	AActor* Owner = Game.World->SpawnActor<AActor>();
+	if (!Owner) return false;
+	auto* Giver = NewObject<UQuestGiverComponent>(Owner);
+	Giver->AddTagsToGive(FGameplayTagContainer(Offered));
+	Owner->AddInstanceComponent(Giver);
+	Giver->RegisterComponent();
+	if (!Giver->HasBeenInitialized()) static_cast<UActorComponent*>(Giver)->InitializeComponent();
+
+	auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
+	const auto* WorldState = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+	const auto* QuestState = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	UQuestlineGraph* First = nullptr;
+	TArray<TStrongObjectPtr<UQuestEditingStartObserver>> Listeners;
+	for (const auto& [Graph, Tag] : Placements)
+	{
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Graph);
+		const auto Pending = FQuestTagComposer::ResolveStateFactTag(Tag, EQuestStateLeaf::PendingGiver);
+		if (!TestTrue(TEXT("A registered giver leaves this exact placement waiting"), WorldState->HasFact(Pending))) return false;
+		auto& Listener = Listeners.Emplace_GetRef(NewObject<UQuestEditingStartObserver>());
+		Listener->FirstStart = [&, Graph]
+		{
+			if (First) return;
+			First = Graph;
+			if (bReset) USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+			else if (bTwoPlacements) USimpleQuestBlueprintLibrary::EndQuestlineRun(Game.World, Graph);
+		};
+		Signals->SubscribeMessage(Pending, Listener.Get(), &UQuestEditingStartObserver::ObserveFactRemoved,
+			FSignalRoutingDefaults::ExactOnly);
+	}
+	FQuestObjectiveActivationParams Params;
+	Params.Instigator = Owner;
+	USimpleQuestBlueprintLibrary::GiveQuest(Game.World, Offered, Params);
+	TestNotNull(TEXT("The public give triggered a canonical PendingGiver removal"), First);
+	FSimpleQuestSaveSnapshot Snapshot;
+	if (!TestEqual(TEXT("The world can be captured after the accepted request returns"),
+		USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Snapshot), EQuestSnapshotCaptureResult::Captured)) return false;
+	for (const auto& [Graph, Tag] : Placements)
+	{
+		const bool bExpected = !bReset && (!bTwoPlacements || Graph != First);
+		const UQuestObjective* Objective = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Game.World, Tag);
+		TestEqual(TEXT("Only an accepted current placement owns an objective"), Objective && Objective->GetOwningStepTag() == Tag, bExpected);
+		TestEqual(TEXT("No superseded request writes a new Entry"), QuestState->GetEntryCount(Tag), bExpected ? 1 : 0);
+		for (const EQuestStateLeaf Leaf : {EQuestStateLeaf::PendingGiver, EQuestStateLeaf::Live, EQuestStateLeaf::Started})
+		{
+			const int32 Expected = bExpected && Leaf != EQuestStateLeaf::PendingGiver ? 1 : 0;
+			const FGameplayTag Fact = FQuestTagComposer::ResolveStateFactTag(Tag, Leaf);
+			TestEqual(TEXT("The captured placement contains exactly the accepted lifecycle facts"), Snapshot.WorldFacts.FindRef(Fact), Expected);
+		}
+	}
+	return !HasAnyErrors();
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestCrossAssetFactFollowsRename, "SimpleQuest.Runtime.CrossAssetFactFollowsRename",
