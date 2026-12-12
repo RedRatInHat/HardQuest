@@ -317,6 +317,10 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 				{
 					TargetCategory = TEXT("QuestPrerequisite");
 				}
+				// An existing default-role wire resolves the legacy selector even if another role is also wired.
+				Result.Type = QuestEdgeType(*Pin, TargetCategory);
+				if (LiveById.Contains(Id(Result))) return Result;
+
 				// A legacy selector must not retarget an existing connection whose input differs from its default.
 				for (const FName Alternative : { FName(TEXT("QuestActivation")), FName(TEXT("QuestDeactivate")), FName(TEXT("QuestPrerequisite")) })
 				{
