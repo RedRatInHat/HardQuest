@@ -3957,8 +3957,11 @@ void UQuestManagerSubsystem::HandleClearBlockRequest(FGameplayTag Channel, const
         return;
     }
 
+    const UQuestNodeBase* Node = LoadedNodeInstances.FindRef(QuestTag.GetTagName());
+    const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : LiveGraphsByIdentity.FindRef(QuestTag).Get());
     const TGuardValue<bool> Updating(bAdvancingQuestState, true);
     RemoveStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Blocked);
+    if (!IsCurrentRun(Run)) return;
     // Deactivated intentionally not cleared: the target's Activate input clears it on re-entry.
 
     // Multi-channel publish - mirrors HandleBlockRequest's OnAllTagsForRequest path so subscribers on any

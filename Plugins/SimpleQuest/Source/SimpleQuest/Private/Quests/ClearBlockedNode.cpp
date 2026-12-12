@@ -23,6 +23,7 @@ void UClearBlockedNode::ActivateInternal(FGameplayTag InContextualTag)
 			{
 				for (const FGameplayTag& Tag : TargetQuestTags)
 				{
+					if (!IsActivationCurrent()) return;
 					Signals->PublishMessage(Tag_Channel_QuestClearBlockRequest,
 						FQuestClearBlockRequestEvent(Tag, EDeactivationSource::Internal));
 

@@ -10,6 +10,7 @@
 #include "EdGraph/EdGraph.h"
 #include "EdGraphNode_Comment.h"
 #include "Events/QuestActivationGroupTriggeredEvent.h"
+#include "Events/QuestUnblockedEvent.h"
 #include "Editor.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
@@ -2682,6 +2683,52 @@ bool FQuestResetDuringBlock::RunTest(const FString& Scenario)
 		&& Facts->GetFactValue(FQuestTagComposer::ResolveStateFactTag(Work, EQuestStateLeaf::Live)) == 1
 		&& !Facts->HasFact(FQuestTagComposer::ResolveStateFactTag(Work, EQuestStateLeaf::Blocked))
 		&& !Facts->HasFact(FQuestTagComposer::ResolveStateFactTag(Work, EQuestStateLeaf::Deactivated)));
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestUnblockKeepsItsSession, "SimpleQuest.Runtime.UnblockKeepsItsSession",
+	QuestCompilePublicationTests::Flags)
+bool FQuestUnblockKeepsItsSession::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	for (const bool bReset : {false, true})
+	{
+		QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + UniqueName()));
+		Fixture.Graph->SetQuestlineID(UniqueName());
+		FQuestlineGraphCompiler Compiler;
+		if (!StartFirst(*Fixture.Graph) || !Compiler.Compile(Fixture.Graph)) return false;
+		const FQuestWorld Game;
+		if (!Game.World) return false;
+		const FGameplayTag Work = StepTag(*Fixture.Graph, TEXT("First"));
+		const FGameplayTag Blocked = FQuestTagComposer::ResolveStateFactTag(Work, EQuestStateLeaf::Blocked);
+		const auto* Facts = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+		auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Fixture.Graph);
+		USimpleQuestBlueprintLibrary::SetQuestBlocked(Game.World, Work);
+		if (!TestTrue(TEXT("The original step is blocked"), Facts->HasFact(Blocked))) return false;
+
+		bool bRemoved = false;
+		bool bUnblocked = false;
+		TStrongObjectPtr<UQuestEditingStartObserver> Removal(NewObject<UQuestEditingStartObserver>());
+		TStrongObjectPtr<UQuestEditingStartObserver> Notice(NewObject<UQuestEditingStartObserver>());
+		Removal->FirstStart = [&]
+		{
+			bRemoved = true;
+			if (!bReset) return;
+			USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+			USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Fixture.Graph);
+			USimpleQuestBlueprintLibrary::SetQuestBlocked(Game.World, Work);
+		};
+		Notice->FirstStart = [&] { bUnblocked = true; };
+		Signals->SubscribeMessage(Blocked, Removal.Get(), &UQuestEditingStartObserver::ObserveFactRemoved,
+			FSignalRoutingDefaults::ExactOnly);
+		Signals->SubscribeMessage(Work, Notice.Get(), &UQuestEditingStartObserver::ObserveUnblocked,
+			FSignalRoutingDefaults::ExactOnly);
+		USimpleQuestBlueprintLibrary::ClearQuestBlocked(Game.World, Work);
+		TestTrue(TEXT("The canonical Blocked removal ran the synchronous listener"), bRemoved);
+		TestEqual(TEXT("The current fact represents the current run"), Facts->HasFact(Blocked), bReset);
+		TestEqual(TEXT("Unblocked is emitted only for the run that owns the request"), bUnblocked, !bReset);
+	}
+	return !HasAnyErrors();
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestAliasedActivationsKeepTheirSession, "SimpleQuest.Runtime.AliasedActivationsKeepTheirSession",

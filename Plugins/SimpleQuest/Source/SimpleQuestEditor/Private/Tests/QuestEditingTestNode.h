@@ -12,6 +12,7 @@
 
 struct FWorldStateFactAddedEvent;
 struct FWorldStateFactRemovedEvent;
+struct FQuestUnblockedEvent;
 
 /** Extension node with no editor/menu registration. Its identity must stay unique across a cut. */
 UCLASS(Transient, NotBlueprintable, Hidden, HideDropdown)
@@ -74,6 +75,11 @@ public:
 	}
 
 	void ObserveBlocked(FGameplayTag, const FQuestBlockedEvent&)
+	{
+		RunOnce();
+	}
+
+	void ObserveUnblocked(FGameplayTag, const FQuestUnblockedEvent&)
 	{
 		RunOnce();
 	}
