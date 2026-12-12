@@ -1552,7 +1552,20 @@ struct FEntryGraph
 			Inner->GetSchema()->TryCreateConnection(OriginalPin, TargetInput));
 	}
 
-	bool Activation()
+	UQuestlineNode_Step* AddCountingStep(const TCHAR* Label) const
+	{
+		auto* Step = AddNode<UQuestlineNode_Step>(*Inner);
+		Step->NodeLabel = FText::FromString(Label);
+		Step->ObjectiveClass = UCountingQuestObjective::StaticClass();
+		return Step;
+	}
+};
+
+struct FActivationScenario : FEntryGraph
+{
+	using FEntryGraph::FEntryGraph;
+
+	bool Check()
 	{
 		const bool bGive = Mode == ECase::GiveStartsWithFreshContext;
 		if (Mode == ECase::StepCancelledInStarted)
@@ -1632,9 +1645,7 @@ struct FEntryGraph
 				return Signal.SourceNodeGuid == First->QuestGuid && !Signal.Outcome.IsValid();
 			});
 			const auto* Qualified = Wildcard ? Entry->FindActiveOutcomePin(*Wildcard) : nullptr;
-			auto* Ordinary = AddNode<UQuestlineNode_Step>(*Inner);
-			Ordinary->NodeLabel = FText::FromString(TEXT("Ordinary"));
-			Ordinary->ObjectiveClass = UCountingQuestObjective::StaticClass();
+			auto* Ordinary = AddCountingStep(TEXT("Ordinary"));
 			if (!Qualified || !Wire(Entry, Qualified->PinName, Target) || !Wire(Entry, TEXT("Entered"), Ordinary)) return false;
 			FQuestlineGraphCompiler Compiler;
 			if (!Verify.TestTrue(TEXT("Compile both the lifecycle and qualified outcome wires"), Compiler.Compile(Fixture.Graph))) return false;
@@ -1657,9 +1668,7 @@ struct FEntryGraph
 			FirstSignal->Outcome = FGameplayTag();
 			Entry->RefreshOutcomePins();
 			auto* FirstPin = PinFor(*First);
-			auto* OtherTarget = AddNode<UQuestlineNode_Step>(*Inner);
-			OtherTarget->NodeLabel = FText::FromString(TEXT("OtherTarget"));
-			OtherTarget->ObjectiveClass = UCountingQuestObjective::StaticClass();
+			auto* OtherTarget = AddCountingStep(TEXT("OtherTarget"));
 			if (!Verify.TestTrue(TEXT("Give both sources their own entry targets"),
 				FirstPin && Wire(Entry, FirstPin->PinName, Target) && PinFor(*Second) && Wire(Entry, PinFor(*Second)->PinName, OtherTarget))) return false;
 			FQuestlineGraphCompiler Compiler;
@@ -1795,19 +1804,30 @@ struct FEntryGraph
 					&& Observer->Progress.OriginatingEventID == OriginalProgress.OriginatingEventID);
 		});
 	}
+};
+
+struct FDeferredEntry : FEntryGraph
+{
+	using FEntryGraph::FEntryGraph;
+	const bool bSaveDeferredCompletion = Mode == ECase::DeferredCompletionSave || Mode == ECase::DeferredCompletionAfterRename || Mode == ECase::DeferredCompletionAfterRenameInQuestlinePath || Mode == ECase::DeferredCompletionAfterFinalProgress;
+	const bool bSaveFromFinalProgress = Mode == ECase::DeferredCompletionAfterFinalProgress;
+	const bool bCaptureHold = Mode == ECase::CaptureReplaysHeldEntryOnce;
+	const bool bStaleDelivery = Mode == ECase::DeferredOwnerRemovedDuringPublish || Mode == ECase::DeferredOwnerCancelledDuringPublish;
+	const bool bCaptureAddsHold = Mode == ECase::CaptureWhileStartedAddsHold;
+	const bool bCancelled = Mode == ECase::CancelledEntry;
+
+	static bool Transfer(FArchive& Stream, FSimpleQuestSaveSnapshot& Snapshot)
+	{
+		FObjectAndNameAsStringProxyArchive Archive(Stream, false);
+		Archive.ArIsSaveGame = true;
+		FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Archive, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
+		return !Archive.IsError();
+	}
 
 	bool PrepareDeferred()
 	{
 		if (!Connect()) return false;
-		const bool bSaveDeferredCompletion = Mode == ECase::DeferredCompletionSave || Mode == ECase::DeferredCompletionAfterRename || Mode == ECase::DeferredCompletionAfterRenameInQuestlinePath || Mode == ECase::DeferredCompletionAfterFinalProgress;
-		const bool bSaveFromFinalProgress = Mode == ECase::DeferredCompletionAfterFinalProgress;
-		const bool bCaptureHold = Mode == ECase::CaptureReplaysHeldEntryOnce;
-		const bool bStaleDelivery = Mode == ECase::DeferredOwnerRemovedDuringPublish || Mode == ECase::DeferredOwnerCancelledDuringPublish;
-		const bool bCaptureAddsHold = Mode == ECase::CaptureWhileStartedAddsHold;
-		const bool bCancelled = Mode == ECase::CancelledEntry;
-		auto* OtherTarget = AddNode<UQuestlineNode_Step>(*Inner);
-		OtherTarget->NodeLabel = FText::FromString(TEXT("OtherTarget"));
-		OtherTarget->ObjectiveClass = UCountingQuestObjective::StaticClass();
+		auto* OtherTarget = AddCountingStep(TEXT("OtherTarget"));
 		if (!Wire(Entry, PinFor(*Second)->PinName, OtherTarget)) return false;
 		if (bSaveDeferredCompletion)
 		{
@@ -1845,7 +1865,94 @@ struct FEntryGraph
 		return true;
 	}
 
-	bool ImportedRoots()
+	bool CompileReceiver(FQuestlineGraphCompiler& Compiler)
+	{
+		return PrepareDeferred() && Verify.TestTrue(TEXT("Compile the deferred receiver"), Compiler.Compile(Fixture.Graph));
+	}
+
+	bool Release(FQuestlineGraphCompiler& Compiler, bool bEndDuringReplay)
+	{
+		FSimpleQuestSaveSnapshot DeferredCapture;
+		if (!WithEntryTestWorld(Verify, [&](UGameInstance& Instance, UWorld& World)
+		{
+			FCompileFixture Unrelated(*NewPackageName());
+			Unrelated.Graph->SetQuestlineID(UniqueID + TEXT("_Unrelated"));
+			FGameplayTag UnrelatedSource, UnrelatedTarget;
+			if (bEndDuringReplay)
+			{
+				TArray<UQuestlineNode_Step*> Steps;
+				auto* Graph = Unrelated.Graph->QuestlineEdGraph.Get();
+				Graph->GetNodesOfClass(Steps);
+				if (!Wire(EntryOf(Graph), TEXT("Entered"), Steps[0]) || !Wire(Steps[0], TEXT("Any Outcome"), Steps[1])
+					|| !Compiler.Compile(Unrelated.Graph)) return false;
+				const FString Prefix = Unrelated.Graph->GetCompiledIdentityTag().ToString() + TEXT(".");
+				UnrelatedSource = FGameplayTag::RequestGameplayTag(FName(Prefix + Steps[0]->NodeLabel.ToString()));
+				UnrelatedTarget = FGameplayTag::RequestGameplayTag(FName(Prefix + Steps[1]->NodeLabel.ToString()));
+				USimpleQuestBlueprintLibrary::StartQuestline(&World, Unrelated.Graph);
+			}
+			USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+			Instance.GetSubsystem<UWorldStateSubsystem>()->AddFact(Solved);
+			const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World,
+				FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Questline")), TEXT("Wait"));
+			const auto UnrelatedHold = bEndDuringReplay ? USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World,
+				Unrelated.Graph->GetIdentityTag(), TEXT("Unrelated")) : FQuestAdvancementHold{};
+			if (!Hold.IsValid() || !CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved)
+				|| !CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved)) return false;
+			if (bEndDuringReplay && !CompleteEntrySource(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedSource), Solved)) return false;
+			if (!Verify.TestTrue(TEXT("The targets are still held"), !ActiveStep(World, TEXT("Receiver.Target")) && !ActiveStep(World, TEXT("Receiver.OtherTarget")))) return false;
+			bool bObserverRan = false;
+			TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+			Observer->FirstStart = [&]
+			{
+				bObserverRan = true;
+				if (bEndDuringReplay)
+				{
+					USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
+					return;
+				}
+				FSimpleQuestSaveSnapshot Partial;
+				Verify.TestEqual(TEXT("Capture from Started waits for release to finish"),
+					USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World, Partial), EQuestSnapshotCaptureResult::Busy);
+				Instance.GetTimerManager().SetTimerForNextTick([&]
+				{
+					Verify.TestEqual(TEXT("The deferred capture succeeds"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World,
+						DeferredCapture), EQuestSnapshotCaptureResult::Captured);
+				});
+			};
+			Instance.GetSubsystem<USignalSubsystem>()->SubscribeMessage(TagOf(TEXT("Receiver.Target")), Observer.Get(),
+				&UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+			USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(&World, Hold);
+			if (!Verify.TestTrue(TEXT("A's Started observer ran during release"), bObserverRan)) return false;
+			if (bEndDuringReplay)
+			{
+				Verify.TestTrue(TEXT("Teardown cancels A and queued B"),
+					!ActiveStep(World, TEXT("Receiver.Target")) && !ActiveStep(World, TEXT("Receiver.OtherTarget")));
+				Verify.TestNull(TEXT("The unrelated route still honors its own hold"),
+					USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedTarget));
+				USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(&World, UnrelatedHold);
+				const auto* Record = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries().Find(UnrelatedTarget);
+				return Verify.TestTrue(TEXT("Releasing the unrelated hold starts its target exactly once"),
+					USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedTarget) && Record && Record->History.Num() == 1);
+			}
+			Instance.GetTimerManager().Tick(0.016f);
+			return Verify.TestTrue(TEXT("Both targets are active when the save is accepted"),
+				ActiveStep(World, TEXT("Receiver.Target")) && ActiveStep(World, TEXT("Receiver.OtherTarget")));
+		})) return false;
+		if (bEndDuringReplay) return true;
+		return WithEntryTestWorld(Verify, [&](UGameInstance&, UWorld& World)
+		{
+			USimpleQuestBlueprintLibrary::RestoreQuestState(&World, DeferredCapture);
+			return Verify.TestTrue(TEXT("The first accepted capture restores both arrivals"),
+				ActiveStep(World, TEXT("Receiver.Target")) && ActiveStep(World, TEXT("Receiver.OtherTarget")));
+		});
+	}
+};
+
+struct FImportedRootsScenario : FDeferredEntry
+{
+	using FDeferredEntry::FDeferredEntry;
+
+	bool Check()
 	{
 		if (!PrepareDeferred()) return false;
 		const bool bAmbiguousLegacy = Mode == ECase::ImportedRootsLegacyForward || Mode == ECase::ImportedRootsLegacyReverse || Mode == ECase::ImportedRootsLegacyAutomatic;
@@ -1949,20 +2056,16 @@ struct FEntryGraph
 				Snapshot.ActiveGraphs = {FSoftObjectPath(Imports[0]), FSoftObjectPath(Imports[1])};
 			}
 			FMemoryWriter Writer(Bytes);
-			FObjectAndNameAsStringProxyArchive Archive(Writer, false);
-			Archive.ArIsSaveGame = true;
-			FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Archive, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
-			return !Archive.IsError();
+			const bool bTransferred = Transfer(Writer, Snapshot);
+			return bTransferred;
 		})) return false;
 
 		return WithEntryTestWorld(Verify, [&](UGameInstance& Instance, UWorld& World)
 		{
 			FSimpleQuestSaveSnapshot Snapshot;
 			FMemoryReader Reader(Bytes);
-			FObjectAndNameAsStringProxyArchive Archive(Reader, false);
-			Archive.ArIsSaveGame = true;
-			FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Archive, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
-			if (Archive.IsError()) return false;
+			const bool bTransferred = Transfer(Reader, Snapshot);
+			if (!bTransferred) return false;
 			if (bAmbiguousLegacy)
 			{
 				Verify.AddExpectedMessagePlain(TEXT("names multiple questlines"), EAutomationExpectedMessageFlags::Contains, 2);
@@ -2006,12 +2109,16 @@ struct FEntryGraph
 			return bOrdered;
 		});
 	}
+};
 
-	bool Delivery()
+struct FDeliveryScenario : FDeferredEntry
+{
+	using FDeferredEntry::FDeferredEntry;
+
+	bool Check()
 	{
-		if (!PrepareDeferred()) return false;
 		FQuestlineGraphCompiler Compiler;
-		if (!Verify.TestTrue(TEXT("Compile the deferred receiver"), Compiler.Compile(Fixture.Graph))) return false;
+		if (!CompileReceiver(Compiler)) return false;
 		const FGameplayTag A = TagOf(TEXT("Receiver.Target"));
 		const FGameplayTag B = TagOf(TEXT("Receiver.OtherTarget"));
 		const bool bEndAtRootEntry = Mode == ECase::EndRunCancelsRootEntry;
@@ -2019,10 +2126,7 @@ struct FEntryGraph
 		const bool bEndAtFirstTarget = Mode == ECase::EndRunCancelsContainerEntryFromTarget;
 		const bool bCancelFromRefusal = Mode == ECase::RefusalCallbackCanCancel;
 		const bool bEndDuringReplay = Mode == ECase::EndRunCancelsReplayBatch;
-		const bool bStaleDelivery = Mode == ECase::DeferredOwnerRemovedDuringPublish || Mode == ECase::DeferredOwnerCancelledDuringPublish;
-		const bool bCaptureAddsHold = Mode == ECase::CaptureWhileStartedAddsHold;
 		const bool bReentry = Mode == ECase::ReentrantDeferredEntry;
-		const bool bCaptureHold = Mode == ECase::CaptureReplaysHeldEntryOnce;
 		if (bEndAtRootEntry || bEndAtContainerEntry)
 		{
 			return WithEntryTestWorld(Verify, [&](UGameInstance& Instance, UWorld& World)
@@ -2200,97 +2304,21 @@ struct FEntryGraph
 		}
 		return false;
 	}
+};
 
-	bool Release(FQuestlineGraphCompiler& Compiler, bool bEndDuringReplay)
-	{
-		FSimpleQuestSaveSnapshot DeferredCapture;
-		if (!WithEntryTestWorld(Verify, [&](UGameInstance& Instance, UWorld& World)
-		{
-			FCompileFixture Unrelated(*NewPackageName());
-			Unrelated.Graph->SetQuestlineID(UniqueID + TEXT("_Unrelated"));
-			FGameplayTag UnrelatedSource, UnrelatedTarget;
-			if (bEndDuringReplay)
-			{
-				TArray<UQuestlineNode_Step*> Steps;
-				auto* Graph = Unrelated.Graph->QuestlineEdGraph.Get();
-				Graph->GetNodesOfClass(Steps);
-				if (!Wire(EntryOf(Graph), TEXT("Entered"), Steps[0]) || !Wire(Steps[0], TEXT("Any Outcome"), Steps[1])
-					|| !Compiler.Compile(Unrelated.Graph)) return false;
-				const FString Prefix = Unrelated.Graph->GetCompiledIdentityTag().ToString() + TEXT(".");
-				UnrelatedSource = FGameplayTag::RequestGameplayTag(FName(Prefix + Steps[0]->NodeLabel.ToString()));
-				UnrelatedTarget = FGameplayTag::RequestGameplayTag(FName(Prefix + Steps[1]->NodeLabel.ToString()));
-				USimpleQuestBlueprintLibrary::StartQuestline(&World, Unrelated.Graph);
-			}
-			USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
-			Instance.GetSubsystem<UWorldStateSubsystem>()->AddFact(Solved);
-			const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World,
-				FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Questline")), TEXT("Wait"));
-			const auto UnrelatedHold = bEndDuringReplay ? USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World,
-				Unrelated.Graph->GetIdentityTag(), TEXT("Unrelated")) : FQuestAdvancementHold{};
-			if (!Hold.IsValid() || !CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved)
-				|| !CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved)) return false;
-			if (bEndDuringReplay && !CompleteEntrySource(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedSource), Solved)) return false;
-			if (!Verify.TestTrue(TEXT("The targets are still held"), !ActiveStep(World, TEXT("Receiver.Target")) && !ActiveStep(World, TEXT("Receiver.OtherTarget")))) return false;
-			bool bObserverRan = false;
-			TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
-			Observer->FirstStart = [&]
-			{
-				bObserverRan = true;
-				if (bEndDuringReplay)
-				{
-					USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
-					return;
-				}
-				FSimpleQuestSaveSnapshot Partial;
-				Verify.TestEqual(TEXT("Capture from Started waits for release to finish"),
-					USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World, Partial), EQuestSnapshotCaptureResult::Busy);
-				Instance.GetTimerManager().SetTimerForNextTick([&]
-				{
-					Verify.TestEqual(TEXT("The deferred capture succeeds"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World,
-						DeferredCapture), EQuestSnapshotCaptureResult::Captured);
-				});
-			};
-			Instance.GetSubsystem<USignalSubsystem>()->SubscribeMessage(TagOf(TEXT("Receiver.Target")), Observer.Get(),
-				&UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
-			USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(&World, Hold);
-			if (!Verify.TestTrue(TEXT("A's Started observer ran during release"), bObserverRan)) return false;
-			if (bEndDuringReplay)
-			{
-				Verify.TestTrue(TEXT("Teardown cancels A and queued B"),
-					!ActiveStep(World, TEXT("Receiver.Target")) && !ActiveStep(World, TEXT("Receiver.OtherTarget")));
-				Verify.TestNull(TEXT("The unrelated route still honors its own hold"),
-					USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedTarget));
-				USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(&World, UnrelatedHold);
-				const auto* Record = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries().Find(UnrelatedTarget);
-				return Verify.TestTrue(TEXT("Releasing the unrelated hold starts its target exactly once"),
-					USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedTarget) && Record && Record->History.Num() == 1);
-			}
-			Instance.GetTimerManager().Tick(0.016f);
-			return Verify.TestTrue(TEXT("Both targets are active when the save is accepted"),
-				ActiveStep(World, TEXT("Receiver.Target")) && ActiveStep(World, TEXT("Receiver.OtherTarget")));
-		})) return false;
-		if (bEndDuringReplay) return true;
-		return WithEntryTestWorld(Verify, [&](UGameInstance&, UWorld& World)
-		{
-			USimpleQuestBlueprintLibrary::RestoreQuestState(&World, DeferredCapture);
-			return Verify.TestTrue(TEXT("The first accepted capture restores both arrivals"),
-				ActiveStep(World, TEXT("Receiver.Target")) && ActiveStep(World, TEXT("Receiver.OtherTarget")));
-		});
-	}
+struct FCheckpointScenario : FDeferredEntry
+{
+	using FDeferredEntry::FDeferredEntry;
 
-	bool Checkpoint()
+	bool Check()
 	{
-		if (!PrepareDeferred()) return false;
 		FQuestlineGraphCompiler Compiler;
-		if (!Verify.TestTrue(TEXT("Compile the deferred receiver"), Compiler.Compile(Fixture.Graph))) return false;
+		if (!CompileReceiver(Compiler)) return false;
 		const FGameplayTag A = TagOf(TEXT("Receiver.Target"));
 		const FGameplayTag B = TagOf(TEXT("Receiver.OtherTarget"));
 		const bool bCaptureDuringBlock = Mode == ECase::CaptureWaitsForBlockAndDeactivate;
-		const bool bSaveDeferredCompletion = Mode == ECase::DeferredCompletionSave || Mode == ECase::DeferredCompletionAfterRename || Mode == ECase::DeferredCompletionAfterRenameInQuestlinePath || Mode == ECase::DeferredCompletionAfterFinalProgress;
 		const bool bRenameSavedCompletion = Mode == ECase::DeferredCompletionAfterRename || Mode == ECase::DeferredCompletionAfterRenameInQuestlinePath;
-		const bool bSaveFromFinalProgress = Mode == ECase::DeferredCompletionAfterFinalProgress;
 		const bool bCaptureDuringRestore = Mode == ECase::CaptureWaitsForRestore;
-		const bool bCancelled = Mode == ECase::CancelledEntry;
 		const bool bHeld = Mode == ECase::HeldEntryOrder;
 		const bool bLegacyDeferred = Mode == ECase::DeferredEntryLegacy;
 		if (bCaptureDuringBlock)
@@ -2356,11 +2384,9 @@ struct FEntryGraph
 				auto Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(&World);
 				Verify.TestEqual(TEXT("The snapshot contains the accepted completion"), Snapshot.DeferredCompletions.Num(), 1);
 				FMemoryWriter Writer(Bytes, true);
-				FObjectAndNameAsStringProxyArchive Save(Writer, false);
-				Save.ArIsSaveGame = true;
-				FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Save, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
+				const bool bTransferred = Transfer(Writer, Snapshot);
 				Instance.GetSubsystem<UWorldStateSubsystem>()->AddFact(Solved);
-				return Verify.TestFalse(TEXT("Write the accepted completion to bytes"), Save.IsError())
+				return Verify.TestFalse(TEXT("Write the accepted completion to bytes"), !bTransferred)
 					&& Verify.TestNotNull(TEXT("The prerequisite starts the successor in the original world"), ActiveStep(World, TEXT("Receiver.Target")));
 			})) return false;
 			TSet<FName> RedirectSources;
@@ -2375,10 +2401,8 @@ struct FEntryGraph
 			{
 				FSimpleQuestSaveSnapshot Snapshot;
 				FMemoryReader Reader(Bytes, true);
-				FObjectAndNameAsStringProxyArchive Load(Reader, false);
-				Load.ArIsSaveGame = true;
-				FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Load, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
-				if (!Verify.TestFalse(TEXT("Read the saved completion in a fresh world"), Load.IsError())) return false;
+				const bool bTransferred = Transfer(Reader, Snapshot);
+				if (!Verify.TestFalse(TEXT("Read the saved completion in a fresh world"), !bTransferred)) return false;
 				USimpleQuestBlueprintLibrary::RestoreQuestState(&World, Snapshot);
 				USimpleQuestBlueprintLibrary::RestoreQuestline(&World, Fixture.Graph);
 				Verify.TestNull(TEXT("Restore does not resurrect a completed objective"), ActiveStep(World,
@@ -2515,20 +2539,16 @@ struct FEntryGraph
 				Snapshot.DeferredEntryQueues.Reset();
 			}
 			FMemoryWriter Writer(Bytes);
-			FObjectAndNameAsStringProxyArchive Save(Writer, false);
-			Save.ArIsSaveGame = true;
-			FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Save, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
-			return Verify.TestFalse(TEXT("Write the snapshot to bytes"), Save.IsError());
+			const bool bTransferred = Transfer(Writer, Snapshot);
+			return Verify.TestFalse(TEXT("Write the snapshot to bytes"), !bTransferred);
 		});
 		if (!bCaptured) return false;
 		return WithEntryTestWorld(Verify, [&](UGameInstance& Instance, UWorld& World)
 		{
 			FSimpleQuestSaveSnapshot Snapshot;
 			FMemoryReader Reader(Bytes);
-			FObjectAndNameAsStringProxyArchive Load(Reader, false);
-			Load.ArIsSaveGame = true;
-			FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Load, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
-			if (!Verify.TestFalse(TEXT("Read the snapshot independently in the fresh world"), Load.IsError())) return false;
+			const bool bTransferred = Transfer(Reader, Snapshot);
+			if (!Verify.TestFalse(TEXT("Read the snapshot independently in the fresh world"), !bTransferred)) return false;
 			USimpleQuestBlueprintLibrary::RestoreQuestState(&World, Snapshot);
 			auto* Facts = Instance.GetSubsystem<UWorldStateSubsystem>();
 			auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
@@ -2546,8 +2566,13 @@ struct FEntryGraph
 				ArrivalB->History[0].EntrySequence < ArrivalA->History[0].EntrySequence);
 		});
 	}
+};
 
-	bool Editor()
+struct FEditorScenario : FEntryGraph
+{
+	using FEntryGraph::FEntryGraph;
+
+	bool Check()
 	{
 		const bool bApply = Mode == ECase::ApplyFree || Mode == ECase::ApplyWired || Mode == ECase::ApplyAmbiguousCreate;
 		const bool bAmbiguousCreate = Mode == ECase::ApplyAmbiguousCreate;
@@ -2559,9 +2584,7 @@ struct FEntryGraph
 		const bool bOutcomeToDeactivate = Mode == ECase::OutcomeToDeactivate;
 		if (bEntered)
 		{
-			auto* Ordinary = AddNode<UQuestlineNode_Step>(*Inner);
-			Ordinary->NodeLabel = FText::FromString(TEXT("Ordinary"));
-			Ordinary->ObjectiveClass = UCountingQuestObjective::StaticClass();
+			auto* Ordinary = AddCountingStep(TEXT("Ordinary"));
 			auto** Entered = Entry->Pins.FindByPredicate([](const UEdGraphPin* Pin)
 			{
 				return Pin && Pin->Direction == EGPD_Output && Pin->PinType.PinCategory == TEXT("QuestActivation")
@@ -2970,7 +2993,6 @@ struct FEntryGraph
 		CheckWire(true);
 		return SaveAndPlay(true);
 	}
-
 };
 
 void Register(TConstArrayView<FExample> Examples, TArray<FString>& Names, TArray<FString>& Commands)
@@ -2982,12 +3004,13 @@ void Register(TConstArrayView<FExample> Examples, TArray<FString>& Names, TArray
 	}
 }
 
-bool Run(FAutomationTestBase& Test, TConstArrayView<FExample> Examples, const FString& Label, bool (FEntryGraph::*Check)())
+template<typename TScenario>
+bool Run(FAutomationTestBase& Test, TConstArrayView<FExample> Examples, const FString& Label)
 {
 	const auto* Example = Examples.FindByPredicate([&](const FExample& Item) { return Label == Item.Label; });
 	if (!Test.TestNotNull(TEXT("The scenario has a registered setup"), Example)) return false;
-	FEntryGraph Graph(Test, *Example);
-	return Graph.Build() && (Graph.*Check)();
+	TScenario Scenario(Test, *Example);
+	return Scenario.Build() && Scenario.Check();
 }
 }
 
@@ -2998,7 +3021,7 @@ void FQuestEntryEditorContract::GetTests(TArray<FString>& Names, TArray<FString>
 }
 bool FQuestEntryEditorContract::RunTest(const FString& Label)
 {
-	return QuestEntryTests::Run(*this, QuestEntryTests::EditorCases, Label, &QuestEntryTests::FEntryGraph::Editor);
+	return QuestEntryTests::Run<QuestEntryTests::FEditorScenario>(*this, QuestEntryTests::EditorCases, Label);
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestEntryActivationContract, "SimpleQuest.Runtime.Entry.Activation", QuestGraphEditingTests::Flags)
@@ -3008,7 +3031,7 @@ void FQuestEntryActivationContract::GetTests(TArray<FString>& Names, TArray<FStr
 }
 bool FQuestEntryActivationContract::RunTest(const FString& Label)
 {
-	return QuestEntryTests::Run(*this, QuestEntryTests::ActivationCases, Label, &QuestEntryTests::FEntryGraph::Activation);
+	return QuestEntryTests::Run<QuestEntryTests::FActivationScenario>(*this, QuestEntryTests::ActivationCases, Label);
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestEntryDeliveryContract, "SimpleQuest.Runtime.Entry.Delivery", QuestGraphEditingTests::Flags)
@@ -3018,7 +3041,7 @@ void FQuestEntryDeliveryContract::GetTests(TArray<FString>& Names, TArray<FStrin
 }
 bool FQuestEntryDeliveryContract::RunTest(const FString& Label)
 {
-	return QuestEntryTests::Run(*this, QuestEntryTests::DeliveryCases, Label, &QuestEntryTests::FEntryGraph::Delivery);
+	return QuestEntryTests::Run<QuestEntryTests::FDeliveryScenario>(*this, QuestEntryTests::DeliveryCases, Label);
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestEntryCheckpointContract, "SimpleQuest.Save.Entry.Checkpoint", QuestGraphEditingTests::Flags)
@@ -3028,7 +3051,7 @@ void FQuestEntryCheckpointContract::GetTests(TArray<FString>& Names, TArray<FStr
 }
 bool FQuestEntryCheckpointContract::RunTest(const FString& Label)
 {
-	return QuestEntryTests::Run(*this, QuestEntryTests::CheckpointCases, Label, &QuestEntryTests::FEntryGraph::Checkpoint);
+	return QuestEntryTests::Run<QuestEntryTests::FCheckpointScenario>(*this, QuestEntryTests::CheckpointCases, Label);
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestEntryImportedRootsContract, "SimpleQuest.Save.Entry.ImportedRoots", QuestGraphEditingTests::Flags)
@@ -3038,7 +3061,7 @@ void FQuestEntryImportedRootsContract::GetTests(TArray<FString>& Names, TArray<F
 }
 bool FQuestEntryImportedRootsContract::RunTest(const FString& Label)
 {
-	return QuestEntryTests::Run(*this, QuestEntryTests::ImportedRootsCases, Label, &QuestEntryTests::FEntryGraph::ImportedRoots);
+	return QuestEntryTests::Run<QuestEntryTests::FImportedRootsScenario>(*this, QuestEntryTests::ImportedRootsCases, Label);
 }
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestRunStopsDuringFanOut, "SimpleQuest.GraphEditor.EndRunStopsFanOut", QuestGraphEditingTests::Flags)

@@ -86,6 +86,9 @@ public:
 		RunOnce();
 	}
 
+	int32 TriggerFeedback = 0;
+	void CountFeedback(FGameplayTag, const FInstancedStruct&) { ++TriggerFeedback; }
+
 	void ObserveEnded(FGameplayTag, const FQuestEndedEvent&)
 	{
 		RunOnce();

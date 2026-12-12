@@ -66,6 +66,9 @@
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
 #include "Subsystems/SignalSubsystem.h"
+#include "Events/QuestTriggerDeactivatedEvent.h"
+#include "Events/QuestTriggerResponseEvent.h"
+#include "Events/QuestProgressRefusedEvent.h"
 #include "Subsystems/WorldStateSubsystem.h"
 #include "Tests/QuestCompileRewardObserver.h"
 #include "Tests/QuestEditingTestNode.h"
@@ -2964,6 +2967,8 @@ bool FQuestRestoreObligationsTest::RunTest(const FString&)
 	const FScopedCVar<int32> ImmediateCompletion(TEXT("s.StreamableDelegateDelayFrames"), 0);
 	auto Mixed = Saved;
 	Mixed.ActiveGraphs.Add(Unavailable);
+	AddExpectedMessagePlain(TEXT("could not load graph '/Script/CoreUObject.Object'"), EAutomationExpectedMessageFlags::Contains, 1);
+	AddExpectedMessagePlain(TEXT("Could not restore questline '/Script/CoreUObject.Object'"), EAutomationExpectedMessageFlags::Contains, 1);
 	USimpleQuestBlueprintLibrary::ApplyQuestSnapshot(Game.World, Mixed);
 	USimpleQuestBlueprintLibrary::RestoreQuestline(Game.World, TSoftObjectPtr<UQuestlineGraph>(Unavailable));
 	FlushAsyncLoading();
@@ -2974,6 +2979,15 @@ bool FQuestRestoreObligationsTest::RunTest(const FString&)
 	TestEqual(TEXT("A successful batch cannot forgive the failed root"),
 		USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Partial), EQuestSnapshotCaptureResult::Unavailable);
 
+	USimpleQuestBlueprintLibrary::ApplyQuestSnapshot(Game.World, Mixed);
+	TestEqual(TEXT("An outstanding batch is busy"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Partial),
+		EQuestSnapshotCaptureResult::Busy);
+	USimpleQuestBlueprintLibrary::RestoreQuestGraphs(Game.World);
+	FlushAsyncLoading();
+	USimpleQuestBlueprintLibrary::RestoreQuestline(Game.World, Source.Graph);
+	TestEqual(TEXT("A successful manual retry cannot forgive another failed root"),
+		USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Partial), EQuestSnapshotCaptureResult::Unavailable);
+
 	// Remove the dependency after compilation, as on a machine without the objective's package.
 	auto* Published = Source.Graph->GetCompiledNodes().FindRef(Tag.GetTagName()).Get();
 	if (!TestNotNull(TEXT("The saved step is still in the graph"), Published)) return false;
@@ -2982,6 +2996,7 @@ bool FQuestRestoreObligationsTest::RunTest(const FString&)
 	auto& Objective = *Type->ContainerPtrToValuePtr<TSoftClassPtr<UQuestObjective>>(Published);
 	const auto ValidClass = Objective;
 	Objective.Reset();
+	AddExpectedMessagePlain(FString::Printf(TEXT("Cannot restore live objective '%s'"), *Tag.ToString()), EAutomationExpectedMessageFlags::Contains, 1);
 	USimpleQuestBlueprintLibrary::RestoreQuestState(Game.World, Saved);
 	TestFalse(TEXT("The missing class left the objective unavailable"), Game.IsActive(*Source.Graph, TEXT("First")));
 	TestEqual(TEXT("A missing live objective blocks capture"),
@@ -2991,6 +3006,78 @@ bool FQuestRestoreObligationsTest::RunTest(const FString&)
 	TestTrue(TEXT("A fresh restore recovers the objective"), Game.IsActive(*Source.Graph, TEXT("First")));
 	return TestEqual(TEXT("A fresh successful restore permits saving"),
 		USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Partial), EQuestSnapshotCaptureResult::Captured);
+}
+
+namespace QuestCompilePublicationTests
+{
+	static UQuestTriggerComponent* SpawnTrigger(UWorld& World, const FGameplayTagContainer& Watched)
+	{
+		auto* Owner = World.SpawnActor<AActor>();
+		auto* Trigger = NewObject<UQuestTriggerComponent>(Owner);
+		Trigger->AddTagsToTrigger(Watched);
+		Owner->AddInstanceComponent(Trigger);
+		Trigger->RegisterComponent();
+		if (!Trigger->HasBeenInitialized()) static_cast<UActorComponent*>(Trigger)->InitializeComponent();
+		if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
+		World.GetTimerManager().Tick(0.01f);
+		return Trigger;
+	}
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestTriggerSessionTest, "SimpleQuest.Runtime.Trigger.SessionBoundary",
+	QuestCompilePublicationTests::Flags)
+void FQuestTriggerSessionTest::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("Complete"), TEXT("ResetOnEnd"), TEXT("ResetOnTrigger")};
+}
+bool FQuestTriggerSessionTest::RunTest(const FString& Scenario)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Temp/") + UniqueName()));
+	Source.Graph->SetQuestlineID(UniqueName());
+	auto* First = StartFirst(*Source.Graph);
+	if (!First) return false;
+	First->ObjectiveClass = UQuestEditingObjectiveProbe::StaticClass();
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Source.Graph)) return false;
+	const FQuestWorld Game;
+	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Source.Graph);
+	const auto Tag = StepTag(*Source.Graph, TEXT("First"));
+	auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
+	const TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+	// Signal dispatch deduplicates by listener and handler. Observe each message independently.
+	const TStrongObjectPtr<UQuestEditingStartObserver> Deactivations(NewObject<UQuestEditingStartObserver>());
+	const auto Count = &UQuestEditingStartObserver::CountFeedback;
+	bool bReset = false;
+	const auto Reset = [&] { bReset = true; USimpleQuestBlueprintLibrary::ResetQuestState(Game.World); };
+	if (Scenario == TEXT("ResetOnTrigger"))
+	{
+		const auto Second = StepTag(*Source.Graph, TEXT("Second"));
+		USimpleQuestBlueprintLibrary::SetQuestBlocked(Game.World, Second, FQuestEventPayload{}, true);
+		Signals->SubscribeRawMessage<FQuestProgressRefusedEvent>(Second, Observer.Get(), Count);
+		auto* Probe = Cast<UQuestEditingObjectiveProbe>(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Game.World, Tag));
+		if (!Probe) return false;
+		FGameplayTagContainer Both(Tag);
+		Both.AddTag(Second);
+		auto* Trigger = SpawnTrigger(*Game.World, Both);
+		Trigger->SendTriggerEvent();
+		if (!TestEqual(TEXT("A control fire reports the second step's blocker"), Observer->TriggerFeedback, 1)) return false;
+		Observer->TriggerFeedback = 0;
+		Probe->OnTriggered = Reset;
+		Trigger->SendTriggerEvent();
+	}
+	else
+	{
+		Signals->SubscribeRawMessage<FQuestTriggerResponseEvent>(Tag, Observer.Get(), Count);
+		Signals->SubscribeRawMessage<FQuestTriggerDeactivatedEvent>(Tag, Deactivations.Get(), Count);
+		Signals->SubscribeMessage(Tag, Observer.Get(), &UQuestEditingStartObserver::ObserveEnded, FSignalRoutingDefaults::ExactOnly);
+		if (Scenario == TEXT("ResetOnEnd")) Observer->FirstStart = Reset;
+		if (!Complete(Game, *Source.Graph, TEXT("First"), FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")))) return false;
+	}
+	const bool bControl = Scenario == TEXT("Complete");
+	return TestEqual(TEXT("The callback actually replaced the session"), bReset, !bControl)
+		&& TestEqual(TEXT("Only the original session may receive follow-up feedback"), Observer->TriggerFeedback, bControl ? 1 : 0)
+		&& TestEqual(TEXT("Only the original session may receive deactivation"), Deactivations->TriggerFeedback, bControl ? 1 : 0);
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestTriggerPlacementTest, "SimpleQuest.Runtime.Trigger.PlacementIdentity",
@@ -3025,17 +3112,10 @@ bool FQuestTriggerPlacementTest::RunTest(const FString&)
 	};
 	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Left.Graph);
 	if (!TestNotNull(TEXT("The first placement is live"), Probe(Left.Graph))) return false;
-	auto* Owner = Game.World->SpawnActor<AActor>();
-	auto* Trigger = NewObject<UQuestTriggerComponent>(Owner);
 	FGameplayTagContainer Watched;
 	Watched.AddTag(Alias);
 	Watched.AddTag(Local);
-	Trigger->AddTagsToTrigger(Watched);
-	Owner->AddInstanceComponent(Trigger);
-	Trigger->RegisterComponent();
-	if (!Trigger->HasBeenInitialized()) static_cast<UActorComponent*>(Trigger)->InitializeComponent();
-	if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
-	Game.World->GetTimerManager().Tick(0.01f);
+	auto* Trigger = SpawnTrigger(*Game.World, Watched);
 	Trigger->SendTriggerEvent();
 	TestEqual(TEXT("Two names of one step count once"), Probe(Left.Graph)->Triggers, 1);
 	Trigger->RemoveTagsFromTrigger(FGameplayTagContainer(Local));
@@ -3076,14 +3156,7 @@ bool FQuestStepReactivationTest::RunTest(const FString&)
 	TestTrue(TEXT("The replacement stays live"), State->HasFact(Live));
 	TestFalse(TEXT("The old activation cannot deactivate its replacement"),
 		State->HasFact(FQuestTagComposer::ResolveStateFactTag(Tag, EQuestStateLeaf::Deactivated)));
-	auto* Owner = Game.World->SpawnActor<AActor>();
-	auto* Trigger = NewObject<UQuestTriggerComponent>(Owner);
-	Trigger->AddTagsToTrigger(FGameplayTagContainer(Tag));
-	Owner->AddInstanceComponent(Trigger);
-	Trigger->RegisterComponent();
-	if (!Trigger->HasBeenInitialized()) static_cast<UActorComponent*>(Trigger)->InitializeComponent();
-	if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
-	Game.World->GetTimerManager().Tick(0.01f);
+	auto* Trigger = SpawnTrigger(*Game.World, FGameplayTagContainer(Tag));
 	Trigger->SendTriggerEvent();
 	return TestEqual(TEXT("The replacement kept its trigger subscription"), After->Triggers, 1);
 }
@@ -3116,14 +3189,7 @@ bool FQuestTriggerOwnsTargets::RunTest(const FString&)
 		return Cast<UQuestEditingObjectiveProbe>(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(
 			Game.World, StepTag(*Graph, TEXT("First"))));
 	};
-	auto* Owner = Game.World->SpawnActor<AActor>();
-	auto* Trigger = NewObject<UQuestTriggerComponent>(Owner);
-	Trigger->AddTagsToTrigger(Targets);
-	Owner->AddInstanceComponent(Trigger);
-	Trigger->RegisterComponent();
-	if (!Trigger->HasBeenInitialized()) static_cast<UActorComponent*>(Trigger)->InitializeComponent();
-	if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
-	Game.World->GetTimerManager().Tick(0.01f);
+	auto* Trigger = SpawnTrigger(*Game.World, Targets);
 	auto* Before = Probe(Replaced.Graph);
 	if (!TestTrue(TEXT("All three recipients are live"), Probe(First.Graph) && Before && Probe(Last.Graph))) return false;
 	Probe(First.Graph)->OnTriggered = [&]
