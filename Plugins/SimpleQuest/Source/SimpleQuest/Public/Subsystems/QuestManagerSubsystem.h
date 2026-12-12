@@ -16,6 +16,7 @@
 #include "Quests/Types/QuestObjectiveRuntimeContext.h"
 #include "Quests/Types/QuestResolutionRecord.h"
 #include "Quests/Types/QuestRewardPreview.h"
+#include "Quests/Types/QuestRunToken.h"
 #include "Quests/Types/PrereqLeafSubscription.h"
 #include "Quests/Types/QuestAdvancementHold.h"
 #include "Quests/Types/SimpleQuestObjectiveSaveState.h"
@@ -154,6 +155,7 @@ class SIMPLEQUEST_API UQuestManagerSubsystem : public UGameInstanceSubsystem
 	friend class UQuestNodeBase;
 	friend class UQuestObjective;
 	friend class UActivationGroupSetterNode;
+	friend class UActivationGroupListenerNode;
 	
 protected:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
@@ -577,6 +579,8 @@ private:
 	FGuid GetNodeSaveKey(const UQuestNodeBase& Node) const;
 	UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
 	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
+	FQuestRunToken CaptureRun(UQuestlineGraph* Root) const;
+	bool IsCurrentRun(const FQuestRunToken& Token) const;
 	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
 
 	/**
@@ -890,6 +894,7 @@ private:
 	 * the second activation logs and returns without re-running entry-tag firing.
 	 */
 	TSet<FSoftObjectPath> ActivatingGraphPaths;
+	TMap<TWeakObjectPtr<UQuestlineGraph>, uint64> EndingQuestlineSessions;
 	
 	/**
 	 * Recomputes a container's Live fact from its inner Step state. Called by SetQuestLive (and in upcoming
@@ -951,8 +956,12 @@ private:
 	 * "not active" early-out no longer stops a loop-back or fan-in from re-forwarding forever. Visited entries clear
 	 * when the root SetQuestDeactivated call unwinds (depth returns to 0).
 	 */
-	TSet<FGameplayTag> DeactivationCascadeVisited;
-	int32 DeactivationCascadeDepth = 0;
+	struct FDeactivationCascade
+	{
+		TSet<FGameplayTag> Visited;
+		int32 Depth = 0;
+	};
+	TMap<uint64, FDeactivationCascade> DeactivationCascades;
 
 	void RegisterGiversFromAssetRegistry();	
 	
@@ -1044,7 +1053,7 @@ private:
 	 */
 	void WarmReachableGraphs(UQuestlineGraph* Graph);
 	void GetActivationGroupListeners(FGameplayTag GroupTag, TArray<FSoftObjectPath>& Paths) const;
-	bool PublishActivationGroup(const UQuestNodeBase& Setter, const FQuestActivationGroupTriggeredEvent& Event);
+	bool PublishActivationGroup(const UQuestNodeBase& Setter, FQuestActivationGroupTriggeredEvent Event);
 	
 
 	/*------------------------------------------------------------------------------------------------------------------

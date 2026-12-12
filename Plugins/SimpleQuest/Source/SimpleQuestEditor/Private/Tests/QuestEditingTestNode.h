@@ -41,9 +41,11 @@ class UQuestEditingStartObserver : public UObject
 	GENERATED_BODY()
 public:
 	TFunction<void()> FirstStart;
+	int32 Starts = 0;
 
 	void Observe(FGameplayTag, const FQuestStartedEvent&)
 	{
+		++Starts;
 		RunOnce();
 	}
 
@@ -72,6 +74,8 @@ class UQuestEditingObjectiveProbe : public UCountingQuestObjective
 public:
 	static inline int32 Activations = 0;
 	TFunction<void()> OnCompletedDeactivation;
+	TFunction<void()> OnInterruptedDeactivation;
+	int32 Interruptions = 0;
 	bool CompleteByAddingProgress(FGameplayTag Outcome) { return AddProgress({}, Outcome, 1); }
 
 	virtual void OnObjectiveActivated_Implementation(const FQuestObjectiveAuthoredConfig& Authored,
@@ -87,6 +91,12 @@ public:
 		{
 			auto Notify = MoveTemp(OnCompletedDeactivation);
 			Notify();
+		}
+		if (GetDeactivationReason() == EQuestObjectiveDeactivationReason::Interrupted)
+		{
+			++Interruptions;
+			auto Notify = MoveTemp(OnInterruptedDeactivation);
+			if (Notify) Notify();
 		}
 		Super::OnObjectiveDeactivated_Implementation();
 	}

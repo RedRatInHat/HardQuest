@@ -168,6 +168,8 @@ private:
 	 * defensively if a new activation arrives while an old objective is still held.
 	 */
 	void ReleaseLiveObjective();
+	void UnbindObjective(UQuestObjective& Objective);
+	void InterruptLiveObjective();
 
 	/**
 	 * Queues ReleaseLiveObjective for the next tick, so the completing frame's execution chain - the Blueprint work

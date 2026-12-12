@@ -8,6 +8,7 @@
 #include "Resolver/QuestDataValueBuilder.h"
 #include "Resolver/QuestInstancedChildren.h"
 #include "Resolver/QuestNodeIdentity.h"
+#include "Resolver/QuestReflectionUtils.h"
 #include "Resolver/QuestRowRestore.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
@@ -31,6 +32,24 @@ static FString DescribeValue(const FQuestDataValue& Value)
 	}
 	default: return Value.StringForm;
 	}
+}
+
+static FString DescribeRemovedChild(const FQuestInstancedChild& Child)
+{
+	if (!Child.Object) return Child.TypeName();
+	const UObject* Default = Child.Object->GetClass()->GetDefaultObject();
+	TArray<FString> Fields;
+	for (TFieldIterator<FProperty> It(Child.Layout()); It; ++It)
+	{
+		const FProperty* Property = *It;
+		if (!IsAuthoredConfigProperty(Property) || IsQuestInstancedBearing(Property)) continue;
+		const auto Data = BuildQuestDataValue(Property, Property->ContainerPtrToValuePtr<void>(Child.Object),
+			Property->ContainerPtrToValuePtr<void>(Default));
+		if (Data.Kind == EQuestDataValueKind::Empty) continue;
+		Fields.Add(Property->GetName() + TEXT("=") + DescribeValue(Data));
+	}
+	return Fields.IsEmpty() ? Child.TypeName()
+		: FString::Printf(TEXT("%s (%s)"), *Child.TypeName(), *FString::Join(Fields, TEXT(", ")));
 }
 
 void DiffQuestContainerAgainstRow(const UStruct* Layout, const void* Container, const FQuestDataRow& Row, const FString& PathPrefix,
@@ -191,7 +210,7 @@ void DiffQuestInstancedChildren(const UStruct* Layout, const void* Container, co
 				// The source DOES describe this property's contents, and this child is not among them.
 				FQuestPropertyChange Change;
 				Change.Property     = FullPath;
-				Change.CurrentText  = Child.TypeName();
+				Change.CurrentText  = DescribeRemovedChild(Child);
 				Change.Kind         = EQuestPropertyChangeKind::ChildRemoved;
 				Change.IncomingText = TEXT("<removed>");
 				Entry.Changes.Add(MoveTemp(Change));

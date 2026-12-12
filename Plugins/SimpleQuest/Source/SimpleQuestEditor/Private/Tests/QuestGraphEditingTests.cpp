@@ -2803,7 +2803,9 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestRunStopsDuringFanOut, "SimpleQuest.Graph
 void FQuestRunStopsDuringFanOut::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
 	Names = Commands = {TEXT("Completion"), TEXT("Forward"), TEXT("DuringObjectiveDeactivation"),
-		TEXT("ResetDuringObjectiveDeactivation"), TEXT("RestartDuringObjectiveDeactivation"), TEXT("EndedEvent"), TEXT("ResetFromEndedEvent")};
+		TEXT("ResetDuringObjectiveDeactivation"), TEXT("RestartDuringObjectiveDeactivation"), TEXT("EndedEvent"), TEXT("ResetFromEndedEvent"),
+		TEXT("InterruptWithEnd"), TEXT("EndWithEnd"), TEXT("InterruptWithRestart"), TEXT("EndWithRestart"),
+		TEXT("DeactivatedFanOut"), TEXT("DeactivatedFanOutControl"), TEXT("DeactivatedFanOutFromRoot")};
 }
 
 bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
@@ -2826,18 +2828,34 @@ bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
 	{
 		return Root->GetSchema()->TryCreateConnection(From->FindPin(Output, EGPD_Output), To->FindPin(Input, EGPD_Input));
 	};
-	const bool bRestart = Scenario == TEXT("RestartDuringObjectiveDeactivation");
+	const bool bInterrupt = Scenario == TEXT("InterruptWithEnd") || Scenario == TEXT("EndWithEnd")
+		|| Scenario == TEXT("InterruptWithRestart") || Scenario == TEXT("EndWithRestart");
+	const bool bDeactivateFanOut = Scenario.StartsWith(TEXT("DeactivatedFanOut"));
+	const bool bRootDeactivation = Scenario == TEXT("DeactivatedFanOutFromRoot");
+	const bool bControl = Scenario == TEXT("DeactivatedFanOutControl");
+	const bool bRestart = Scenario == TEXT("RestartDuringObjectiveDeactivation") || Scenario.EndsWith(TEXT("WithRestart"));
 	const bool bReset = bRestart || Scenario == TEXT("ResetDuringObjectiveDeactivation") || Scenario == TEXT("ResetFromEndedEvent");
 	const bool bFromEndedEvent = Scenario == TEXT("EndedEvent") || Scenario == TEXT("ResetFromEndedEvent");
 	const bool bEndDuringObjectiveDeactivation = bRestart || Scenario == TEXT("ResetDuringObjectiveDeactivation")
 		|| Scenario == TEXT("DuringObjectiveDeactivation");
 	auto* Source = AddStep(TEXT("FanSource"));
-	if (bEndDuringObjectiveDeactivation) Source->ObjectiveClass = UQuestEditingObjectiveProbe::StaticClass();
+	if (bEndDuringObjectiveDeactivation || bInterrupt) Source->ObjectiveClass = UQuestEditingObjectiveProbe::StaticClass();
 	auto* First = AddStep(TEXT("FanA"));
 	auto* Second = AddStep(TEXT("FanB"));
 	if (!Wire(Entries[0], TEXT("Entered"), Source, TEXT("Activate"))) return false;
 	UEdGraphNode* Emitter = Source;
 	FName ExitPin = TEXT("Any Outcome");
+	if (bDeactivateFanOut)
+	{
+		if (bRootDeactivation)
+		{
+			Entries[0]->bShowDeactivationPins = true;
+			Entries[0]->CreatePin(EGPD_Output, TEXT("QuestDeactivated"), TEXT("Deactivated"));
+			Emitter = Entries[0];
+		}
+		else Source->EnsureDeactivationPinsForAutowire();
+		ExitPin = TEXT("Deactivated");
+	}
 	if (Scenario == TEXT("Forward"))
 	{
 		auto* Relay = AddNode<UQuestlineNode_AddFact>(*Root);
@@ -2875,24 +2893,30 @@ bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
 			Observer->FirstStart = EndRun;
 			Signals->SubscribeMessage(SourceTag, Observer.Get(), &UQuestEditingStartObserver::ObserveEnded, FSignalRoutingDefaults::ExactOnly);
 		}
-		else if (!bEndDuringObjectiveDeactivation)
+		else if (!bEndDuringObjectiveDeactivation && !bInterrupt)
 		{
-			Observer->FirstStart = EndRun;
+			if (!bControl) Observer->FirstStart = EndRun;
 			for (const auto& Channel : {A, B})
 				Signals->SubscribeMessage(Channel, Observer.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
 		}
 		USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
 		auto* Objective = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, SourceTag);
-		if (bEndDuringObjectiveDeactivation)
+		TStrongObjectPtr<UQuestEditingObjectiveProbe> Probe(Cast<UQuestEditingObjectiveProbe>(Objective));
+		if (bEndDuringObjectiveDeactivation || bInterrupt)
 		{
-			auto* Probe = Cast<UQuestEditingObjectiveProbe>(Objective);
-			if (!TestNotNull(TEXT("An active objective with a deactivation hook"), Probe)) return false;
-			Probe->OnCompletedDeactivation = EndRun;
+			if (!TestNotNull(TEXT("An active objective with a deactivation hook"), Probe.Get())) return false;
+			if (bInterrupt) Probe->OnInterruptedDeactivation = EndRun;
+			else Probe->OnCompletedDeactivation = EndRun;
 		}
 		const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
-		if (!CompleteEntrySource(Objective, Solved)) return false;
+		if (Scenario.StartsWith(TEXT("EndWith"))) USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
+		else if (bInterrupt || bDeactivateFanOut)
+			USimpleQuestBlueprintLibrary::DeactivateQuest(&World, bRootDeactivation ? Fixture.Graph->GetIdentityTag() : SourceTag);
+		else if (!CompleteEntrySource(Objective, Solved)) return false;
 		const auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
 		const auto& Recorded = State->GetAllEntries();
+		if (bControl) return TestTrue(TEXT("Both deactivation routes start without cancellation"),
+			Observer->Starts == 2 && Recorded.Contains(A) && Recorded.Contains(B));
 		bool bValid = TestTrue(TEXT("The external callback ends the root"), bEnded);
 		auto* ActiveSource = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, SourceTag);
 		if (bRestart)
@@ -2901,7 +2925,15 @@ bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
 				ActiveSource && ActiveSource != Objective && !ActiveSource->HasCompleted());
 		}
 		else bValid &= TestNull(TEXT("The ended run has no active source objective"), ActiveSource);
-		bValid &= TestTrue(TEXT("No later successor restarts the ended run"), !Recorded.Contains(A) && !Recorded.Contains(B));
+		if (bDeactivateFanOut)
+		{
+			bValid &= TestTrue(TEXT("Exactly the first successor left a Started event and at most its own Entry"),
+				Observer->Starts == 1 && !(Recorded.Contains(A) && Recorded.Contains(B)));
+			bValid &= TestTrue(TEXT("Both target objectives are absent after End"),
+				!USimpleQuestBlueprintLibrary::IsQuestLive(&World, A) && !USimpleQuestBlueprintLibrary::IsQuestLive(&World, B));
+		}
+		else bValid &= TestTrue(TEXT("No later successor restarts the ended run"), !Recorded.Contains(A) && !Recorded.Contains(B));
+		if (bInterrupt) bValid &= TestEqual(TEXT("The old objective is interrupted only once"), Probe->Interruptions, 1);
 		if (bFromEndedEvent)
 			bValid &= TestEqual(TEXT("End keeps a prior resolution and Reset clears it"), State->GetResolutionCount(SourceTag), bReset ? 0 : 1);
 		return bValid;

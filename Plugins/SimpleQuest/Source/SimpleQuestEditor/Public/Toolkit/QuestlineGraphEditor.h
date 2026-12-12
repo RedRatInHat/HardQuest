@@ -61,6 +61,7 @@ public:
 private:
 #if WITH_DEV_AUTOMATION_TESTS
 	friend class FQuestResolver_ApplyReviewedBlueprintReward;
+	friend class FQuestResolver_ApplyReviewedRootReward;
 #endif
 	TSharedRef<SDockTab> SpawnGraphViewportTab(const FSpawnTabArgs& Args);
 	void OnGraphViewportClosed(TSharedRef<SDockTab> Tab);

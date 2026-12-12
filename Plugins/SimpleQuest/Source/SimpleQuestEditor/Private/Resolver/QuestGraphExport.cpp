@@ -17,8 +17,8 @@
 
 /**
  * Table file stem for a class or script struct: strip the QuestlineNode_ prefix, snake_case the remainder. Underscores
- * insert only on a lower→upper boundary so acronym runs stay together. Derived display, not identity - collisions can't
- * occur because class names are unique and the transform is injective enough for this corpus.
+ * insert only on a lower→upper boundary so acronym runs stay together. Blueprint classes with the same name in
+ * different packages intentionally share a table stem. Each row retains its qualified class identity.
  */
 static FString TypeStem(const UStruct* Type)
 {
@@ -77,23 +77,17 @@ void CollectQuestEntityRow(const UObject* Entity, const FString& Key, const TMap
 	const FString Stem = TypeStem(Class);
 	FQuestDataTable& Table = Bundle.TablesByType.FindOrAdd(Stem);
 
-	// First row of this type: capture columns from class reflection - "class" leads (a row stays self-describing when
-	// copied out of its file), then injected structural columns, then EditAnywhere non-Transient properties in
-	// reflection order. Every column always written; instanced-bearing properties are child rows, not columns.
-	if (Table.Columns.IsEmpty())
+	// Keep the existing table name and append the authored columns contributed by each concrete class.
+	Table.Columns.AddUnique(TEXT("class"));
+	for (const TPair<FString, FString>& Extra : ExtraCells)
 	{
-		Table.Columns.Add(TEXT("class"));
-		for (const TPair<FString, FString>& Extra : ExtraCells)
+		Table.Columns.AddUnique(Extra.Key);
+	}
+	for (TFieldIterator<FProperty> It(Class); It; ++It)
+	{
+		if (IsAuthoredConfigProperty(*It) && !IsQuestInstancedBearing(*It))
 		{
-			Table.Columns.Add(Extra.Key);
-		}
-		for (TFieldIterator<FProperty> It(Class); It; ++It)
-		{
-			if (!IsAuthoredConfigProperty(*It) || IsQuestInstancedBearing(*It))
-			{
-				continue;
-			}
-			Table.Columns.Add(It->GetName());
+			Table.Columns.AddUnique(It->GetName());
 		}
 	}
 
@@ -138,9 +132,8 @@ void CollectQuestEntityRow(const UObject* Entity, const FString& Key, const TMap
 }
 
 /**
- * The struct sibling of CollectQuestEntityRow. Same row shape, same column-capture rule, same default-elision - the only
- * differences are that the type cell is named "struct" rather than "class", and that the defaults come from a
- * zero-initialized instance of the script struct rather than a CDO.
+ * The struct sibling of CollectQuestEntityRow. A struct table uses a "struct" type cell and compares values
+ * against defaults initialized by the script struct.
  *
  * A SEPARATE CELL FROM "class" ON PURPOSE: the two resolve through different lookups, and one cell serving both would
  * let a malformed row resolve as the wrong kind of thing rather than refusing.

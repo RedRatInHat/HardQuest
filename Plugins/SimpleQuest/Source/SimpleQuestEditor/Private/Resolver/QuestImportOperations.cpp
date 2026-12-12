@@ -12,8 +12,10 @@
 #include "JsonQuestDataFormat.h"
 #include "Misc/PackageName.h"
 #include "QuestBundleTransforms.h"
+#include "QuestExportOperations.h"
 #include "QuestFlowConventions.h"
 #include "QuestGraphBuilder.h"
+#include "QuestGraphExport.h"
 #include "QuestInPlaceApply.h"
 #include "QuestInPlacePlanner.h"
 #include "QuestInstancedChildren.h"
@@ -144,6 +146,11 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 	TMap<FString, FString> Files;
 	FJsonQuestDataFormat Format;
 	if (Format.WriteBundle(Bundle, Files)) Out.Plan.ImportBundleFingerprint = QuestDataFormatIO::FingerprintFiles(Files);
+	// The compiler hash covers the canvas. Source Data can also remove instanced properties from the graph asset.
+	FQuestDataBundle RootBundle;
+	CollectQuestEntityRow(&Target, QuestExport_KeyFor(Target), {}, RootBundle);
+	Files.Reset();
+	if (Format.WriteBundle(RootBundle, Files)) Out.Plan.ImportRootFingerprint = QuestDataFormatIO::FingerprintFiles(Files);
 	Out.bPlanned = true;
 
 	// A plan EXISTS now, so the warnings that produced it belong ON it. They are collected separately because a read can
@@ -160,7 +167,8 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 bool QuestImport_MatchesPreview(const FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current)
 {
 	if (Reviewed.ImportBundleFingerprint == 0 || Reviewed.ImportBundleFingerprint != Current.ImportBundleFingerprint
-		|| Reviewed.ImportTargetFingerprint != Current.ImportTargetFingerprint || Reviewed.bDeleteOrphans != Current.bDeleteOrphans)
+		|| Reviewed.ImportTargetFingerprint != Current.ImportTargetFingerprint || Reviewed.bDeleteOrphans != Current.bDeleteOrphans
+		|| Reviewed.ImportRootFingerprint == 0 || Reviewed.ImportRootFingerprint != Current.ImportRootFingerprint)
 		return false;
 	// A class's defaults can change without an edit to the source or target. Compare the resolved preview too.
 	FQuestPlanRunItem ReviewedItem;

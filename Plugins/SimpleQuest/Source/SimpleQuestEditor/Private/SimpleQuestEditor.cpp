@@ -977,7 +977,8 @@ void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const 
 
 void FSimpleQuestEditor::OnQuestPackageSaved(const FString& Filename, UPackage* Package, FObjectPostSaveContext Context)
 {
-	if (!Context.SaveSucceeded() || !Context.IsUpdatingLoadedPath() || Context.IsFromAutoSave() || Context.IsProceduralSave()) return;
+	if (!Context.SaveSucceeded() || !Context.IsUpdatingLoadedPath()
+		|| (Context.GetSaveFlags() & SAVE_FromAutosave) != 0 || Context.IsProceduralSave()) return;
 	FString SavedPackageName;
 	if (!FPackageName::TryConvertFilenameToLongPackageName(Filename, SavedPackageName) || SavedPackageName != Package->GetName()) return;
 	FSimpleQuestEditorUtilities::ConfirmTagReferenceRevisionSaved(Package->GetFName());

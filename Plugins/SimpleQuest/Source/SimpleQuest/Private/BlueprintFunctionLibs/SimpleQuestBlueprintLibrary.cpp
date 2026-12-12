@@ -359,7 +359,7 @@ EQuestSnapshotCaptureResult USimpleQuestBlueprintLibrary::TryCaptureQuestState(c
     if (!QSS) return EQuestSnapshotCaptureResult::Unavailable;
 
     if (QSS->bApplyingSnapshot || QSS->bCapturingSnapshot || (Manager &&
-        (Manager->bAdvancingQuestState || Manager->bReplayingParkedActivations || Manager->DeactivationCascadeDepth > 0
+        (Manager->bAdvancingQuestState || Manager->bReplayingParkedActivations || !Manager->DeactivationCascades.IsEmpty()
             || !Manager->ChainRecursionTags.IsEmpty()
             || !Manager->PendingRestoreGraphs.IsEmpty() || Manager->bRestoreBatchInFlight || Manager->ManualRestoresInFlight > 0
             || !Manager->PendingQuestlineStarts.IsEmpty())))

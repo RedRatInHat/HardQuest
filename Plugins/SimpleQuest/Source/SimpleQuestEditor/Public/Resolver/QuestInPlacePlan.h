@@ -139,6 +139,7 @@ struct FQuestInPlacePlan
 	bool bResetAbsentRequested = false;
 	uint32 ImportBundleFingerprint = 0;
 	uint32 ImportTargetFingerprint = 0;
+	uint32 ImportRootFingerprint = 0;
 	bool bDeleteOrphansRequested = false;
 	bool bDeleteOrphans = false;
 

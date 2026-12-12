@@ -11,6 +11,7 @@
 #include "Types/QuestObjectiveRuntimeContext.h"
 #include "Types/OriginatingEventID.h"
 #include "Types/QuestGraphResolution.h"
+#include "Types/QuestRunToken.h"
 #include "QuestNodeBase.generated.h"
 
 
@@ -396,6 +397,7 @@ protected:
 
     /** Snapshot for a synchronous activation. Nested signal delivery can replace the pending request. */
     const FQuestObjectiveRuntimeContext* ExecutingActivation = nullptr;
+    FQuestRunToken ExecutingRun;
     void ExecuteActivation(FGameplayTag InContextualTag);
     EPrereqTriState EvaluateActivationPrerequisites() const;
 

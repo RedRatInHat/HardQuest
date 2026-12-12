@@ -174,8 +174,8 @@ public:
 	 * BlueprintNativeEvent OnObjectiveDeactivated. Same thunk-routing behavior as DispatchOnObjectiveActivated.
 	 *
 	 * Called by UQuestStep BOTH on the interruption path (DeactivateInternal: abandon, blocked, cascade-
-	 * deactivated) AND on the completion path (OnObjectiveComplete) before the step releases its reference
-	 * to the objective. Gives subclasses a symmetric hook to OnObjectiveActivated for unsubscribing from
+	 * deactivated) AND on the completion path (OnObjectiveComplete), while the objective and its targets are
+	 * still available. Gives subclasses a symmetric hook to OnObjectiveActivated for unsubscribing from
 	 * external event sources, releasing UI handles, stopping timers, etc.
 	 *
 	 * Does NOT fire on PIE-end / ResetTransientState, the objective is already GC'd at that point.

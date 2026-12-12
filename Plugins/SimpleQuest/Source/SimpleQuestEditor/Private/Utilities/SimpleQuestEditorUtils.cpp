@@ -43,6 +43,7 @@
 #include "Nodes/Utility/QuestlineNode_PrereqGate.h"
 #include "UObject/LinkerInstancingContext.h"
 #include "UObject/ObjectSaveContext.h"
+#include "UObject/SavePackage.h"
 #include "Objectives/QuestObjective.h"
 #include "Quests/QuestlineGraph.h"
 #include "Quests/QuestNodeBase.h"
@@ -1038,18 +1039,32 @@ namespace
 			Changes->bApplied = bRedo;
 			if (Desired.IsEmpty()) return;
 			FTagRedirectConfig Config;
-			if (!Config.Read()) return;
+			const bool bRead = Config.Read();
+			TMap<FName, FName> LiveRedirects;
+			if (!bRead)
+			{
+				for (const auto& Redirect : GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects)
+					LiveRedirects.Add(Redirect.OldTagName, Redirect.NewTagName);
+			}
 			TMap<FName, FName> Updates;
 			TMap<FName, FName> Restored;
+			TMap<FName, FName> ExpectedOnDisk;
 			for (const auto& [Old, New] : Desired)
 			{
-				const FName Current = Config.Redirects.FindRef(Old);
+				const FName Current = bRead ? Config.Redirects.FindRef(Old) : LiveRedirects.FindRef(Old);
 				const FName ExpectedValue = Expected.FindRef(Old);
 				const auto* Unwritten = PendingUndoWrites.Find(Old);
-				if (Current == New || Current == ExpectedValue
-					|| (Unwritten && Unwritten->Expected == Current && Unwritten->Desired == ExpectedValue))
+				const bool bContinuesPendingWrite = Unwritten && (bRead
+					? Unwritten->Expected == Current && Unwritten->Desired == ExpectedValue
+					: Unwritten->Desired == Current);
+				if (Current == New || Current == ExpectedValue || bContinuesPendingWrite)
 				{
-					if (Current != New) Updates.Add(Old, New);
+					const FName DiskValue = !bRead && bContinuesPendingWrite ? Unwritten->Expected : Current;
+					if (DiskValue != New)
+					{
+						ExpectedOnDisk.Add(Old, DiskValue);
+						Updates.Add(Old, New);
+					}
 					Restored.Add(Old, New);
 				}
 				else
@@ -1058,10 +1073,10 @@ namespace
 						*Old.ToString());
 				}
 			}
-			const bool bWritten = Config.WriteDisk(Updates);
+			const bool bWritten = bRead && Config.WriteDisk(Updates);
 			for (const auto& [Old, New] : Restored)
 			{
-				if (!bWritten && Updates.Contains(Old)) PendingUndoWrites.Add(Old, {Config.Redirects.FindRef(Old), New});
+				if (!bWritten && Updates.Contains(Old)) PendingUndoWrites.Add(Old, {ExpectedOnDisk.FindChecked(Old), New});
 				else PendingUndoWrites.Remove(Old);
 			}
 			// UE has already committed to undoing the asset. Keep the live tag projection consistent even if the INI
@@ -1104,7 +1119,7 @@ TSharedPtr<FQuestTagRedirectTransaction> FSimpleQuestEditorUtilities::RecordTagR
 void FSimpleQuestEditorUtilities::PreserveTagReferenceRevision(UObject* Asset, FObjectPreSaveContext Context)
 {
 	if (TagRedirectHistory.IsEmpty() || !IsInGameThread() || !Asset || !Asset->IsAsset()
-		|| Context.IsProceduralSave() || Context.IsFromAutoSave() || !Context.IsUpdatingLoadedPath()) return;
+		|| Context.IsProceduralSave() || (Context.GetSaveFlags() & SAVE_FromAutosave) != 0 || !Context.IsUpdatingLoadedPath()) return;
 	TagRedirectHistory.RemoveAll([](const auto& Change) { return !Change.IsValid(); });
 	UPackage* Package = Asset->GetPackage();
 	if (TagRedirectHistory.IsEmpty() || Package->ContainsMap()) return;

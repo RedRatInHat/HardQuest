@@ -19,6 +19,11 @@ public:
 	int32 Grants = 0;
 	TArray<int32> Amounts;
 	TFunction<void()> FirstGrant;
+	UFUNCTION()
+	void OnRecipientGrant(FQuestRewardContext Grant)
+	{
+		OnReward(Grant.RewardType, FQuestRewardGrantedEvent(Grant));
+	}
 
 	void OnReward(FGameplayTag, const FQuestRewardGrantedEvent& Event)
 	{

@@ -49,14 +49,11 @@ void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
 
 void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
 {
+    const UGameInstance* Instance = CachedGameInstance.Get();
+    UQuestManagerSubsystem* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
     TOptional<TGuardValue<bool>> Updating;
-    if (UGameInstance* Instance = CachedGameInstance.Get())
-    {
-        if (UQuestManagerSubsystem* Manager = Instance->GetSubsystem<UQuestManagerSubsystem>())
-        {
-            Updating.Emplace(Manager->bAdvancingQuestState, true);
-        }
-    }
+    if (Manager) Updating.Emplace(Manager->bAdvancingQuestState, true);
+    const TGuardValue<FQuestRunToken> Run(ExecutingRun, Manager ? Manager->CaptureRun(Manager->GetRunRoot(*this)) : FQuestRunToken{});
     CancelDeferredActivation();
     const FQuestObjectiveRuntimeContext Context = PendingActivationContext;
     TGuardValue<const FQuestObjectiveRuntimeContext*> ActiveContext(ExecutingActivation, &Context);
@@ -76,11 +73,9 @@ void UQuestNodeBase::ForwardPendingActivations()
 {
     const UGameInstance* Instance = CachedGameInstance.Get();
     const auto* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
-    UQuestlineGraph* Root = Manager ? Manager->GetRunRoot(*this) : nullptr;
-    const uint64 Run = Manager ? Manager->GetRunGeneration(Root) : 0;
     for (const auto& Attempt : DrainPendingActivations())
     {
-        if (Manager && Run != Manager->GetRunGeneration(Root)) return;
+        if (Manager && !Manager->IsCurrentRun(ExecutingRun)) return;
         TGuardValue<const FQuestObjectiveRuntimeContext*> Context(ExecutingActivation, &Attempt);
         ForwardActivation();
     }
@@ -113,6 +108,9 @@ void UQuestNodeBase::DeactivateInternal(FGameplayTag InContextualTag)
 
 void UQuestNodeBase::ForwardActivation()
 {
+    const UGameInstance* Instance = CachedGameInstance.Get();
+    const auto* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+    if (Manager && !Manager->IsCurrentRun(ExecutingRun)) return;
     OnNodeForwardActivated.ExecuteIfBound(this);
 }
 

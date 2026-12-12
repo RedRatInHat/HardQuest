@@ -10,6 +10,7 @@
 #include "Quests/Types/QuestObjectiveActivationParams.h"
 #include "Quests/Types/QuestObjectiveAuthoredConfig.h"
 #include "Subsystems/QuestStateSubsystem.h"
+#include "UObject/StrongObjectPtr.h"
 
 void UQuestStep::Activate(FGameplayTag InContextualTag)
 {
@@ -112,21 +113,14 @@ void UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& Incomin
 
 void UQuestStep::DeactivateInternal(FGameplayTag InContextualTag)
 {
-	++ObjectiveRunSerial;
+	const uint64 Run = ++ObjectiveRunSerial;
 	// *** ONLY THE INTERRUPTION PATH RELEASES HERE. *** A completed objective was already dispatched and unregistered
 	// at completion and is already queued for release at the end of that frame. Deactivation can arrive inside the
 	// same frame - a completion whose cascade tears this step down - and releasing here would undo the very boundary
 	// that makes post-completion work legal. Re-firing the hook would also tell a subclass it was Interrupted
 	// immediately after telling it it Completed.
-	if (LiveObjective && !LiveObjective->HasCompleted())
-	{
-		// Symmetric to OnObjectiveActivated: fire the deactivation hook BEFORE the unbind so subclass overrides
-		// (universal-adapter pattern: subscribed to game-system events in OnObjectiveActivated) can still inspect
-		// targets / objective state and explicitly unsubscribe.
-		LiveObjective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Interrupted);
-		UnregisterObjectiveFromQuestStateSubsystem(LiveObjective, GetWorld());
-		ReleaseLiveObjective();
-	}
+	if (LiveObjective && !LiveObjective->HasCompleted()) InterruptLiveObjective();
+	if (Run != ObjectiveRunSerial) return;
 	ReceivedRuntimeContext = FQuestObjectiveRuntimeContext{};
 	CompletionForwardParams = FQuestObjectiveActivationParams{};
 	Super::DeactivateInternal(InContextualTag);
@@ -149,20 +143,14 @@ void UQuestStep::ResetTransientState()
 
 void UQuestStep::EndRun()
 {
-	++ObjectiveRunSerial;
-	// An objective still held here belongs to the run that is ending. A running one is interrupted - the same hook and
-	// unregister DeactivateInternal performs - so an adapter that subscribed to game systems unsubscribes now, while those
-	// systems still exist. A completed one is only waiting for its end-of-frame release and already heard its Completed
-	// hook, so it is released without a second one.
-	if (LiveObjective)
+	const uint64 Run = ++ObjectiveRunSerial;
+	if (LiveObjective && LiveObjective->HasCompleted())
 	{
-		if (!LiveObjective->HasCompleted())
-		{
-			LiveObjective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Interrupted);
-		}
 		UnregisterObjectiveFromQuestStateSubsystem(LiveObjective, GetWorld());
 		ReleaseLiveObjective();
 	}
+	else InterruptLiveObjective();
+	if (Run != ObjectiveRunSerial) return;
 	CompletionContext = FQuestObjectiveTriggerContext{};
 	ReceivedRuntimeContext = FQuestObjectiveRuntimeContext{};
 	CompletionForwardParams = FQuestObjectiveActivationParams{};
@@ -215,18 +203,34 @@ void UQuestStep::OnObjectiveTriggerSatisfied(FQuestObjectiveTriggerContext Conte
 void UQuestStep::ReleaseLiveObjective()
 {
 	if (!LiveObjective) return;
-
-	LiveObjective->OnQuestObjectiveComplete.RemoveDynamic(this, &UQuestStep::OnObjectiveComplete);
-	LiveObjective->OnQuestObjectiveProgress.RemoveDynamic(this, &UQuestStep::OnObjectiveProgress);
-	LiveObjective->OnQuestObjectiveRefused.RemoveDynamic(this, &UQuestStep::OnObjectiveRefused);
-	LiveObjective->OnQuestObjectiveTriggerDeactivation.RemoveDynamic(this, &UQuestStep::OnObjectiveTriggerDeactivation);
-	LiveObjective->OnQuestObjectiveTriggerSatisfied.RemoveDynamic(this, &UQuestStep::OnObjectiveTriggerSatisfied);
+	UnbindObjective(*LiveObjective);
 	LiveObjective->MarkReleased();
+	LiveObjective = nullptr;
+}
+
+void UQuestStep::UnbindObjective(UQuestObjective& Objective)
+{
+	Objective.OnQuestObjectiveComplete.RemoveDynamic(this, &UQuestStep::OnObjectiveComplete);
+	Objective.OnQuestObjectiveProgress.RemoveDynamic(this, &UQuestStep::OnObjectiveProgress);
+	Objective.OnQuestObjectiveRefused.RemoveDynamic(this, &UQuestStep::OnObjectiveRefused);
+	Objective.OnQuestObjectiveTriggerDeactivation.RemoveDynamic(this, &UQuestStep::OnObjectiveTriggerDeactivation);
+	Objective.OnQuestObjectiveTriggerSatisfied.RemoveDynamic(this, &UQuestStep::OnObjectiveTriggerSatisfied);
 
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("UQuestStep::ReleaseLiveObjective : '%s' released '%s'"),
-		*GetContextualTag().ToString(), *LiveObjective->GetName());
+		*GetContextualTag().ToString(), *Objective.GetName());
+}
 
+void UQuestStep::InterruptLiveObjective()
+{
+	if (!LiveObjective) return;
+	const TStrongObjectPtr<UQuestObjective> Objective(LiveObjective.Get());
+	// Claim the old objective before calling author code. Its targets remain valid during the hook, and its
+	// Step delegates cannot mistake a late notification for progress from a replacement objective.
 	LiveObjective = nullptr;
+	UnbindObjective(*Objective);
+	Objective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Interrupted);
+	UnregisterObjectiveFromQuestStateSubsystem(Objective.Get(), GetWorld());
+	Objective->MarkReleased();
 }
 
 void UQuestStep::ScheduleCompletedObjectiveRelease()

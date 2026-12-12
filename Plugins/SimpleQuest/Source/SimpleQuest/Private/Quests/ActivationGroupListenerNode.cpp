@@ -5,6 +5,7 @@
 
 #include "SimpleQuestLog.h"
 #include "Events/QuestActivationGroupTriggeredEvent.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "Subsystems/SignalSubsystem.h"
 
 
@@ -43,9 +44,14 @@ void UActivationGroupListenerNode::OnRegisteredWithManager()
 
 void UActivationGroupListenerNode::OnGroupSignalReceived(FGameplayTag Channel, const FQuestActivationGroupTriggeredEvent& Event)
 {
+    const UGameInstance* Instance = CachedGameInstance.Get();
+    const auto* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+    if (Manager && !Manager->IsCurrentRun(Event.Run)) return;
+
 	// The group forwards a single scoped arrival, even when a listener synchronously publishes another signal.
 	const FQuestObjectiveRuntimeContext Context = Event.GetActivationContext();
 	const TGuardValue<const FQuestObjectiveRuntimeContext*> Guard(ExecutingActivation, &Context);
+	const TGuardValue<FQuestRunToken> Run(ExecutingRun, Event.Run);
 
 	UE_LOG(LogSimpleQuestActivation, Verbose,
 		TEXT("ActivationGroupListener '%s' received signal — source='%s' chain-depth=%d eventGuid=%s"),

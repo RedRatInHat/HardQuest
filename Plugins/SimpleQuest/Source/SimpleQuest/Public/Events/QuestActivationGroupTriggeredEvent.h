@@ -7,6 +7,7 @@
 #include "GameplayTagContainer.h"
 #include "Quests/Types/OriginatingEventID.h"
 #include "Quests/Types/QuestObjectiveRuntimeContext.h"
+#include "Quests/Types/QuestRunToken.h"
 #include "QuestActivationGroupTriggeredEvent.generated.h"
 
 
@@ -85,4 +86,7 @@ struct SIMPLEQUEST_API FQuestActivationGroupTriggeredEvent
 
     UPROPERTY(BlueprintReadOnly)
     FGameplayTag IncomingOutcomeTag;
+
+    UPROPERTY(Transient)
+    FQuestRunToken Run;
 };
