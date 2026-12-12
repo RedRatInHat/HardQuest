@@ -3519,7 +3519,7 @@ void UQuestManagerSubsystem::SetQuestDeactivated(FGameplayTag QuestTag, EDeactiv
     // normally because the tag is still in the set.
     if (FQuestLifecycleQuery::IsPendingGiver(WorldState, QuestTag))
     {
-        ClearQuestPendingGiver(QuestTag);
+        Run = ClearQuestPendingGiver(QuestTag);
         if (!IsCurrentRun(Run)) return;
     }
 
@@ -3561,13 +3561,13 @@ void UQuestManagerSubsystem::SetQuestDeactivated(FGameplayTag QuestTag, EDeactiv
             RemoveStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Live);
             if (!IsCurrentRun(Run)) return;
         }
-        // Ancestor walk for Steps. After the Step's Live fact has been cleared, each ancestor container
-        // re-derives its Live state. Containers skip - they don't own a Live fact directly to walk away from.
-        if (Node && Node->IsStepNode())
-        {
-            DeriveAllAncestorContainersForStep(Cast<UQuestStep>(Node));
-            if (!IsCurrentRun(Run)) return;
-        }
+    }
+
+    // Live and PendingGiver both contribute to container liveness. Recompute once after cancellation.
+    if (auto* Step = Cast<UQuestStep>(Node))
+    {
+        DeriveAllAncestorContainersForStep(Step);
+        if (!IsCurrentRun(Run)) return;
     }
 
     // Skip the Deactivated fact write + event publish if Deactivated was already asserted (the ref-count bump
@@ -3750,14 +3750,16 @@ UQuestManagerSubsystem::CaptureActivationTargets(TConstArrayView<FGameplayTag> C
         if (!Tag.IsValid()) continue;
         UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(Tag.GetTagName());
         if (!Instance || SeenInstances.Contains(Instance)) continue;
-        SeenInstances.Add(Instance);
-        UQuestStep* LiveStep = nullptr;
+        // Commands addressed to an activation expire with that activation, even if the root stays live.
+        auto* Step = Scope == ETargetScope::Run ? nullptr : Cast<UQuestStep>(Instance);
         if (Scope == ETargetScope::LiveObjective)
         {
-            LiveStep = Cast<UQuestStep>(Instance);
-            if (!LiveStep || !LiveStep->GetLiveObjective() || LiveStep->GetLiveObjective()->HasCompleted()) continue;
+            if (!Step || !Step->GetLiveObjective() || Step->GetLiveObjective()->HasCompleted()) continue;
+            Tag = Instance->GetContextualTag();
         }
-        Targets.Emplace(LiveStep ? Instance->GetContextualTag() : Tag, CaptureRun(GetRunRoot(*Instance), LiveStep));
+        if (Scope == ETargetScope::PendingOffer && (!Step || !FQuestLifecycleQuery::IsPendingGiver(WorldState, Tag))) continue;
+        SeenInstances.Add(Instance);
+        Targets.Emplace(Tag, CaptureRun(GetRunRoot(*Instance), Step));
     }
     return Targets;
 }
@@ -3765,7 +3767,7 @@ UQuestManagerSubsystem::CaptureActivationTargets(TConstArrayView<FGameplayTag> C
 FQuestDispatchTargets UQuestManagerSubsystem::CaptureGiveTargets(FGameplayTag QuestTag) const
 {
     const auto Canonical = QuestStateSubsystem ? QuestStateSubsystem->ResolveCanonicalTags(QuestTag) : TArray<FGameplayTag>{QuestTag};
-    return CaptureActivationTargets(Canonical);
+    return CaptureActivationTargets(Canonical, ETargetScope::PendingOffer);
 }
 
 bool UQuestManagerSubsystem::HasCurrentActivationTarget(const FQuestDispatchTargets& Targets) const
@@ -3872,7 +3874,7 @@ void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQ
         Event.Params.CustomData.IsValid() ? TEXT("populated") : TEXT("empty"),
         Event.Params.Instigator.IsValid() ? *Event.Params.Instigator->GetName() : TEXT("null"));
 
-    VisitCurrentTargets(Targets, [&](FGameplayTag CanonicalTag, const FQuestRunToken& Run)
+    VisitCurrentTargets(Targets, [&](FGameplayTag CanonicalTag, const FQuestRunToken&)
     {
         const UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName());
         if (!Instance) return;
@@ -3901,9 +3903,8 @@ void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQ
             }
         }
 
-        ClearQuestPendingGiver(CanonicalTag);
-        if (!IsCurrentRun(Run)) return;
-        ClearEnablementWatch(CanonicalTag);
+        const auto Grant = ClearQuestPendingGiver(CanonicalTag);
+        if (!IsCurrentRun(Grant)) return;
 
         FQuestObjectiveRuntimeContext Context;
         Context.IncomingParams = Event.Params;
@@ -4874,13 +4875,21 @@ void UQuestManagerSubsystem::SetQuestPendingGiver(FGameplayTag QuestTag)
     }
 }
 
-void UQuestManagerSubsystem::ClearQuestPendingGiver(FGameplayTag QuestTag)
+FQuestRunToken UQuestManagerSubsystem::ClearQuestPendingGiver(FGameplayTag QuestTag)
 {
+    // Retire the offer before the first synchronous notification. The continuation owns the
+    // transition only until a listener reoffers the step, ends the root or replaces the world.
+    UQuestNodeBase* const Node = LoadedNodeInstances.FindRef(QuestTag.GetTagName());
+    auto* Step = Cast<UQuestStep>(Node);
+    if (Step) ++Step->ObjectiveRunSerial;
+    const auto Transition = CaptureRun(Node ? GetRunRoot(*Node) : nullptr, Step);
+    ClearEnablementWatch(QuestTag);
     if (WorldState && QuestTag.IsValid())
     {
         RemoveStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::PendingGiver);
         UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("ClearQuestPendingGiver: '%s'"), *QuestTag.ToString());
     }
+    return Transition;
 }
 
 void UQuestManagerSubsystem::FireWrapperBoundaryCompletion(const FQuestBoundaryCompletion& BC, const FOriginatingEventID& OriginatingEventID, const FQuestObjectiveActivationParams& InheritedForward)

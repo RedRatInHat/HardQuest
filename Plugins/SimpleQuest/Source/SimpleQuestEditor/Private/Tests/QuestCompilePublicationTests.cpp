@@ -2811,13 +2811,15 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestGiveKeepsItsSession, "SimpleQuest.Runtim
 	QuestCompilePublicationTests::Flags)
 void FQuestGiveKeepsItsSession::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("Ordinary"), TEXT("ResetFromPendingRemoval"), TEXT("ResetBetweenPlacements"), TEXT("EndFirstPlacement"), TEXT("ReofferDuringDeactivation")};
+	Names = Commands = {TEXT("Ordinary"), TEXT("ResetFromPendingRemoval"), TEXT("ResetBetweenPlacements"), TEXT("EndFirstPlacement"),
+		TEXT("ReofferDuringDeactivation"), TEXT("Cancel"), TEXT("CancelOnActivated"), TEXT("CancelOtherPlacement")};
 }
 
 bool FQuestGiveKeepsItsSession::RunTest(const FString& Scenario)
 {
 	using namespace QuestCompilePublicationTests;
-	const bool bTwoPlacements = Scenario == TEXT("ResetBetweenPlacements") || Scenario == TEXT("EndFirstPlacement");
+	const bool bCancelOther = Scenario == TEXT("CancelOtherPlacement");
+	const bool bTwoPlacements = bCancelOther || Scenario == TEXT("ResetBetweenPlacements") || Scenario == TEXT("EndFirstPlacement");
 	const bool bReset = Scenario.StartsWith(TEXT("Reset"));
 	QuestTestFixtures::FCompileFixture Child(*(TEXT("/Temp/") + UniqueName()));
 	QuestTestFixtures::FCompileFixture A(*(TEXT("/Temp/") + UniqueName()));
@@ -2857,6 +2859,33 @@ bool FQuestGiveKeepsItsSession::RunTest(const FString& Scenario)
 	auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
 	const auto* WorldState = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
 	const auto* QuestState = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	if (Scenario == TEXT("Cancel") || Scenario == TEXT("CancelOnActivated"))
+	{
+		TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+		bool bCancelled = false;
+		auto Cancel = [&]
+		{
+			bCancelled = WorldState->HasFact(FQuestTagComposer::ResolveStateFactTag(Offered, EQuestStateLeaf::PendingGiver));
+			USimpleQuestBlueprintLibrary::DeactivateQuest(Game.World, Offered);
+		};
+		if (Scenario == TEXT("CancelOnActivated"))
+		{
+			Observer->OnAvailability = Cancel;
+			Giver->OnGiveAvailabilityChanged.AddDynamic(Observer.Get(), &UQuestEditingStartObserver::OnOffersChanged);
+		}
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Child.Graph);
+		Observer->OnAvailability = nullptr;
+		Giver->OnGiveAvailabilityChanged.RemoveDynamic(Observer.Get(), &UQuestEditingStartObserver::OnOffersChanged);
+		if (Scenario == TEXT("Cancel")) Cancel();
+		TestTrue(TEXT("A pending offer existed when the designer cancelled it"), bCancelled);
+		TestFalse(TEXT("No availability remains after cancellation"), Giver->IsQuestEnabled(Offered));
+		FSimpleQuestSaveSnapshot Saved;
+		if (!TestEqual(TEXT("Cancellation settled"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Saved),
+			EQuestSnapshotCaptureResult::Captured)) return false;
+		TestFalse(TEXT("Cancellation releases the last pending child in the captured root"),
+			Saved.WorldFacts.Contains(FQuestTagComposer::ResolveStateFactTag(Child.Graph->GetIdentityTag(), EQuestStateLeaf::Live)));
+		return !HasAnyErrors();
+	}
 	UQuestlineGraph* First = nullptr;
 	TArray<TStrongObjectPtr<UQuestEditingStartObserver>> Listeners;
 	for (const auto& [Graph, Tag] : Placements)
@@ -2870,6 +2899,8 @@ bool FQuestGiveKeepsItsSession::RunTest(const FString& Scenario)
 			if (First) return;
 			First = Graph;
 			if (bReset) USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+			else if (bCancelOther)
+				USimpleQuestBlueprintLibrary::DeactivateQuest(Game.World, Placements[Graph == A.Graph ? 1 : 0].Value);
 			else if (bTwoPlacements) USimpleQuestBlueprintLibrary::EndQuestlineRun(Game.World, Graph);
 		};
 		Signals->SubscribeMessage(Pending, Listener.Get(), &UQuestEditingStartObserver::ObserveFactRemoved,
@@ -2895,7 +2926,7 @@ bool FQuestGiveKeepsItsSession::RunTest(const FString& Scenario)
 		USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Snapshot), EQuestSnapshotCaptureResult::Captured)) return false;
 	for (const auto& [Graph, Tag] : Placements)
 	{
-		const bool bExpected = !bReset && (!bTwoPlacements || Graph != First);
+		const bool bExpected = !bReset && (!bTwoPlacements || (bCancelOther ? Graph == First : Graph != First));
 		const UQuestObjective* Objective = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Game.World, Tag);
 		TestEqual(TEXT("Only an accepted current placement owns an objective"), Objective && Objective->GetOwningStepTag() == Tag, bExpected);
 		TestEqual(TEXT("No superseded request writes a new Entry"), QuestState->GetEntryCount(Tag), bExpected ? 1 : 0);

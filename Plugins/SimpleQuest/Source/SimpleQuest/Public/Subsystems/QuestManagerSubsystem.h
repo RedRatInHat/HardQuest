@@ -615,7 +615,7 @@ private:
 	UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
 	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
 	FQuestRunToken CaptureRun(UQuestlineGraph* Root, UQuestStep* ActiveStep = nullptr) const;
-	enum class ETargetScope : uint8 { Run, LiveObjective };
+	enum class ETargetScope : uint8 { Run, LiveObjective, PendingOffer };
 	FQuestDispatchTargets CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags,
 		ETargetScope Scope = ETargetScope::Run) const;
 	// Both watched channels and class filters describe one fire, regardless of the number of matching names.
@@ -990,7 +990,7 @@ private:
 	void SetQuestResolved(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, EQuestResolutionSource Source,
 		const FOriginatingEventID& OriginatingEventID = {}, bool bWrapperCompletion = false);
 	void SetQuestPendingGiver(FGameplayTag QuestTag);
-	void ClearQuestPendingGiver(FGameplayTag QuestTag);
+	FQuestRunToken ClearQuestPendingGiver(FGameplayTag QuestTag);
 
 	/**
 	 * Tears down an active or pending-giver node: cancels objectives, clears WorldState facts, writes Deactivated, then
