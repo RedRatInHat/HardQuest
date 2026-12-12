@@ -360,8 +360,30 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 		if (IsWiring(Edge)) { const FQuestDataEdge C = Canonical(Edge, true); IncomingById.Add(QuestWireIdentity(C), C); }
 	}
 
-	for (const TPair<FString, FQuestDataEdge>& Pair : IncomingById) { if (!LiveById.Contains(Pair.Key))     { OutAdded.Add(Pair.Value); } }
-	for (const TPair<FString, FQuestDataEdge>& Pair : LiveById)     { if (!IncomingById.Contains(Pair.Key)) { OutRemoved.Add(Pair.Value); } }
+	// Logical identity ignores the ordinal of interchangeable inputs. A wire that survives
+	// logically may still need to move when its physical input disappears. Plan both sides
+	// before reconstruction so the editor never has to preserve a linked orphan.
+	for (const auto& [Id, Edge] : IncomingById)
+	{
+		const FQuestDataEdge* Existing = LiveById.Find(Id);
+		if (!Existing)
+		{
+			OutAdded.Add(Edge);
+			continue;
+		}
+		const auto* Layout = IncomingPinLayouts ? IncomingPinLayouts->FindRef(Edge.To) : nullptr;
+		const auto* Destination = NodeByGuid.FindRef(Edge.To);
+		auto* Source = const_cast<UQuestlineNodeBase*>(NodeByGuid.FindRef(Edge.From));
+		if (!Layout || !Destination || !Source) continue;
+		const auto* Output = ResolveQuestSourcePin(Source, Existing->Type);
+		const auto* Input = Output ? ResolveQuestInput(*Destination, Output->PinType.PinCategory,
+			Existing->Type, EQuestInputUse::Disconnect, Output) : nullptr;
+		if (!Input || Layout->FindPin(Input->PinName, EGPD_Input)) continue;
+		if (!ResolveQuestInput(*Layout, Output->PinType.PinCategory, Edge.Type, EQuestInputUse::Preview)) continue;
+		OutRemoved.Add(*Existing);
+		OutAdded.Add(Edge);
+	}
+	for (const auto& [Id, Edge] : LiveById) if (!IncomingById.Contains(Id)) OutRemoved.Add(Edge);
 
 	auto ByIdentity = [](const FQuestDataEdge& A, const FQuestDataEdge& B)
 	{

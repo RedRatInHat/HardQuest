@@ -81,20 +81,6 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 			"destination does not model it"), *Column, *RowStruct->GetName()));
 	}
 
-	// Two nodes answering to one key would plan two writes to one row, the second silently winning. Refused by key, the
-	// same shape the inbound direction uses, so neither claimant is acted on rather than one being picked by iteration order.
-	TSet<FString> Seen;
-	for (const FQuestDataRow& Row : Content->Rows)
-	{
-		if (Seen.Contains(Row.Key)) { OutPlan.AmbiguousKeys.AddUnique(Row.Key); }
-		Seen.Add(Row.Key);
-	}
-	for (const FString& Key : OutPlan.AmbiguousKeys)
-	{
-		OutPlan.Warnings.Add(FString::Printf(TEXT("'%s' names more than one row - that row is not planned. Clear the "
-			"import provenance on the duplicate to resolve it."), *Key));
-	}
-
 	const TMap<FName, uint8*>& ExistingRows = Destination.GetRowMap();
 
 	// WHERE A ROW LIVES vs WHAT IT IS CALLED. A DataTable's row NAME belongs to the studio; when the recipe names a
@@ -145,6 +131,27 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 		}
 	}
 
+	// Names are case-insensitive in a DataTable. Reserve the resolved write addresses
+	// before diffing so no iterator order can give one claimant ownership of a row.
+	TMap<FName, FString> Claimed;
+	auto Address = [&RowNameByKey](const FString& Key)
+	{
+		const auto* Existing = RowNameByKey.Find(Key);
+		return Existing ? *Existing : FName(*Key);
+	};
+	for (const auto& Row : Content->Rows)
+	{
+		const FName Name = Address(Row.Key);
+		if (const FString* Other = Claimed.Find(Name))
+		{
+			OutPlan.AmbiguousKeys.AddUnique(*Other);
+			OutPlan.AmbiguousKeys.AddUnique(Row.Key);
+			OutPlan.Refusals.Add(FString::Printf(TEXT("Keys '%s' and '%s' target the same table row '%s'."),
+				**Other, *Row.Key, *Name.ToString()));
+		}
+		else Claimed.Add(Name, Row.Key);
+	}
+
 	for (const FQuestDataRow& Row : Content->Rows)
 	{
 		if (OutPlan.AmbiguousKeys.Contains(Row.Key)) continue;
@@ -153,30 +160,9 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 		Entry.Key       = Row.Key;
 		Entry.ClassName = Mapping.DiscriminatorColumn.IsNone() ? FString() : Row.Get(Mapping.DiscriminatorColumn.ToString());
 
-		// Matched by KEY COLUMN when the recipe names one, by row name otherwise. Deliberately not both: a row whose
-		// NAME happens to equal our key while its key CELL says otherwise is somebody else's row, and writing into it
-		// on a coincidence is the failure this whole match exists to avoid.
-		uint8* const* Existing = nullptr;
-		FName RowName;
-		if (KeyProp)
-		{
-			if (const FName* Matched = RowNameByKey.Find(Row.Key))
-			{
-				RowName  = *Matched;
-				Existing = ExistingRows.Find(RowName);
-			}
-			else
-			{
-				// A create. Their key becomes the new row's name too - readable, stable, and it stops mattering the
-				// moment the key column exists, since nothing matches on the name any more.
-				RowName = FName(*Row.Key);
-			}
-		}
-		else
-		{
-			RowName  = FName(*Row.Key);
-			Existing = ExistingRows.Find(RowName);
-		}
+		const FName RowName = Address(Row.Key);
+		const bool bMatches = !KeyProp || RowNameByKey.Contains(Row.Key);
+		uint8* const* Existing = bMatches ? ExistingRows.Find(RowName) : nullptr;
 		Entry.DestinationRowName = RowName;
 
 		if (!Existing || !*Existing)
@@ -217,8 +203,8 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 	for (const TPair<FName, uint8*>& Existing : ExistingRows)
 	{
 		// Claimed on the SAME basis the match used, or the count contradicts the plan sitting above it.
-		const FString Claimable = (KeyProp && Existing.Value) ? ReadKeyCell(KeyProp, Existing.Value) : Existing.Key.ToString();
-		if (!Seen.Contains(Claimable)) { ++OutPlan.UnclaimedRowCount; }
+		const FString* Key = Claimed.Find(Existing.Key);
+		if (!Key || (KeyProp && Existing.Value && *Key != ReadKeyCell(KeyProp, Existing.Value))) ++OutPlan.UnclaimedRowCount;
 	}
 
 	// A flat row struct cannot hold these, and the reverse mapping deliberately leaves them out of the content table.

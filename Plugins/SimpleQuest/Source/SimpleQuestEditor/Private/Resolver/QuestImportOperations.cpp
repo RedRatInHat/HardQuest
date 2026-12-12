@@ -190,14 +190,27 @@ void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& B
 	ApplyQuestPlan(Target, Out.Plan, Bundle, NodeRowsByKey, Out.ApplyResult, Options);
 	if (Out.ApplyResult.bRefused) Out.Plan.Refusals.Append(Out.ApplyResult.Skipped);
 
-	// A no-op describes the editable data only. The last successful runtime image may be older.
-	const uint32 Published = Target.GetCompiledSourceHash();
-	if (!Out.ApplyResult.bRefused && (Out.ApplyResult.ChangedAnything() || !Target.LastCompileErrors.IsEmpty()
-		|| !Published || Published != FQuestlineGraphCompiler::ComputeSourceHash(&Target)))
+	// Publication covers a connected group. A clean child does not prove its caller compiled.
+	if (!Out.ApplyResult.bRefused)
 	{
-		Out.ApplyResult.bCompileSucceeded =	ISimpleQuestEditorModule::Get().CompileQuestlineAndNeighborhood(&Target, Out.ApplyResult.GraphsCompiled);
+		auto& Editor = ISimpleQuestEditorModule::Get();
+		const auto NeedsCompile = [](UQuestlineGraph* Graph)
+		{
+			const uint32 Published = Graph->GetCompiledSourceHash();
+			return !Graph->LastCompileErrors.IsEmpty() || !Published
+				|| Published != FQuestlineGraphCompiler::ComputeSourceHash(Graph);
+		};
+		bool bCompile = Out.ApplyResult.ChangedAnything() || NeedsCompile(&Target);
+		if (!bCompile)
+		{
+			TArray<UQuestlineGraph*> Linked;
+			Editor.CollectLinkedNeighborhood(&Target, Linked);
+			bCompile = Linked.ContainsByPredicate(NeedsCompile);
+		}
+		if (bCompile)
+			Out.ApplyResult.bCompileSucceeded = Editor.CompileQuestlineAndNeighborhood(&Target, Out.ApplyResult.GraphsCompiled);
 	}
-	
+
 	Out.bApplied = !Out.ApplyResult.bRefused;
 	Out.Plan.Execution = Out.ApplyResult;
 	if (!Out.ApplyResult.bRefused)

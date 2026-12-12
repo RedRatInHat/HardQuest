@@ -12,6 +12,7 @@
 #include "Resolver/QuestMappingSource.h"
 #include "Resolver/QuestReflectionUtils.h"
 #include "Quests/QuestlineGraph.h"
+#include "Nodes/QuestlineNode_Quest.h"
 #include "SimpleQuestLog.h"
 #include "Utilities/SimpleQuestEditorUtils.h"
 
@@ -19,6 +20,42 @@ FString QuestGraphLevel(const FQuestDataRow& Row)
 {
 	const FString Level = Row.Get(TEXT("graph"));
 	return Level.IsEmpty() ? TEXT("root") : Level;
+}
+
+bool ValidateQuestGraphLevels(const TMap<FString, const FQuestDataRow*>& Rows, FString& Error)
+{
+	// A container introduces a level named by its key. The implicit outer level already
+	// owns "root". A leaf can still use that key without introducing a second level.
+	if (const auto* Root = Rows.FindRef(TEXT("root")))
+	{
+		UClass* Type = ResolveQuestBundleClass(Root->Get(TEXT("class")));
+		if (Type && Type->IsChildOf(UQuestlineNode_Quest::StaticClass()))
+		{
+			Error = TEXT("Container key 'root' is reserved for the outer graph. Give the container a unique key.");
+			return false;
+		}
+	}
+	// A partial import can reference an existing parent outside the bundle.
+	TSet<FString> Verified;
+	for (const auto& Pair : Rows)
+	{
+		TSet<FString> Path;
+		FString Level = QuestGraphLevel(*Pair.Value);
+		while (Level != TEXT("root") && !Verified.Contains(Level))
+		{
+			const auto* Parent = Rows.FindRef(Level);
+			if (!Parent) break;
+			if (Path.Contains(Level))
+			{
+				Error = FString::Printf(TEXT("Cyclic graph ownership at '%s'."), *Level);
+				return false;
+			}
+			Path.Add(Level);
+			Level = QuestGraphLevel(*Parent);
+		}
+		Verified.Append(Path);
+	}
+	return true;
 }
 
 void QuestBundle_NormalizeLegacyRewards(FQuestDataBundle& Bundle)
@@ -110,6 +147,8 @@ bool QuestBundle_Validate(const FQuestDataBundle& Bundle,
 			if (!bIsChild && !bIsSelf) NodeRowsByKey.Add(R.Key, &R);
 		}
 	}
+
+	if (!ValidateQuestGraphLevels(NodeRowsByKey, OutError)) return false;
 
 	// Validate every edge endpoint resolves to a known key (node, self, or child).
 	for (const FQuestDataEdge& E : Bundle.Edges)

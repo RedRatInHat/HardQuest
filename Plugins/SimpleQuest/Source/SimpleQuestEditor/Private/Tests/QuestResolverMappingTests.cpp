@@ -38,6 +38,7 @@
 #include "Nodes/QuestlineNode_Exit.h"
 #include "Nodes/QuestlineNode_Knot.h"
 #include "Nodes/QuestlineNode_Quest.h"
+#include "Nodes/QuestlineNode_LinkedQuestline.h"
 #include "Nodes/QuestlineNode_Step.h"
 #include "Nodes/Utility/QuestlineNode_Reward.h"
 #include "Objectives/CountingQuestObjective.h"
@@ -1514,6 +1515,15 @@ bool FQuestResolver_ApplyImplicitRoot::RunTest(const FString&)
 	ImportQuestGraphLevel(Fresh->QuestlineEdGraph, TEXT("root"), Bundle, Rows, Nodes, Used, Warnings);
 	TestTrue(TEXT("Fresh and updated graphs agree about the implicit root"), Nodes.Contains(TEXT("kill_boss"))
 		&& Nodes.FindRef(TEXT("kill_boss"))->GetGraph() == Fresh->QuestlineEdGraph);
+	// A graph named by its own implicit level is invalid before either creation or mutation.
+	FQuestDataBundle Recursive;
+	AddRow(Recursive.TablesByType.Add(TEXT("questline_graph")), TEXT("self"), {});
+	AddRow(Recursive.TablesByType.Add(TEXT("content")), TEXT("root"), {{TEXT("class"), TEXT("QuestlineNode_Quest")}});
+	TMap<FString, const FQuestDataRow*> RecursiveRows;
+	TSet<FString> Keys;
+	FString Error;
+	TestTrue(TEXT("A container cannot be its own implicit root"),
+		!QuestBundle_Validate(Recursive, RecursiveRows, Keys, Error) && Error.Contains(TEXT("root")));
 	return TestTrue(TEXT("A normalized row without a graph field is created in the root"),
 		!Result.bRefused && Result.EntitiesCreated == 1)
 		&& TestTrue(TEXT("An implicit root never claims an unrelated row for deletion"), Root->Nodes.Contains(Unmentioned));
@@ -1576,7 +1586,7 @@ bool FQuestResolver_ConditionShape::RunTest(const FString& Kind)
 		PlanQuestInPlace(*Graph, Bundle, Rows, {}, Plan);
 		FQuestApplyResult Result;
 		ApplyQuestPlan(*Graph, Plan, Bundle, Rows, Result, FQuestApplyOptions());
-		if (Result.bRefused || Result.EdgesChanged != ExpectedWires)
+		if (Result.bRefused || (ExpectedWires >= 0 && Result.EdgesChanged != ExpectedWires))
 			return TestTrue(*(TEXT("Expected planned condition wires: ") + FString::Join(Plan.Refusals, TEXT(", ")) +
 				FString::Join(Result.Skipped, TEXT(", "))), false);
 		return true;
@@ -1605,7 +1615,19 @@ bool FQuestResolver_ConditionShape::RunTest(const FString& Kind)
 	Args.TopLevelFlags = RF_Public | RF_Standalone;
 	if (!IFileManager::Get().MakeDirectory(*Directory, true) || !UPackage::SavePackage(Graph->GetPackage(), Graph, *File, Args)) return false;
 	const auto* Copy = QuestTestFixtures::ReadBack(*Graph);
-	return TestTrue(TEXT("The third input is wired on a new load from disk"), Copy && Copy != Graph && Wired(JoinNode(Copy)));
+	if (!TestTrue(TEXT("The third input is wired on a new load from disk"), Copy && Copy != Graph && Wired(JoinNode(Copy)))) return false;
+
+	// Remove the first source, leaving a surviving wire on the input whose index goes away.
+	Content.Rows[0].Cells.Add(TEXT("ConditionPinCount"), FQuestDataValue::MakeNumber(TEXT("2")));
+	Bundle.Edges.RemoveAt(0);
+	if (!Apply(-1)) return false;
+	int32 WiredInputs = 0;
+	for (auto* Pin : JoinNode(Graph)->Pins)
+	{
+		if (!TestFalse(TEXT("Shrinking leaves no orphaned pins"), Pin->bOrphanedPin)) return false;
+		if (Pin->Direction == EGPD_Input && Pin->LinkedTo.Num() == 1 && Pin->LinkedTo[0]->LinkedTo.Contains(Pin)) ++WiredInputs;
+	}
+	return TestEqual(TEXT("Both surviving sources are wired"), WiredInputs, 2) && Apply(0);
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_CompileRetry, "SimpleQuest.Resolver.Apply.CompileRetry", TestFlags)
@@ -1632,6 +1654,34 @@ bool FQuestResolver_CompileRetry::RunTest(const FString&)
 		QuestImport_ApplyInPlace(*Fixture.Graph, Bundle, Rows, Out);
 		if (!TestTrue(TEXT("The edit was applied exactly once"), Out.bApplied && Out.ApplyResult.ChangedAnything() == (Pass == 0))) return false;
 		TestFalse(TEXT("Repeating the unchanged source cannot turn a failed compile into success"), Out.ApplyResult.bCompileSucceeded);
+	}
+
+	// Repair the imported graph, but leave a compile failure only in its registered caller.
+	Step->ObjectiveClass = Steps[1]->ObjectiveClass;
+	QuestTestFixtures::FCompileFixture Parent(*(TEXT("/Temp/Caller_") + ID));
+	Parent.Graph->SetQuestlineID(TEXT("Caller_") + ID);
+	auto* Root = Parent.Graph->QuestlineEdGraph.Get();
+	auto* Link = NewObject<UQuestlineNode_LinkedQuestline>(Root, NAME_None, RF_Transactional);
+	Link->CreateNewGuid();
+	Link->NodeLabel = INVTEXT("Child");
+	Link->LinkedGraph = Fixture.Graph;
+	Root->AddNode(Link);
+	Link->PostPlacedNewNode();
+	Link->AllocateDefaultPins();
+	TArray<UQuestlineNode_Step*> CallerSteps;
+	Root->GetNodesOfClass(CallerSteps);
+	CallerSteps[0]->ObjectiveClass = nullptr;
+	FAssetRegistryModule::AssetCreated(Parent.Graph);
+	ON_SCOPE_EXIT { FAssetRegistryModule::AssetDeleted(Parent.Graph); };
+	AddExpectedError(TEXT("has no Objective Class assigned"), EAutomationExpectedErrorFlags::Contains, 2);
+	for (int32 Pass = 0; Pass < 2; ++Pass)
+	{
+		FQuestImportOutcome Out;
+		PlanQuestInPlace(*Fixture.Graph, Bundle, Rows, {}, Out.Plan);
+		QuestImport_ApplyInPlace(*Fixture.Graph, Bundle, Rows, Out);
+		if (!TestTrue(TEXT("A failed caller keeps the import unpublished on retry"),
+			Out.bApplied && !Out.ApplyResult.bCompileSucceeded && Out.ApplyResult.GraphsCompiled == 2
+			&& Fixture.Graph->LastCompileErrors.IsEmpty() && !Parent.Graph->LastCompileErrors.IsEmpty())) return false;
 	}
 	return true;
 }
@@ -4260,6 +4310,21 @@ bool FQuestResolver_RowPlanRefusesUnwritableAndAmbiguous::RunTest(const FString&
 	TestTrue(TEXT("A duplicated destination key refuses publication without choosing a row"),
 		KeyPlan.AmbiguousKeys.Contains(TEXT("kill_boss")) && !KeyPlan.Refusals.IsEmpty()
 		&& !KeyPlan.Entries.ContainsByPredicate([](const auto& Entry) { return Entry.Key == TEXT("kill_boss"); }));
+
+	// Equal destination row names can originate from different source strings, even in an empty table.
+	auto* EmptyTable = NewObject<UDataTable>();
+	EmptyTable->RowStruct = Table->RowStruct;
+	FQuestDataBundle Colliding;
+	auto& CaseRows = Colliding.TablesByType.Add(TEXT("content"));
+	for (const TCHAR* Key : {TEXT("boss"), TEXT("Boss")}) AddRow(CaseRows, Key, {{TEXT("type"), TEXT("step")}});
+	for (auto* Recipe : {Mapping, Keyed})
+	{
+		FQuestInPlacePlan CasePlan;
+		PlanQuestRowsIntoTable(Colliding, *EmptyTable, *Recipe, CasePlan);
+		TestTrue(TEXT("An FName collision cannot publish either row"),
+			!CasePlan.Refusals.IsEmpty() && !CasePlan.Entries.ContainsByPredicate(
+				[](const auto& Entry) { return Entry.DestinationRowName == FName(TEXT("boss")); }));
+	}
 
 	// A table with no row struct has no layout to write into at all - refused before any row is examined.
 	UDataTable* NoStruct = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanNoStruct"));

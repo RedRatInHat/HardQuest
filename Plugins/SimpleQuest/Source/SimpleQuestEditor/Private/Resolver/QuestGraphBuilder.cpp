@@ -94,6 +94,11 @@ void ImportQuestGraphLevel(UEdGraph* TargetGraph, const FString& GraphCell, cons
 	{
 		const FQuestDataRow* Row = Pair.Value;
 		if (QuestGraphLevel(*Row) != GraphCell) continue;
+		if (NodeByKey.Contains(Row->Key))
+		{
+			Warnings.Add(FString::Printf(TEXT("Duplicate or recursive node '%s'."), *Row->Key));
+			continue;
+		}
 
 		UEdGraphNode* Node = SpawnQuestNodeFromRow(TargetGraph, *Row, Bundle, NodeByKey, Consumed, Warnings);
 		if (!Node) continue;

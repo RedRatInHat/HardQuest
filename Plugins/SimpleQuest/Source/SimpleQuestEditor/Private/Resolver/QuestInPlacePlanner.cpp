@@ -57,6 +57,12 @@ namespace
 void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bundle, const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, const TArray<FString>& ReadWarnings, FQuestInPlacePlan& OutPlan, const FQuestAbsentPolicyResolver& Policies)
 {
 	OutPlan.Warnings = ReadWarnings;
+	FString LevelError;
+	if (!ValidateQuestGraphLevels(NodeRowsByKey, LevelError))
+	{
+		OutPlan.Refusals.Add(MoveTemp(LevelError));
+		return;
+	}
 
 	// The questline's own authored properties. A re-import writes these exactly as it writes a node's, so a plan that
 	// describes only nodes would report an unchanged questline while a rename was pending.
