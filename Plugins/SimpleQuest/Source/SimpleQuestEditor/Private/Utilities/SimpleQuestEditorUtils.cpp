@@ -598,6 +598,7 @@ namespace
 int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(UObject* Object, const TMap<FName, FName>& Renames)
 {
 	if (!Object || Renames.Num() == 0) return 0;
+	if (Object->GetPackage()->HasAnyPackageFlags(PKG_ForDiffing | PKG_PlayInEditor)) return 0;
 
 	bool bRecorded = false;
 	const auto RecordObject = [Object, &bRecorded]
@@ -1300,6 +1301,8 @@ bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName
 			OutError = FString::Printf(TEXT("Cannot check ObservedTags in '%s' before publishing this rename: the saved package could not be read."), *SourceName);
 			return true;
 		}
+		// The loader can replace the flags on an instanced package with those of the saved package.
+		Inspection->SetPackageFlags(PKG_ForDiffing);
 		bool bConflict = false;
 		ForEachObjectWithOuter(Inspection, [&](UObject* Object)
 		{

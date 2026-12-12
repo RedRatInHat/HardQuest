@@ -2096,6 +2096,8 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		TestEqual(TEXT("The failed write leaves the live reference alone"), TableTag(), Old);
 		TestEqual(TEXT("The failed write leaves the cold reference alone"), ReloadReference(), Old);
 	}
+	if (bLateLoad && !bManualEdit && !TestNull(TEXT("Publishing a rename leaves an unloaded consumer unloaded"),
+		LatePath.ResolveObject())) return false;
 	if (bSecondRename)
 	{
 		ON_SCOPE_EXIT { FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({New.GetTagName()}); };
