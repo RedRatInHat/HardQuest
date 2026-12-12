@@ -2085,14 +2085,21 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_GroupedTagRenameUndo, "SimpleQuest.Resolver.Apply.GroupedTagRenameUndo", TestFlags)
 void FQuestResolver_GroupedTagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("LateJSON"), TEXT("LateTSV"), TEXT("ChainTSV"), TEXT("ResidentTSV"), TEXT("ManualTSV"), TEXT("SeparateTSV")};
+	Commands = {TEXT("LateJSON"), TEXT("LateTSV"), TEXT("ChainTSV"), TEXT("ResidentTSV"), TEXT("ManualTSV"), TEXT("SeparateTSV")};
+#if PLATFORM_WINDOWS
+	Commands.Append({TEXT("RetryChainTSV"), TEXT("RetryTwoTSV"), TEXT("DeferredJSON"), TEXT("DeferredTSV")});
+#endif
+	Names = Commands;
 }
 
 bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 {
-	const bool bChain = Scenario.StartsWith(TEXT("Chain"));
+	const bool bChain = Scenario.StartsWith(TEXT("Chain")) || Scenario == TEXT("RetryChainTSV");
+	const bool bRetryFirst = Scenario.StartsWith(TEXT("Retry"));
+	const bool bRetrySecond = Scenario.StartsWith(TEXT("Deferred"));
+	const bool bRetry = bRetryFirst || bRetrySecond;
 	const bool bManual = Scenario.StartsWith(TEXT("Manual"));
-	const bool bResident = bManual || Scenario.StartsWith(TEXT("Resident"));
+	const bool bResident = bRetry || bManual || Scenario.StartsWith(TEXT("Resident"));
 	const bool bSeparate = Scenario.StartsWith(TEXT("Separate"));
 	const FString Format = Scenario.EndsWith(TEXT("JSON")) ? TEXT("JSON") : TEXT("TSV");
 	const FString ID = TEXT("GroupedUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
@@ -2216,16 +2223,44 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 
 	TOptional<FScopedTransaction> Group;
 	if (!bSeparate) Group.Emplace(INVTEXT("Apply two quest data changes"));
+	const FString TagConfig = FPaths::ProjectConfigDir() / TEXT("DefaultGameplayTags.ini");
+	auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
+	const bool bWasReadOnly = Platform.IsReadOnly(*TagConfig);
+	ON_SCOPE_EXIT { if (bRetry) Platform.SetReadOnly(*TagConfig, bWasReadOnly); };
+	const auto LockPublication = [&]
+	{
+		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, 1);
+		return TestTrue(TEXT("A publication cannot write its INI file"), Platform.SetReadOnly(*TagConfig, true));
+	};
+	if (bRetryFirst && !LockPublication()) return false;
 	if (!Rename(*First.Graph, *StepA, TEXT("FirstName"))) return false;
+	if (bRetryFirst && !TestTrue(TEXT("The second Apply can retry the first publication"), Platform.SetReadOnly(*TagConfig, bWasReadOnly))) return false;
 	if (!bResident)
 	{
 		if (!TestNull(TEXT("The first Apply leaves the saved table cold"), TablePath.ResolveObject())) return false;
 		Table = Cast<UDataTable>(TablePath.TryLoad());
 	}
-	if (!TestTrue(TEXT("The intervening load uses only the first redirect"), Table && ReadRow(*Table, FirstRow) == B1
-		&& (bChain || ReadRow(*Table, SecondRow) == A2))) return false;
+	const FGameplayTag Between = bRetryFirst ? A1 : B1;
+	if (!TestTrue(TEXT("The table reflects the current publication before the second Apply"),
+		Table && ReadRow(*Table, FirstRow) == Between && (bChain || ReadRow(*Table, SecondRow) == A2))) return false;
+	if (bRetrySecond && !LockPublication()) return false;
 	if (!Rename(Second, *StepB, SecondLabel)) return false;
 	Group.Reset();
+	if (bRetrySecond)
+	{
+		if (!TestEqual(TEXT("The second change has no effect on the table until publication"), ReadRow(*Table, SecondRow), A2)
+			|| !TestTrue(TEXT("A later compile can retry publication"), Platform.SetReadOnly(*TagConfig, bWasReadOnly))) return false;
+		QuestTestFixtures::FCompileFixture Peer(*(TEXT("/Temp/") + ID + TEXT("_Peer")));
+		Peer.Graph->SetQuestlineID(ID + TEXT("_Peer"));
+		int32 Count = 0;
+		if (!TestTrue(TEXT("An independent public compile retries after the original transaction closes"),
+			Module.CompileQuestlineAndNeighborhood(Peer.Graph, Count) && Count > 0)) return false;
+	}
+	const auto HasExport = [](const UQuestlineGraph& Graph, FGameplayTag Tag, const UQuestlineNode_Step& Step)
+	{
+		const auto* Node = Graph.GetCompiledNodes().FindRef(Tag.GetTagName()).Get();
+		return Node && Node->GetOuter() == &Graph && Node->GetAuthoredNodeGuid() == Step.QuestGuid;
+	};
 	const auto Verify = [&](FGameplayTag ExpectedGraphA, FGameplayTag ExpectedGraphB, FGameplayTag ExpectedFirst,
 		FGameplayTag ExpectedSecond, FGameplayTag ExpectedDirect)
 	{
@@ -2233,8 +2268,7 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 		auto& Tags = UGameplayTagsManager::Get();
 		return Tags.ImportSingleGameplayTag(PublishedA, A1.GetTagName()) && PublishedA == ExpectedGraphA
 			&& Tags.ImportSingleGameplayTag(PublishedB, A2.GetTagName()) && PublishedB == ExpectedGraphB
-			&& First.Graph->GetCompiledNodes().Contains(ExpectedGraphA.GetTagName())
-			&& Second.GetCompiledNodes().Contains(ExpectedGraphB.GetTagName())
+			&& HasExport(*First.Graph, ExpectedGraphA, *StepA) && HasExport(Second, ExpectedGraphB, *StepB)
 			&& ReadRow(*Table, FirstRow) == ExpectedFirst && (bChain || ReadRow(*Table, SecondRow) == ExpectedSecond)
 			&& ReadRow(*Table, DirectRow) == ExpectedDirect;
 	};

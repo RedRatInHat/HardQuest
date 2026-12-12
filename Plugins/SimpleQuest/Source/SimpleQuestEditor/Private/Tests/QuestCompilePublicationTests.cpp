@@ -11,6 +11,7 @@
 #include "EdGraph/EdGraph.h"
 #include "EdGraphNode_Comment.h"
 #include "Events/QuestActivationGroupTriggeredEvent.h"
+#include "Events/QuestGivenEvent.h"
 #include "Events/QuestUnblockedEvent.h"
 #include "Editor.h"
 #include "Engine/Engine.h"
@@ -18,6 +19,7 @@
 #include "Engine/World.h"
 #include "Framework/Commands/InputBindingManager.h"
 #include "Framework/Commands/UICommandList.h"
+#include "GameFramework/SaveGame.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
 #include "GameplayTagsSettings.h"
@@ -2891,7 +2893,8 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestGiveAllKeepsItsSession, "SimpleQuest.Run
 	QuestCompilePublicationTests::Flags)
 void FQuestGiveAllKeepsItsSession::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("AuthoredOrder"), TEXT("ResetAndRestart"), TEXT("RestartOneRoot")};
+	Names = Commands = {TEXT("AuthoredOrder"), TEXT("ResetAndRestart"), TEXT("RestartOneRoot"),
+		TEXT("CaptureAndSave"), TEXT("CaptureDuringNestedDispatch")};
 }
 
 bool FQuestGiveAllKeepsItsSession::RunTest(const FString& Scenario)
@@ -2899,7 +2902,10 @@ bool FQuestGiveAllKeepsItsSession::RunTest(const FString& Scenario)
 	using namespace QuestCompilePublicationTests;
 	const bool bReset = Scenario == TEXT("ResetAndRestart");
 	const bool bRestartRoot = Scenario == TEXT("RestartOneRoot");
-	QuestTestFixtures::FCompileFixture Main(*(TEXT("/Temp/") + UniqueName()));
+	const bool bSave = Scenario == TEXT("CaptureAndSave");
+	const bool bNested = Scenario == TEXT("CaptureDuringNestedDispatch");
+	const auto Fixture = MakeShared<QuestTestFixtures::FCompileFixture>(*(TEXT("/Temp/") + UniqueName()));
+	auto& Main = *Fixture;
 	QuestTestFixtures::FCompileFixture Other(*(TEXT("/Temp/") + UniqueName()));
 	Main.Graph->SetQuestlineID(UniqueName());
 	TArray<UQuestlineNode_Step*> Steps;
@@ -2919,7 +2925,8 @@ bool FQuestGiveAllKeepsItsSession::RunTest(const FString& Scenario)
 		Independent = StepTag(*Other.Graph, TEXT("First"));
 	}
 
-	const FQuestWorld Game;
+	const auto SourceGame = MakeShared<FQuestWorld>();
+	const FQuestWorld& Game = *SourceGame;
 	AActor* Owner = Game.World ? Game.World->SpawnActor<AActor>() : nullptr;
 	if (!TestNotNull(TEXT("An NPC exists in the quest world"), Owner)) return false;
 	auto* Giver = NewObject<UQuestGiverComponent>(Owner);
@@ -2942,13 +2949,63 @@ bool FQuestGiveAllKeepsItsSession::RunTest(const FString& Scenario)
 
 	const TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
 	Giver->OnQuestGiven.AddDynamic(Observer.Get(), &UQuestEditingStartObserver::OnQuestGiven);
+	ON_SCOPE_EXIT { Giver->OnQuestGiven.RemoveDynamic(Observer.Get(), &UQuestEditingStartObserver::OnQuestGiven); };
 	Observer->FirstStart = [&]
 	{
 		if (bReset) USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
 		else if (bRestartRoot) USimpleQuestBlueprintLibrary::EndQuestlineRun(Game.World, Main.Graph);
 		if (bReset || bRestartRoot) USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Main.Graph);
 	};
+
+	auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
+	const FGameplayTag GiveChannel = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Channel.Given"));
+	FDelegateHandle Listener;
+	ON_SCOPE_EXIT { if (Listener.IsValid()) Signals->UnsubscribeMessage(GiveChannel, Listener); };
+	const FString Slot = UniqueName();
+	UObject* Save = nullptr;
+	UFunction* RequestSave = nullptr;
+	if (bSave)
+	{
+		auto* SaveClass = FindObject<UClass>(nullptr, TEXT("/Script/SimpleQuest.QuickStartSaveSubsystem"));
+		Save = SaveClass ? Game.Instance->GetSubsystemBase(SaveClass) : nullptr;
+		RequestSave = Save ? Save->FindFunction(TEXT("RequestSave")) : nullptr;
+		if (!TestNotNull(TEXT("The game has a real QuickStart save entry point"), RequestSave)) return false;
+	}
+	int32 OfferedRequests = 0;
+	if (bSave || bNested)
+	{
+		const auto CheckBusy = [&]
+		{
+			FSimpleQuestSaveSnapshot Partial;
+			TestEqual(TEXT("A listener after the manager cannot capture an in-flight GiveAll"),
+				USimpleQuestBlueprintLibrary::TryCaptureQuestState(Game.World, Partial), EQuestSnapshotCaptureResult::Busy);
+			TestEqual(TEXT("A busy snapshot is invalid for saving"), Partial.Version, FSimpleQuestSaveSnapshot::InvalidVersion);
+		};
+		Observer->OnGiveRequest = [&, CheckBusy](const FQuestGivenEvent& Event)
+		{
+			++OfferedRequests;
+			CheckBusy();
+			if (Event.GetQuestTag() != First) return;
+			TestTrue(TEXT("This observer sees the first grant with the second still pending"), Game.IsActive(*Main.Graph, TEXT("First"))
+				&& Giver->GetEnabledQuests().HasTagExact(Second));
+			if (bNested)
+			{
+				Giver->GiveAllQuests();
+				CheckBusy();
+				return;
+			}
+			FStructOnScope Arguments(RequestSave);
+			auto* SlotName = FindFProperty<FStrProperty>(RequestSave, TEXT("SlotName"));
+			if (!TestNotNull(TEXT("The QuickStart action accepts a slot"), SlotName)) return;
+			*SlotName->ContainerPtrToValuePtr<FString>(Arguments.GetStructMemory()) = Slot;
+			Save->ProcessEvent(RequestSave, Arguments.GetStructMemory());
+			TestFalse(TEXT("The save cannot be written between the accepted requests"), UGameplayStatics::DoesSaveGameExist(Slot, 0));
+		};
+		Listener = Signals->SubscribeMessage(GiveChannel, Observer.Get(), &UQuestEditingStartObserver::ObserveGiveRequest,
+			FSignalRoutingDefaults::ExactOnly);
+	}
 	Giver->GiveAllQuests();
+	if (bSave || bNested) TestEqual(TEXT("The public request listener saw both grants"), OfferedRequests, 2);
 	TArray<FGameplayTag> ExpectedGives{First};
 	if (bRestartRoot) ExpectedGives.Add(Independent);
 	else if (!bReset) ExpectedGives.Add(Second);
@@ -2979,6 +3036,28 @@ bool FQuestGiveAllKeepsItsSession::RunTest(const FString& Scenario)
 			const bool bExpectedFact = Leaf == EQuestStateLeaf::PendingGiver ? !bLive : bLive;
 			TestEqual(TEXT("Captured state reflects just the accepted interaction"), Snapshot.WorldFacts.FindRef(Fact), bExpectedFact ? 1 : 0);
 		}
+	}
+	if (bSave && !HasAnyErrors())
+	{
+		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, SourceGame, Fixture, Slot, First, Second]
+		{
+			SourceGame->Instance->GetTimerManager().Tick(0.016f);
+			auto* SaveGame = UGameplayStatics::LoadGameFromSlot(Slot, 0);
+			const auto* Saved = SaveGame ? FindFProperty<FStructProperty>(SaveGame->GetClass(), TEXT("Snapshot")) : nullptr;
+			if (!TestTrue(TEXT("A later tick writes a complete QuickStart save"), Saved && Saved->Struct == FSimpleQuestSaveSnapshot::StaticStruct())) return;
+			const auto& SavedSnapshot = *Saved->ContainerPtrToValuePtr<FSimpleQuestSaveSnapshot>(SaveGame);
+			if (!TestTrue(TEXT("The saved slot identifies the granted questline"), SavedSnapshot.ActiveGraphs.Contains(FSoftObjectPath(Fixture->Graph)))) return;
+			const FQuestWorld Restored;
+			if (!TestNotNull(TEXT("A fresh world can consume the save"), Restored.World)) return;
+			if (!TestTrue(TEXT("The actual saved snapshot can be applied"),
+				USimpleQuestBlueprintLibrary::TryApplyQuestSnapshot(Restored.World, SavedSnapshot))) return;
+			USimpleQuestBlueprintLibrary::RestoreQuestGraphs(Restored.World);
+			for (FGameplayTag Tag : {First, Second})
+			{
+				const auto* Objective = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Restored.World, Tag);
+				TestTrue(TEXT("Both granted objectives are restored on their original steps"), Objective && Objective->GetOwningStepTag() == Tag);
+			}
+		}, 0.3f));
 	}
 	return !HasAnyErrors();
 }

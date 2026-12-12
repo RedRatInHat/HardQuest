@@ -957,7 +957,7 @@ void FSimpleQuestEditor::OnQuestUndoRedo()
 		RegisterCompiledTags(Package, Graph->GetCompiledQuestTags());
 		AccumulateCompiledDisplay(Graph);
 	}
-	FSimpleQuestEditorUtilities::ApplyRestoredTagReferences();
+	FSimpleQuestEditorUtilities::ReconcileTagReferencesAfterUndo();
 }
 
 void FSimpleQuestEditor::RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames)
@@ -1105,11 +1105,12 @@ void FSimpleQuestEditor::FlushTagRenames()
 			AttemptedTagRenameRetries.Add(Old);
 		}
 	}
-	if (!Previous.IsEmpty())
+	for (const auto& [Transaction, Renames] : Previous)
 	{
-		// Confirmed writes from earlier batches are independent of this editor operation.
-		const TGuardValue<ITransaction*> OutsideCurrentTransaction(GUndo, nullptr);
-		for (const auto& [Transaction, Renames] : Previous) PublishTagRenames(Renames, Transaction, true);
+		// A caller can group multiple compile batches in the same native transaction.
+		const bool bSameTransaction = FSimpleQuestEditorUtilities::IsTagRedirectTransactionActive(Transaction);
+		const TGuardValue<ITransaction*> OriginalTransaction(GUndo, bSameTransaction ? GUndo : nullptr);
+		PublishTagRenames(Renames, Transaction, !bSameTransaction);
 	}
 	PublishTagRenames(Current, BatchRenameTransaction, false);
 }

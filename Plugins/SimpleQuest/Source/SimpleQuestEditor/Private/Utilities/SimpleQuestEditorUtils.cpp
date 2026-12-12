@@ -743,6 +743,7 @@ struct FTagReferencePackageRevision
 
 struct FQuestTagRedirectTransaction
 {
+	FGuid NativeTransactionId;
 	TMap<FName, FName> Before;
 	TMap<FName, FName> After;
 	TArray<TSharedRef<FDeferredTagReferenceChange>> LateEdits;
@@ -765,7 +766,6 @@ namespace
 		}
 	};
 
-	TArray<TPair<TSharedRef<FDeferredTagReferenceChange>, bool>> RestoredTagReferences;
 	TArray<FRestoredTagLoad> RestoredTagLoads;
 	TArray<TWeakPtr<FQuestTagRedirectTransaction>> TagRedirectHistory;
 	FQuestTagRedirectTransaction* CapturingTagReferenceUndo = nullptr;
@@ -1261,14 +1261,18 @@ namespace
 					if (It.Value() == GetLoadedTagName(It.Key())) It.RemoveCurrent();
 				if (!Before.IsEmpty()) RestoredTagLoads.Add({Changes, MoveTemp(Before)});
 			}
-			// Retried writes have their own native object records. Replay only those records, in the same order as
-			// the publication on Redo and in reverse on Undo. In particular, a genuine destination is not a source.
+			// Replay delayed records here so UE orders them with the other records in the original transaction.
 			for (int32 Index = 0; Index < Changes->LateEdits.Num(); ++Index)
 			{
 				const auto& Late = Changes->LateEdits[bRedo ? Index : Changes->LateEdits.Num() - 1 - Index];
+				if (Late->bApplied == bRedo) continue;
 				bool bCanRestore = true;
 				for (FName Source : Late->Sources) bCanRestore &= Restored.Contains(Source);
-				if (bCanRestore) RestoredTagReferences.Emplace(Late, bRedo);
+				if (!bCanRestore) continue;
+				Late->Edit.BeginOperation();
+				Late->Edit.Apply();
+				Late->Edit.EndOperation();
+				Late->bApplied = bRedo;
 			}
 		}
 
@@ -1280,10 +1284,17 @@ TSharedPtr<FQuestTagRedirectTransaction> FSimpleQuestEditorUtilities::RecordTagR
 {
 	if (!GUndo) return nullptr;
 	const auto Changes = MakeShared<FQuestTagRedirectTransaction>();
+	Changes->NativeTransactionId = GUndo->GetContext().TransactionId;
 	TagRedirectHistory.RemoveAll([](const auto& Change) { return !Change.IsValid(); });
 	TagRedirectHistory.Add(Changes);
 	GUndo->StoreUndo(&Owner, MakeUnique<FTagRedirectChange>(Changes));
 	return Changes;
+}
+
+bool FSimpleQuestEditorUtilities::IsTagRedirectTransactionActive(const TSharedPtr<FQuestTagRedirectTransaction>& Transaction)
+{
+	return GUndo && Transaction && Transaction->NativeTransactionId.IsValid()
+		&& GUndo->GetContext().TransactionId == Transaction->NativeTransactionId;
 }
 
 void FSimpleQuestEditorUtilities::PreserveTagReferenceRevision(UObject* Asset, FObjectPreSaveContext Context)
@@ -1347,17 +1358,8 @@ void FSimpleQuestEditorUtilities::ConfirmTagReferenceRevisionSaved(FName Package
 	}
 }
 
-void FSimpleQuestEditorUtilities::ApplyRestoredTagReferences()
+void FSimpleQuestEditorUtilities::ReconcileTagReferencesAfterUndo()
 {
-	const auto Changes = MoveTemp(RestoredTagReferences);
-	for (const auto& [Late, bRedo] : Changes)
-	{
-		if (Late->bApplied == bRedo) continue;
-		Late->Edit.BeginOperation();
-		Late->Edit.Apply();
-		Late->Edit.EndOperation();
-		Late->bApplied = bRedo;
-	}
 	ReconcileTagLoads();
 }
 

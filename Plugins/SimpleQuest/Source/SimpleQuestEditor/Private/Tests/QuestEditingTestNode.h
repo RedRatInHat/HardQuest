@@ -13,6 +13,7 @@
 
 struct FWorldStateFactAddedEvent;
 struct FWorldStateFactRemovedEvent;
+struct FQuestGivenEvent;
 struct FQuestUnblockedEvent;
 
 /** Extension node with no editor/menu registration. Its identity must stay unique across a cut. */
@@ -51,12 +52,18 @@ public:
 	TArray<FGameplayTag> AddedFacts;
 	TArray<FGameplayTag> RemovedFacts;
 	TArray<TPair<FGameplayTag, TWeakObjectPtr<AActor>>> QuestGives;
+	TFunction<void(const FQuestGivenEvent&)> OnGiveRequest;
 
 	UFUNCTION()
 	void OnQuestGiven(FGameplayTag Tag, FQuestEventPayload Payload)
 	{
 		QuestGives.Emplace(Tag, Payload.Instigator);
 		RunOnce();
+	}
+
+	void ObserveGiveRequest(FGameplayTag, const FQuestGivenEvent& Event)
+	{
+		if (OnGiveRequest) OnGiveRequest(Event);
 	}
 
 	UFUNCTION()

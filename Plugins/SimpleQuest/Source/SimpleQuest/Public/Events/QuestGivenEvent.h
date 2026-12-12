@@ -29,7 +29,6 @@ struct FQuestGivenEvent : public FQuestEventBase
 	FQuestObjectiveActivationParams Params;
 
 private:
-	friend class UQuestGiverComponent;
 	friend class UQuestManagerSubsystem;
 
 	// GiveAll fixes these placements before delivering its first grant. A standalone Give resolves its own targets.

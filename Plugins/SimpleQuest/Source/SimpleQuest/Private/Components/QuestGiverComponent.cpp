@@ -339,26 +339,9 @@ void UQuestGiverComponent::GiveAllQuests(const FQuestObjectiveActivationParams& 
 	}
 
 	const UGameInstance* Game = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
-	const auto* Manager = Game ? Game->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
-	if (!Manager) return;
-	TArray<FQuestGivenEvent> Requests;
-	for (FGameplayTag QuestTag : QuestTagsToGive)
+	if (auto* Manager = Game ? Game->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
 	{
-		auto Targets = Manager->CaptureGiveTargets(QuestTag);
-		if (Targets.IsEmpty()) continue;
-		auto& Request = Requests.Emplace_GetRef(QuestTag, Context);
-		Request.AcceptedTargets.Emplace(MoveTemp(Targets));
-	}
-
-	// Earlier callbacks can change eligibility. Only deliver to placements that still belong to this interaction.
-	for (auto& Request : Requests)
-	{
-		const FGameplayTag QuestTag = Request.GetQuestTag();
-		if (QuestTagsToGive.HasTagExact(QuestTag) && EnabledQuestTags.HasTag(QuestTag)
-			&& Manager->HasCurrentActivationTarget(*Request.AcceptedTargets))
-		{
-			SubmitGiveRequest(MoveTemp(Request));
-		}
+		Manager->GiveEnabledQuests(*this, Context);
 	}
 }
 

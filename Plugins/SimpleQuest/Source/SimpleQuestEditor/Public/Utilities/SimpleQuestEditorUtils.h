@@ -329,11 +329,12 @@ public:
 		const TSharedPtr<FQuestTagRedirectTransaction>& Transaction = nullptr);
 	/** Rejects duplicate destination keys in any authored observer subscription map before publication. */
 	static bool FindObserverTagRenameConflict(const TMap<FName, FName>& Renames, FString& OutError);
+	static bool IsTagRedirectTransactionActive(const TSharedPtr<FQuestTagRedirectTransaction>& Transaction);
 	static int32 ApplyPublishedTagRenames(const TMap<FName, FName>& Renames,
 		const TSharedPtr<FQuestTagRedirectTransaction>& Owner, bool bDeferred);
 	static void PreserveTagReferenceRevision(UObject* Asset, class FObjectPreSaveContext Context);
 	static void ConfirmTagReferenceRevisionSaved(FName PackageName);
-	static void ApplyRestoredTagReferences();
+	static void ReconcileTagReferencesAfterUndo();
 	static bool HasPendingTagRedirectUndo();
 	static bool FlushPendingTagRedirectUndo();
 	

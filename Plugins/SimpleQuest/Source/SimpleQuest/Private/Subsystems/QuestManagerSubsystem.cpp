@@ -3755,6 +3755,31 @@ bool UQuestManagerSubsystem::HasCurrentActivationTarget(const TArray<TPair<FGame
     return Targets.ContainsByPredicate([this](const auto& Target) { return IsCurrentRun(Target.Value); });
 }
 
+void UQuestManagerSubsystem::GiveEnabledQuests(UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context)
+{
+    // A listener on the request channel can run after our per-grant handler while this interaction is still advancing.
+    const TGuardValue<bool> Updating(bAdvancingQuestState, true);
+    TArray<FQuestGivenEvent> Requests;
+    for (FGameplayTag QuestTag : Giver.GetQuestTagsToGive())
+    {
+        auto Targets = CaptureGiveTargets(QuestTag);
+        if (Targets.IsEmpty()) continue;
+        auto& Request = Requests.Emplace_GetRef(QuestTag, Context);
+        Request.AcceptedTargets.Emplace(MoveTemp(Targets));
+    }
+
+    // Earlier callbacks can change eligibility. Only deliver to placements that still belong to this interaction.
+    for (auto& Request : Requests)
+    {
+        const FGameplayTag QuestTag = Request.GetQuestTag();
+        if (Giver.GetQuestTagsToGive().HasTagExact(QuestTag) && Giver.IsQuestEnabled(QuestTag)
+            && HasCurrentActivationTarget(*Request.AcceptedTargets))
+        {
+            Giver.SubmitGiveRequest(MoveTemp(Request));
+        }
+    }
+}
+
 void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQuestGivenEvent& Event)
 {
     const FGameplayTag QuestTag = Event.GetQuestTag();

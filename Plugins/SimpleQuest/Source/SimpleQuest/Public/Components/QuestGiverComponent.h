@@ -312,6 +312,8 @@ protected:
 	virtual int32 RemoveTags(const TArray<FGameplayTag>& TagsToRemove) override;
 
 private:
+	friend class UQuestManagerSubsystem;
+
 	/**
 	 * Every one of these is the Giver's OWN subscription on a tag in QuestTagsToGive, so no handler needs to ask
 	 * whether the tag is one this component offers - the subscription set already answers that. The Giver owning

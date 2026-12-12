@@ -586,6 +586,7 @@ private:
 	TArray<TPair<FGameplayTag, FQuestRunToken>> CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags) const;
 	TArray<TPair<FGameplayTag, FQuestRunToken>> CaptureGiveTargets(FGameplayTag QuestTag) const;
 	bool HasCurrentActivationTarget(const TArray<TPair<FGameplayTag, FQuestRunToken>>& Targets) const;
+	void GiveEnabledQuests(UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context);
 	bool IsCurrentRun(const FQuestRunToken& Token) const;
 	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
 
