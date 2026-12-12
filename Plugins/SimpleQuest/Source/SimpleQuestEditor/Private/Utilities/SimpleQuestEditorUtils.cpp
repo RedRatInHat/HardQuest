@@ -3,6 +3,7 @@
 
 #include "Utilities/SimpleQuestEditorUtils.h"
 #include "DataTableEditorUtils.h"
+#include "DiffUtils.h"
 #include "SimpleQuestLog.h"
 #include "Editor.h"
 #include "Editor/Transactor.h"
@@ -1291,18 +1292,26 @@ bool FSimpleQuestEditorUtilities::FindObserverTagRenameConflict(const TMap<FName
 		if (const UPackage* Loaded = FindPackage(nullptr, *SourceName); Loaded && Loaded->IsFullyLoaded()) continue;
 		FPackagePath RequestedPath, Source;
 		if (!FPackagePath::TryFromPackageName(Name, RequestedPath) || !FPackageName::DoesPackageExist(RequestedPath, &Source)) continue;
-		UPackage* Inspection = CreatePackage(*(TEXT("/Temp/SimpleQuestObserverRename_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
-		Inspection->SetPackageFlags(PKG_ForDiffing);
-		FLinkerInstancingContext Context;
-		Context.AddPackageMapping(Name, Inspection->GetFName());
-		Inspection = LoadPackage(Inspection, Source, LOAD_DisableCompileOnLoad, nullptr, &Context);
+		const FString SourceFile = Source.GetLocalFullPath();
+		const FString DiffDirectory = FPaths::DiffDir();
+		IFileManager& Files = IFileManager::Get();
+		Files.MakeDirectory(*DiffDirectory, true);
+		const FString Extension = FPaths::GetExtension(SourceFile, true);
+		const FString DiffFile = FPaths::ConvertRelativePathToFull(
+			FPaths::CreateTempFilename(*DiffDirectory, TEXT("SimpleQuestObserverRename_"), *Extension));
+		if (Files.Copy(*DiffFile, *SourceFile, false) != COPY_OK)
+		{
+			OutError = FString::Printf(TEXT("Cannot check ObservedTags in '%s' before publishing this rename: the saved package could not be copied for inspection."), *SourceName);
+			return true;
+		}
+		ON_SCOPE_EXIT { Files.Delete(*DiffFile); };
+		// Follow the editor's diff loader so a saved reference is inspected without opening its original package.
+		UPackage* Inspection = DiffUtils::LoadPackageForDiff(FPackagePath::FromLocalPath(DiffFile), Source);
 		if (!Inspection)
 		{
 			OutError = FString::Printf(TEXT("Cannot check ObservedTags in '%s' before publishing this rename: the saved package could not be read."), *SourceName);
 			return true;
 		}
-		// The loader can replace the flags on an instanced package with those of the saved package.
-		Inspection->SetPackageFlags(PKG_ForDiffing);
 		bool bConflict = false;
 		ForEachObjectWithOuter(Inspection, [&](UObject* Object)
 		{
