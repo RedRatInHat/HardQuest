@@ -43,6 +43,7 @@
 #include "Framework/MultiBox/MultiBox.h"
 #include "GraphEditor.h"
 #include "HAL/FileManager.h"
+#include "HAL/PlatformProcess.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
@@ -490,8 +491,17 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 		if (!TestTrue(TEXT("Clipboard commands use the open menu"), Menu.Read(View, A) && Menu.Commands)) return;
 		if (!TestTrue(TEXT("Menu targets both selected source nodes"),
 			View.GetSelectedNodes().Contains(A) && View.GetSelectedNodes().Contains(B) && View.GetSelectedNodes().Num() == 2)) return;
-		if (!TestTrue(TEXT("Copy selected nodes"), Menu.Commands->TryExecuteAction(Generic.Copy.ToSharedRef()))) return;
-		Press(View, EKeys::V, true);
+		const FString FirstName = TEXT("Name=\"") + A->GetName() + TEXT("\"");
+		const FString SecondName = TEXT("Name=\"") + B->GetName() + TEXT("\"");
+		// Windows can briefly deny access to the shared clipboard. Retry only while the graph is unchanged.
+		for (int32 Attempt = 0; Attempt < 6 && Graph->Nodes.Num() == Before; ++Attempt)
+		{
+			if (Attempt > 0) FPlatformProcess::SleepNoStats(0.03f);
+			if (!TestTrue(TEXT("Copy selected nodes"), Menu.Commands->TryExecuteAction(Generic.Copy.ToSharedRef()))) return;
+			FString Contents;
+			FPlatformApplicationMisc::ClipboardPaste(Contents);
+			if (Contents.Contains(FirstName) && Contents.Contains(SecondName)) Press(View, EKeys::V, true);
+		}
 		if (!TestEqual(TEXT("Paste adds two nodes"), Graph->Nodes.Num(), Before + 2)) return;
 		const auto Copies = View.GetSelectedNodes();
 		if (!TestTrue(TEXT("Paste selects only the two new nodes"), Copies.Num() == 2 && !Copies.Contains(A) && !Copies.Contains(B))) return;

@@ -408,6 +408,9 @@ bool FQuestLinkedNeighborSave::RunTest(const FString&)
 	auto Parent = MakeShared<QuestTestFixtures::FCompileFixture>(*(Folder / TEXT("Parent")));
 	Child->Graph->SetQuestlineID(UniqueName());
 	Parent->Graph->SetQuestlineID(UniqueName());
+	TArray<UQuestlineNode_Step*> ChildSteps;
+	Child->Graph->QuestlineEdGraph->GetNodesOfClass(ChildSteps);
+	for (auto* ChildStep : ChildSteps) ChildStep->DisplayData = nullptr;
 	auto* Step = StartFirst(*Child->Graph);
 	if (!TestNotNull(TEXT("The linked child has a playable entry"), Step)) return false;
 	Step->QuestGuid = FGuid::NewGuid();
