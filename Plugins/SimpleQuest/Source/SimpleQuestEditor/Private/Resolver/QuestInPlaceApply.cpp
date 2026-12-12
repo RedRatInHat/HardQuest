@@ -100,17 +100,6 @@ static const FQuestApplyTarget* FindApplyTarget(const TMap<FString, FQuestApplyT
 	return Best;
 }
 
-/**
- * Properties that carry IDENTITY rather than configuration. QuestlineID is not a field - it is the questline's compiled
- * tag namespace, so rewriting it moves every tag the questline owns, invalidates save data keyed on them, and can
- * collide with another asset. A rename is a deliberate operation with consequences a property write cannot express, so
- * apply reports it and declines. The plan still SHOWS the difference; it simply is not something this step performs.
- */
-static bool IsIdentityBearingProperty(const FQuestApplyTarget& Target, const FString& PropertyName)
-{
-	return !Target.IsStructContents() && Target.Owner && Target.Owner->IsA<UQuestlineGraph>() && PropertyName == TEXT("QuestlineID");
-}
-
 int32 ApplyQuestChangesToObject(UObject* Owner, const FString& OwnerKey, const TArray<FQuestPropertyChange>& Changes,
 	TArray<FString>& OutSkipped, const UQuestlineGraph* CompiledSource)
 {
@@ -142,10 +131,10 @@ int32 ApplyQuestChangesToObject(UObject* Owner, const FString& OwnerKey, const T
 			continue;
 		}
 
-		if (IsIdentityBearingProperty(*Target, PropertyName))
+		const bool bQuestline = !Target->IsStructContents() && Target->Owner && Target->Owner->IsA<UQuestlineGraph>();
+		if (const auto* Reason = FQuestPropertyChange::WriteRestriction(bQuestline, PropertyName))
 		{
-			OutSkipped.Add(FString::Printf(TEXT("'%s' is identity-bearing - rewriting it would move the questline's compiled "
-				"tag namespace and orphan save data keyed on it. Rename deliberately instead."), *Change.Property));
+			OutSkipped.AddUnique(Reason);
 			continue;
 		}
 
@@ -318,7 +307,8 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 
 	// Shared by the create and move passes, consumed by the single pin-refresh below. Declared out here because a move
 	// can land in a container a create just made, and both have to reach the same refresh.
-	TMap<FString, UEdGraphNode*> PinRefreshTargets;
+	TMap<FString, UEdGraphNode*> CreatedNodes;
+	TSet<UEdGraph*> ChangedLevels;
 	TArray<FString> SpawnWarnings;
 
 	// CREATE before anything else: a container has to exist before nodes inside it, and wiring will reference new nodes.
@@ -363,10 +353,8 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 						{
 							ClearQuestGraphDefaults(Container->GetInnerGraph());
 						}
-						PinRefreshTargets.Add(Entry.Key, Node);
-						// The container this landed in advertises outcome pins derived from its inner Exits, so it needs
-						// refreshing too - otherwise an edge out of the container cannot resolve a pin that should exist.
-						if (UEdGraphNode* Container = NodeByKey.FindRef(Entry.GraphCell)) { PinRefreshTargets.Add(Entry.GraphCell, Container); }
+						CreatedNodes.Add(Entry.Key, Node);
+						ChangedLevels.Add(Level);
 						++OutResult.EntitiesCreated;
 					}
 					else
@@ -417,20 +405,14 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			Dest->Nodes.Add(Node);
 			Node->Rename(nullptr, Dest);
 			++OutResult.NodesMoved;
-			PinRefreshTargets.Add(Entry.Key, Node);
-			if (UEdGraphNode* Container = NodeByKey.FindRef(Entry.GraphCell)) { PinRefreshTargets.Add(Entry.GraphCell, Container); }
+			ChangedLevels.Add(Source);
+			ChangedLevels.Add(Dest);
 		}
 	}
 
-	// Pin refresh runs ONCE, after both creates and moves and before wiring, because wiring resolves pins that may
-	// not exist until this runs. A container's outcome pins are DERIVED from the Exit nodes in its inner graph, so a
-	// node created or moved INSIDE one changes what the container advertises - which is why the destination
-	// containers are registered alongside the nodes themselves. Deeper-first ordering inside RefreshQuestNodePins means a
-	// container is rebuilt after the inner nodes it reads.
-	if (PinRefreshTargets.Num() > 0)
-	{
-		RefreshQuestNodePins(Bundle, NodeRowsByKey, PinRefreshTargets, SpawnWarnings);
-	}
+	// Only freshly materialized nodes need pins rebuilt from imported properties.
+	// A reparent keeps the node and its pins intact, including references held by Undo.
+	if (!CreatedNodes.IsEmpty()) RefreshQuestNodePins(Bundle, NodeRowsByKey, CreatedNodes, SpawnWarnings);
 	if (!SpawnWarnings.IsEmpty())
 	{
 		OutResult.bRefused = true;
@@ -464,12 +446,9 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			// relationship may run through reroute knots that fan out to other targets as well - breaking the first hop
 			// would remove those relationships too, and deleting the chain would destroy routing placed deliberately.
 			// Neither is derivable from the data, so a knot-routed removal is reported instead of guessed at.
-			const FName TargetCategory = QuestEdgeVerbs::Parse(Edge.Type).TargetCategory();
-			const auto* LinkedTarget = SourcePin->LinkedTo.FindByPredicate([&](const UEdGraphPin* Input)
-			{
-				return Input && Input->GetOwningNode() == *ToNode && Input->PinType.PinCategory == TargetCategory;
-			});
-			if (!LinkedTarget)
+		UEdGraphPin* LinkedTarget = ResolveQuestInput(**ToNode, SourcePin->PinType.PinCategory, Edge.Type,
+			EQuestInputUse::Disconnect, SourcePin);
+		if (!LinkedTarget)
 			{
 				OutResult.bRefused = true;
 				OutResult.Skipped.Add(FString::Printf(TEXT("Cannot remove wire %s %s %s through a reroute. Edit the reroute in the graph first."),
@@ -478,7 +457,7 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			}
 			(*FromNode)->Modify();
 			(*ToNode)->Modify();
-			SourcePin->BreakLinkTo(*LinkedTarget);
+			SourcePin->BreakLinkTo(LinkedTarget);
 			++OutResult.EdgesChanged;
 		}
 
@@ -614,6 +593,11 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			}
 		}
 	}
+
+	// Child membership changes the owning container's derived outputs. Let each graph
+	// publish that change after old links are detached and before resolving new links.
+	for (UEdGraph* Level : ChangedLevels)
+		if (IsValid(Level) && Level != Target.QuestlineEdGraph) Level->NotifyGraphChanged();
 
 	// Add after property writes, when Entry exposes the pins from the source.
 	{

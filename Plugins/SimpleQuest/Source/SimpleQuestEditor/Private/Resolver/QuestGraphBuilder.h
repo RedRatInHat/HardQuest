@@ -45,7 +45,12 @@ void RefreshQuestNodePins(const FQuestDataBundle& Bundle, const TMap<FString, co
 /** Resolve an edge's "verb(qualifier)" form to the output pin on Node that it names. Null when no pin matches. */
 UEdGraphPin* ResolveQuestSourcePin(UEdGraphNode* Node, const FString& EdgeType, bool* bAmbiguous = nullptr);
 
+enum class EQuestInputUse : uint8 { Preview, Connect, Disconnect };
+
 /** Resolve the input pin on Node that accepts a connection from a source pin of SourceCategory. Null when none fits. */
+UEdGraphPin* ResolveQuestInput(const UEdGraphNode& Node, FName SourceCategory, const FString& EdgeType,
+	EQuestInputUse Use, const UEdGraphPin* Source = nullptr);
+
 UEdGraphPin* ResolveQuestDestPin(UEdGraphNode* Node, FName SourceCategory, const FString& EdgeType);
 
 /** Connect every edge in the bundle, resolving both endpoints by key and both pins by category. Warns and skips on a miss. */

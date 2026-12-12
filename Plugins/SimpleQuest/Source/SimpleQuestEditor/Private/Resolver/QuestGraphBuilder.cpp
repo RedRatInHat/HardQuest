@@ -144,53 +144,8 @@ void RefreshQuestNodePins(const FQuestDataBundle& Bundle, const TMap<FString, co
 
 	for (const FString& Key : Keys)
 	{
-		UEdGraphNode* Node = NodeByKey[Key];
-
-		// Optional deactivation pins. AllocateDefaultPins (at spawn) creates the "Deactivated" output only when
-		// bShowDeactivationPins is true - but that ran BEFORE the property restore, so it was skipped. Both content
-		// nodes AND Entry nodes carry this flag (on different classes) and both create the pin the same way. Create
-		// it here for any node whose restored flag is true but lacks the pin. Content nodes ALSO get the paired
-		// "Deactivate" INPUT (via EnsureDeactivationPinsForAutowire, which handles both); Entry has only the output.
-		if (UQuestlineNode_ContentBase* Content = Cast<UQuestlineNode_ContentBase>(Node))
-		{
-			if (Content->bShowDeactivationPins && !Content->FindPin(TEXT("Deactivated")))
-			{
-				Content->bShowDeactivationPins = false;       // satisfy the method's already-shown guard
-				Content->EnsureDeactivationPinsForAutowire(); // creates Deactivate input + Deactivated output, re-sets flag
-			}
-		}
-		else if (UQuestlineNode_Entry* EntryNode = Cast<UQuestlineNode_Entry>(Node))
-		{
-			if (EntryNode->bShowDeactivationPins && !EntryNode->FindPin(TEXT("Deactivated")))
-			{
-				EntryNode->CreatePin(EGPD_Output, TEXT("QuestDeactivated"), TEXT("Deactivated"));
-			}
-		}
-
-		if (UQuestlineNode_Step* Step = Cast<UQuestlineNode_Step>(Node))
-		{
-			Step->RefreshOutcomePins();   // <- DiscoverObjectivePaths(ObjectiveClass), restored from the row
-		}
-		else if (UQuestlineNode_LinkedQuestline* Linked = Cast<UQuestlineNode_LinkedQuestline>(Node))
-		{
-			Linked->RebuildOutcomePinsFromLinkedGraph();   // <- linked asset on disk (LinkedGraph restored)
-		}
-		else if (UQuestlineNode_Quest* Quest = Cast<UQuestlineNode_Quest>(Node))
-		{
-			Quest->RebuildOutcomePinsFromInnerGraph();   // <- inner Exits; inner graph already refreshed (deeper-first)
-		}
-		else if (UQuestlineNode_Entry* Entry = Cast<UQuestlineNode_Entry>(Node))
-		{
-			Entry->RefreshOutcomePins();   // <- restored IncomingSignals; BuildDisambiguatedPinName regenerates names
-		}
-		else if (UQuestlineNode_PrerequisiteAnd* And = Cast<UQuestlineNode_PrerequisiteAnd>(Node))
-		{
-			And->SyncConditionPins();   // rebuild Condition_N pins to the restored ConditionPinCount
-		}
-		else if (UQuestlineNode_PrerequisiteOr* Or = Cast<UQuestlineNode_PrerequisiteOr>(Node))
-		{
-			Or->SyncConditionPins();
-		}
+		// Use the same reconstruction and matching as the graph editor, children before wrappers.
+		if (auto* Node = Cast<UQuestlineNodeBase>(NodeByKey[Key])) Node->ReconstructNode();
 	}
 }
 
@@ -240,23 +195,31 @@ UEdGraphPin* ResolveQuestSourcePin(UEdGraphNode* Node, const FString& EdgeType, 
 	return Match;
 }
 
-UEdGraphPin* ResolveQuestDestPin(UEdGraphNode* Node, FName SourceCategory, const FString& EdgeType)
+UEdGraphPin* ResolveQuestInput(const UEdGraphNode& Node, FName SourceCategory, const FString& EdgeType,
+	EQuestInputUse Use, const UEdGraphPin* Source)
 {
-	const FName ExplicitCategory = QuestEdgeVerbs::Parse(EdgeType).ExplicitTarget;
+	const FName Explicit = QuestEdgeVerbs::Parse(EdgeType).ExplicitTarget;
+	const FName Category = Explicit.IsNone() ? QuestEdgeVerbs::DefaultTargetCategory(SourceCategory) : Explicit;
 	const FName Prerequisite(TEXT("QuestPrerequisite"));
-	const FName DestCategory = ExplicitCategory.IsNone() ? QuestEdgeVerbs::DefaultTargetCategory(SourceCategory) : ExplicitCategory;
-	UEdGraphPin* CategoryMatch = nullptr;
-	for (UEdGraphPin* Pin : Node->Pins)
+	UEdGraphPin* Match = nullptr;
+	for (UEdGraphPin* Pin : Node.Pins)
 	{
 		if (!Pin || Pin->Direction != EGPD_Input || Pin->bOrphanedPin) continue;
+		if (Use == EQuestInputUse::Disconnect && (!Source || !Source->LinkedTo.Contains(Pin))) continue;
+		// Numbered conditions are interchangeable in legacy data. Only creation consumes a free slot.
 		if (Pin->PinType.PinCategory == Prerequisite && Pin->PinName.ToString().StartsWith(TEXT("Condition_")))
 		{
-			// Legacy selectors used the first free condition regardless of the source category.
-			if ((ExplicitCategory.IsNone() || ExplicitCategory == Prerequisite) && Pin->LinkedTo.IsEmpty()) return Pin;
+			if ((Explicit.IsNone() || Explicit == Prerequisite) && (Use != EQuestInputUse::Connect || Pin->LinkedTo.IsEmpty()))
+				return Pin;
 		}
-		else if (!CategoryMatch && Pin->PinType.PinCategory == DestCategory) CategoryMatch = Pin;
+		else if (!Match && Pin->PinType.PinCategory == Category) Match = Pin;
 	}
-	return CategoryMatch;
+	return Match;
+}
+
+UEdGraphPin* ResolveQuestDestPin(UEdGraphNode* Node, FName SourceCategory, const FString& EdgeType)
+{
+	return Node ? ResolveQuestInput(*Node, SourceCategory, EdgeType, EQuestInputUse::Connect) : nullptr;
 }
 
 void WireQuestEdges(const FQuestDataBundle& Bundle, const TMap<FString, UEdGraphNode*>& NodeByKey,

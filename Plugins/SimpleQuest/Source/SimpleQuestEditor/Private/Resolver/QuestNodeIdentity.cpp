@@ -294,7 +294,7 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 		// Text selectors name a pin in the incoming layout. Existing links already know the physical pin they use.
 		const UQuestlineNodeBase* Node = bIncoming && IncomingPinLayouts ? IncomingPinLayouts->FindRef(Result.From) : nullptr;
 		// Step outcomes can be previewed directly from ObjectiveClass. Container outcomes depend on their child graphs.
-		if (!Cast<UQuestlineNode_Entry>(Node) && !Cast<UQuestlineNode_Step>(Node)) Node = NodeByGuid.FindRef(Result.From);
+		if (!Node) Node = NodeByGuid.FindRef(Result.From);
 		if (!Node) return Result;
 
 		bool bAmbiguous = false;
@@ -306,24 +306,21 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 			FName TargetCategory = Selector.TargetCategory();
 			const UQuestlineNodeBase* Destination = bIncoming && IncomingPinLayouts ? IncomingPinLayouts->FindRef(Result.To) : nullptr;
 			if (!Destination) Destination = NodeByGuid.FindRef(Result.To);
+			const UEdGraphPin* Input = Destination ? ResolveQuestInput(*Destination, Pin->PinType.PinCategory, Edge.Type,
+				EQuestInputUse::Preview) : nullptr;
 			if (bIncoming && Selector.ExplicitTarget.IsNone())
 			{
-				// Older studio mappings addressed a combinator's conditions in order without naming a slot.
-				if (Destination && Destination->Pins.ContainsByPredicate([](const UEdGraphPin* Input)
-				{
-					return Input && Input->Direction == EGPD_Input && !Input->bOrphanedPin
-						&& Input->PinType.PinCategory == TEXT("QuestPrerequisite") && Input->PinName.ToString().StartsWith(TEXT("Condition_"));
-				}))
-				{
-					TargetCategory = TEXT("QuestPrerequisite");
-				}
-				// An existing default-role wire resolves the legacy selector even if another role is also wired.
+				if (Input) TargetCategory = Input->PinType.PinCategory;
 				Result.Type = QuestEdgeType(*Pin, TargetCategory);
 				if (LiveById.Contains(QuestWireIdentity(Result))) return Result;
 
 				// A legacy selector must not retarget an existing connection whose input differs from its default.
-				for (const FName Alternative : { FName(TEXT("QuestActivation")), FName(TEXT("QuestDeactivate")), FName(TEXT("QuestPrerequisite")) })
+				const auto* ExistingNode = NodeByGuid.FindRef(Result.To);
+				if (!ExistingNode) return Result;
+				for (const UEdGraphPin* Existing : ExistingNode->Pins)
 				{
+					if (!Existing || Existing->Direction != EGPD_Input) continue;
+					const FName Alternative = Existing->PinType.PinCategory;
 					if (Alternative == TargetCategory) continue;
 					Result.Type = QuestEdgeType(*Pin, Alternative);
 					if (!LiveById.Contains(QuestWireIdentity(Result))) continue;
@@ -336,11 +333,7 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 					return Result;
 				}
 			}
-			if (bIncoming && OutRefusals && Destination && !Selector.ExplicitTarget.IsNone()
-				&& !Destination->Pins.ContainsByPredicate([TargetCategory](const UEdGraphPin* Input)
-				{
-					return Input && Input->Direction == EGPD_Input && !Input->bOrphanedPin && Input->PinType.PinCategory == TargetCategory;
-				}))
+			if (bIncoming && OutRefusals && Destination && !Selector.ExplicitTarget.IsNone() && !Input)
 			{
 				OutRefusals->Add(FString::Printf(TEXT("Cannot connect '%s' from '%s' to '%s': input role '%s' is unavailable after Apply."),
 					*Edge.Type, *Edge.From, *Edge.To, *TargetCategory.ToString()));

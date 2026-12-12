@@ -200,6 +200,11 @@ void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& B
 	}
 	
 	Out.bApplied = !Out.ApplyResult.bRefused;
+	Out.Plan.Execution = Out.ApplyResult;
+	if (!Out.ApplyResult.bRefused)
+		for (const FString& Reason : Out.ApplyResult.Skipped) Out.Plan.Warnings.AddUnique(Reason);
+	if (!Out.ApplyResult.bCompileSucceeded)
+		Out.Plan.Warnings.AddUnique(TEXT("The graph was edited but compilation failed. Resolve the compiler diagnostics before publishing."));
 }
 
 bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,

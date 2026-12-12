@@ -166,6 +166,9 @@ public:
      * deliberately apply without a review by passing a default-constructed plan. bDeleteOrphans permits deletion
      * of the orphaned nodes listed by planning.
      *
+     * A true return means the request was processed. Inspect OutAppliedPlan.Execution for refused, skipped or
+     * deferred work, writes and compilation status. A failed recompile leaves the edits available for correction.
+     *
      * The caller owns the transaction. This deliberately does not open one, so an apply can join a larger undo step.
      */
     virtual bool ApplyInPlaceImport(const TMap<FString, FString>& Files,

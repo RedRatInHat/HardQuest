@@ -1503,6 +1503,52 @@ bool FQuestResolver_ApplyImplicitRoot::RunTest(const FString&)
 		&& TestTrue(TEXT("An implicit root never claims an unrelated row for deletion"), Root->Nodes.Contains(Unmentioned));
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyReportsIdentity, "SimpleQuest.Resolver.Apply.IdentityReport", TestFlags)
+bool FQuestResolver_ApplyReportsIdentity::RunTest(const FString&)
+{
+	const FString ID = TEXT("ApplyIdentity_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
+	auto& Module = ISimpleQuestEditorModule::Get();
+	TArray<UQuestlineNode_Step*> Steps;
+	Fixture.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
+	if (Steps.Num() != 2) return false;
+	for (UEdGraphNode* Node : Fixture.Graph->QuestlineEdGraph->Nodes)
+		if (auto* QuestNode = Cast<UQuestlineNodeBase>(Node)) QuestNode->QuestGuid = FGuid::NewGuid();
+	Fixture.Graph->SetQuestlineID(ID + TEXT("Incoming"));
+	TMap<FString, FString> Files;
+	TArray<FString> Warnings;
+	FString Error;
+	const FText Original = Steps[0]->DisplayName;
+	if (!Module.ExportQuestline(Fixture.Graph, TEXT("JSON"), nullptr, Files, Warnings, Error)) return false;
+	Steps[0]->DisplayName = INVTEXT("Edited");
+	Fixture.Graph->SetQuestlineID(ID);
+	for (int32 Pass = 0; Pass < 2; ++Pass)
+	{
+		FQuestInPlacePlan Plan, Applied;
+		if (!Module.PlanInPlaceImport(Files, TEXT("JSON"), Fixture.Graph, nullptr, false, Plan, Error)
+			|| !Module.ApplyInPlaceImport(Files, TEXT("JSON"), Fixture.Graph, nullptr, false, false, Plan, Applied, Error))
+		{
+			AddError(Error);
+			return false;
+		}
+		if (!TestTrue(TEXT("An applied plan exposes its execution report"), Applied.Execution.IsSet())) return false;
+		const auto& Result = Applied.Execution.GetValue();
+		TestTrue(TEXT("The preview and execution agree about the skipped ID"),
+			Result.Skipped.ContainsByPredicate([&](const FString& Reason)
+			{
+				return Reason.Contains(TEXT("QuestlineID")) && Plan.Warnings.Contains(Reason) && Applied.Warnings.Contains(Reason);
+			}));
+		TestTrue(TEXT("Only a changed graph compiles"), Result.bCompileSucceeded && (Result.GraphsCompiled > 0) == (Pass == 0));
+		TestEqual(TEXT("Replaying the same input writes nothing"), Result.ChangedAnything(), Pass == 0);
+		TestTrue(TEXT("The editable property was applied"), Steps[0]->DisplayName.EqualTo(Original));
+		TestEqual(TEXT("Only the identity remains on retry"), Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& Entry)
+		{
+			return Entry.Changes.ContainsByPredicate([](const FQuestPropertyChange& Change) { return Change.Property == TEXT("DisplayName"); });
+		}), Pass == 0);
+	}
+	return true;
+}
+
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_PreserveRewardMembership, "SimpleQuest.Resolver.Apply.PreserveRewardMembership", TestFlags)
 void FQuestResolver_PreserveRewardMembership::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
