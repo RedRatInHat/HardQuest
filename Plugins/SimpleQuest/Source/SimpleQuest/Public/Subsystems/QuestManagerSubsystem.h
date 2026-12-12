@@ -829,7 +829,8 @@ private:
 	void HandleOnNodeTriggerSatisfied(UQuestStep* Step, FQuestObjectiveTriggerContext Context);
 	UFUNCTION()
 	void HandleOnNodeStarted(UQuestNodeBase* Node, FGameplayTag InContextualTag);
-	bool DeactivateEntryTargets(const TArray<FName>& Targets, TFunctionRef<bool()> IsCurrentRun);
+	template <typename TargetRange>
+	bool DeactivateTargets(const TargetRange& Targets, TFunctionRef<bool()> IsCurrentRun);
 	UFUNCTION()
 	void HandleOnNodeActivationRefused(UQuestNodeBase* Node, FGameplayTag InContextualTag);
 	

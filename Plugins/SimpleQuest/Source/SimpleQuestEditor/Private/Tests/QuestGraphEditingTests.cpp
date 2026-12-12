@@ -2799,6 +2799,75 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 	return SaveAndPlay(true);
 }
 
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestRunStopsDuringFanOut, "SimpleQuest.GraphEditor.EndRunStopsFanOut", QuestGraphEditingTests::Flags)
+void FQuestRunStopsDuringFanOut::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("Completion"), TEXT("Forward")};
+}
+
+bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
+{
+	using namespace QuestGraphEditingTests;
+	FCompileFixture Fixture(*NewPackageName());
+	Fixture.Graph->SetQuestlineID(TEXT("StopFanOut_") + FGuid::NewGuid().ToString(EGuidFormats::Digits));
+	auto* Root = Fixture.Graph->QuestlineEdGraph.Get();
+	TArray<UQuestlineNode_Entry*> Entries;
+	Root->GetNodesOfClass(Entries);
+	if (Entries.Num() != 1) return false;
+	const auto AddStep = [&](const TCHAR* Label)
+	{
+		auto* Step = AddNode<UQuestlineNode_Step>(*Root);
+		Step->NodeLabel = FText::FromString(Label);
+		Step->ObjectiveClass = UCountingQuestObjective::StaticClass();
+		return Step;
+	};
+	const auto Wire = [&](UEdGraphNode* From, FName Output, UEdGraphNode* To, FName Input)
+	{
+		return Root->GetSchema()->TryCreateConnection(From->FindPin(Output, EGPD_Output), To->FindPin(Input, EGPD_Input));
+	};
+	auto* Source = AddStep(TEXT("FanSource"));
+	auto* First = AddStep(TEXT("FanA"));
+	auto* Second = AddStep(TEXT("FanB"));
+	if (!Wire(Entries[0], TEXT("Entered"), Source, TEXT("Activate"))) return false;
+	UEdGraphNode* Emitter = Source;
+	FName ExitPin = TEXT("Any Outcome");
+	if (Scenario == TEXT("Forward"))
+	{
+		auto* Relay = AddNode<UQuestlineNode_AddFact>(*Root);
+		if (!Wire(Source, ExitPin, Relay, TEXT("Enter"))) return false;
+		Emitter = Relay;
+		ExitPin = TEXT("Forward");
+	}
+	if (!Wire(Emitter, ExitPin, First, TEXT("Activate")) || !Wire(Emitter, ExitPin, Second, TEXT("Activate"))) return false;
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Fixture.Graph)) return false;
+	return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+	{
+		TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+		bool bEnded = false;
+		Observer->FirstStart = [&]
+		{
+			bEnded = true;
+			USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
+		};
+		const auto Tag = [&](const TCHAR* Name)
+		{
+			return FGameplayTag::RequestGameplayTag(FName(Fixture.Graph->GetCompiledIdentityTag().ToString() + TEXT(".") + Name));
+		};
+		const auto A = Tag(TEXT("FanA"));
+		const auto B = Tag(TEXT("FanB"));
+		auto* Signals = Instance.GetSubsystem<USignalSubsystem>();
+		for (const auto& Channel : {A, B})
+			Signals->SubscribeMessage(Channel, Observer.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+		USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+		const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+		if (!CompleteEntrySource(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, Tag(TEXT("FanSource"))), Solved)) return false;
+		const auto& Recorded = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries();
+		return TestTrue(TEXT("The first successor ends the root"), bEnded)
+			&& TestTrue(TEXT("No later successor restarts the ended run"), !Recorded.Contains(A) && !Recorded.Contains(B));
+	});
+}
+
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestApplyChecksReconstructedEdges, "SimpleQuest.GraphEditor.ApplyChecksReconstructedEdges",
 	QuestGraphEditingTests::Flags)
 void FQuestApplyChecksReconstructedEdges::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
