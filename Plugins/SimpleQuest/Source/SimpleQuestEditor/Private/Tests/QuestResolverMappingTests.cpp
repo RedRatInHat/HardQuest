@@ -1414,6 +1414,78 @@ bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
 	return bRefused && bPreserved;
 }
 
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_ValidateMoveDestination, "SimpleQuest.Resolver.Apply.ValidateMoveDestination", TestFlags)
+void FQuestResolver_ValidateMoveDestination::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("NonContainer"), TEXT("OrphanDestination"), TEXT("CreatedDestination")};
+}
+
+bool FQuestResolver_ValidateMoveDestination::RunTest(const FString& Scenario)
+{
+	auto* Graph = MakeTransientQuestlineGraph();
+	auto* Root = Graph->QuestlineEdGraph.Get();
+	const auto Place = [&](UQuestlineNodeBase* Node)
+	{
+		Root->AddNode(Node);
+		Node->PostPlacedNewNode();
+		Node->AllocateDefaultPins();
+		return Node;
+	};
+	const auto Key = [](const UQuestlineNodeBase* Node) { return Node->QuestGuid.ToString(EGuidFormats::Digits); };
+	TArray<UQuestlineNode_Entry*> Entries;
+	Root->GetNodesOfClass(Entries);
+	if (Entries.Num() != 1) return false;
+	auto* Step = Place(NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional));
+	auto* Output = Entries[0]->FindPinChecked(TEXT("Entered"));
+	auto* Input = Step->FindPinChecked(TEXT("Activate"));
+	if (!Root->GetSchema()->TryCreateConnection(Output, Input)) return false;
+
+	const bool bCreate = Scenario == TEXT("CreatedDestination");
+	const bool bOrphan = Scenario == TEXT("OrphanDestination");
+	FString Destination = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	FQuestDataBundle Bundle;
+	FQuestDataTable& Content = Bundle.TablesByType.Add(TEXT("content"));
+	AddRow(Content, *Key(Entries[0]), {{TEXT("graph"), TEXT("root")}, {TEXT("class"), TEXT("QuestlineNode_Entry")}});
+	if (bCreate)
+	{
+		AddRow(Content, *Destination, {{TEXT("graph"), TEXT("root")}, {TEXT("class"), TEXT("QuestlineNode_Quest")}});
+	}
+	else if (bOrphan)
+	{
+		Destination = Key(Place(NewObject<UQuestlineNode_Quest>(Root, NAME_None, RF_Transactional)));
+	}
+	else
+	{
+		Destination = Key(Place(NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional)));
+		AddRow(Content, *Destination, {{TEXT("graph"), TEXT("root")}, {TEXT("class"), TEXT("QuestlineNode_Step")}});
+	}
+	AddRow(Content, *Key(Step), {{TEXT("graph"), *Destination}, {TEXT("class"), TEXT("QuestlineNode_Step")}});
+	TMap<FString, const FQuestDataRow*> Rows;
+	for (const FQuestDataRow& Row : Content.Rows) Rows.Add(Row.Key, &Row);
+	FQuestInPlacePlan Plan;
+	PlanQuestInPlace(*Graph, Bundle, Rows, {}, Plan);
+	FQuestApplyResult Applied;
+	{
+		const FScopedTransaction Transaction(NSLOCTEXT("QuestResolverTests", "ValidateMoveDestination", "Test Quest Move"));
+		FQuestApplyOptions Options;
+		Options.bDeleteOrphanedNodes = bOrphan;
+		ApplyQuestPlan(*Graph, Plan, Bundle, Rows, Applied, Options);
+	}
+	if (!bCreate)
+	{
+		return TestTrue(TEXT("A move to an invalid final level refuses the entire plan"), Applied.bRefused && !Applied.ChangedAnything())
+			&& TestTrue(TEXT("The live node and its original wire survive"), Root->Nodes.Contains(Step) && Output->LinkedTo.Contains(Input));
+	}
+	TArray<UQuestlineNode_Quest*> Containers;
+	Root->GetNodesOfClass(Containers);
+	if (!TestTrue(TEXT("The created destination owns the moved node"), !Applied.bRefused && Containers.Num() == 1
+		&& Containers[0]->GetInnerGraph()->Nodes.Contains(Step))) return false;
+	if (!TestTrue(TEXT("Undo restores the node and its wire"), GEditor->UndoTransaction() && Root->Nodes.Contains(Step)
+		&& Output->LinkedTo.Contains(Input))) return false;
+	return TestTrue(TEXT("Redo restores the reachable destination and move"), GEditor->RedoTransaction() && Root->Nodes.Contains(Containers[0])
+		&& Containers[0]->GetInnerGraph()->Nodes.Contains(Step));
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyDeletesOrphansOnlyWhenAsked, "SimpleQuest.Resolver.Apply.DeletesOrphans", TestFlags)
 bool FQuestResolver_ApplyDeletesOrphansOnlyWhenAsked::RunTest(const FString& Parameters)
 {

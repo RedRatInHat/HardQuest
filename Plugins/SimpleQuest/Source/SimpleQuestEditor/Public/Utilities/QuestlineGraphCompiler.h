@@ -487,7 +487,8 @@ private:
 
 	bool PublishCompiledGraph(UQuestlineGraph& Asset, UQuestlineGraph& Pending);
 	static FSoftObjectPath FindLegacyPlacementSource(const UQuestlineGraph& Parent,
-		const FSoftObjectPath& ParentPath, const UQuestNodeBase& Placement);
+		const FSoftObjectPath& ParentPath, const UQuestNodeBase& Placement,
+		TFunctionRef<const UQuestlineGraph*(const UQuestlineGraph*)> ReadSavedGraph);
 
 	/**
 	 * Accumulates linked-placement GUIDs as compilation recurses through LinkedQuestline nodes. Combined with each content

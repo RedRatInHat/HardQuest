@@ -93,7 +93,7 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FQuestObjectiveRuntimeContext> DeferredActivations;
 
-	/** Ordered arrivals on deferred Quest containers, sharing the key in DeferredActivations. */
+	/** Ordered arrivals on deferred containers and forwarding gates, sharing the key in DeferredActivations. */
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FSimpleQuestDeferredEntryQueue> DeferredEntryQueues;
 	

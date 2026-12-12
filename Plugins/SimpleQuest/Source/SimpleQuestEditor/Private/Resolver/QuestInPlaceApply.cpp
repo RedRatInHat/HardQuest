@@ -12,6 +12,7 @@
 #include "Resolver/QuestDataBundle.h"
 #include "Resolver/QuestEdgeVerbs.h"
 #include "Resolver/QuestGraphBuilder.h"
+#include "Resolver/QuestInPlacePlanner.h"
 #include "Resolver/QuestInstancedChildren.h"
 #include "Resolver/QuestNodeIdentity.h"
 #include "Resolver/QuestRowRestore.h"
@@ -380,14 +381,15 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 
 			UEdGraphNode* Node = NodeByKey.FindRef(Entry.Guid);
 			UEdGraph* Dest = ResolveLevelGraph(Target, Entry.GraphCell, NodeByKey);
-			if (!Node || !Dest)
+			UEdGraph* Source = Node ? Node->GetGraph() : nullptr;
+			if (!Source || !Dest || Dest->IsIn(Node))
 			{
-				OutResult.Skipped.Add(FString::Printf(TEXT("move '%s' could not resolve its %s"), *Entry.Key,
-					Node ? TEXT("destination container") : TEXT("node")));
-				continue;
+				OutResult.bRefused = true;
+				OutResult.Skipped.Add(FString::Printf(TEXT("Cannot move '%s' to '%s': the destination must be a reachable container outside the node being moved."),
+					*Entry.Key, *Entry.GraphCell));
+				return;
 			}
 
-			UEdGraph* Source = Node->GetGraph();
 			if (Source == Dest) { continue; }   // the plan and the graph already agree; nothing to relocate
 
 			// Modify all three before touching anything: the two node arrays change, and the node's outer changes.
@@ -632,14 +634,14 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, const FQuestDataBundle& Bundle,
 	const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestApplyResult& OutResult, const FQuestApplyOptions& Options)
 {
-	const bool bChangesTopology = !Plan.AddedEdges.IsEmpty() || !Plan.RemovedEdges.IsEmpty()
-		|| Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& Entry)
+	const bool bChangesGraph = !Plan.AddedEdges.IsEmpty() || !Plan.RemovedEdges.IsEmpty()
+		|| Plan.Entries.ContainsByPredicate([&Options](const FQuestNodePlanEntry& Entry)
 		{
-			const UClass* Class = Entry.Action == EQuestNodePlanAction::Create ? ResolveQuestBundleClass(Entry.ClassName) : nullptr;
-			return Entry.bMoved || (Class && Class->IsChildOf<UQuestlineNode_Entry>());
+			return !Entry.bIsQuestlineSelf && (Entry.bMoved || !Entry.Changes.IsEmpty() || Entry.Action == EQuestNodePlanAction::Create
+				|| (Entry.Action == EQuestNodePlanAction::Orphan && Options.bDeleteOrphanedNodes));
 		});
 
-	if (bChangesTopology && Target.QuestlineEdGraph && Plan.Refusals.IsEmpty() && Plan.AmbiguousKeys.IsEmpty())
+	if (bChangesGraph && Target.QuestlineEdGraph && Plan.Refusals.IsEmpty() && Plan.AmbiguousKeys.IsEmpty())
 	{
 		// Stage the edit on a transient graph using the same duplication pattern as FEdGraphUtilities::CloneGraph.
 		// A copied node normally receives a new QuestGuid. The staging graph must keep the source's keys for the plan.
@@ -667,6 +669,32 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 		{
 			OutResult.bRefused = true;
 			OutResult.Skipped = MoveTemp(Simulated.Skipped);
+			return;
+		}
+
+		// Property notifications can reconstruct pins or re-enable orphaned wires. The same planner reads the complete
+		// effective edges and reachable graph levels after staging, including edges absent from the original delta.
+		FQuestInPlacePlan Remaining;
+		PlanQuestInPlace(*Preview, Bundle, NodeRowsByKey, {}, Remaining);
+		OutResult.Skipped.Append(Remaining.Refusals);
+		for (const auto* Edges : {&Remaining.AddedEdges, &Remaining.RemovedEdges})
+		{
+			for (const auto& Edge : *Edges)
+			{
+				OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would %s '%s' %s '%s'."),
+					Edges == &Remaining.AddedEdges ? TEXT("lose the edge") : TEXT("keep an extra edge"),
+					*Edge.From, *Edge.Type, *Edge.To));
+			}
+		}
+		for (const FQuestNodePlanEntry& Entry : Remaining.Entries)
+		{
+			if (Entry.Action != EQuestNodePlanAction::Create && !Entry.bMoved) continue;
+			OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would not contain '%s' in '%s'."), *Entry.Key, *Entry.GraphCell));
+		}
+		if (!Remaining.AmbiguousKeys.IsEmpty()) OutResult.Skipped.Add(TEXT("The final graph would contain ambiguous node keys."));
+		if (!OutResult.Skipped.IsEmpty())
+		{
+			OutResult.bRefused = true;
 			return;
 		}
 	}

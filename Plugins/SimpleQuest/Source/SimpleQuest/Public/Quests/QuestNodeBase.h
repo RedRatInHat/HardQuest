@@ -387,6 +387,12 @@ protected:
     UPROPERTY(Transient)
     FQuestObjectiveRuntimeContext PendingActivationContext;
 
+    /** Arrivals retained by containers and forwarding gates while their shared prerequisite is pending. */
+    UPROPERTY(Transient)
+    TArray<FQuestObjectiveRuntimeContext> PendingActivations;
+    virtual bool QueuesActivations() const { return false; }
+    TArray<FQuestObjectiveRuntimeContext> DrainPendingActivations();
+
     /** Snapshot for a synchronous activation. Nested signal delivery can replace the pending request. */
     const FQuestObjectiveRuntimeContext* ExecutingActivation = nullptr;
     void ExecuteActivation(FGameplayTag InContextualTag);

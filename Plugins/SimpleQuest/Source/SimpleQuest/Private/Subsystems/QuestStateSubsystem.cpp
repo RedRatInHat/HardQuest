@@ -404,22 +404,24 @@ FQuestPrereqStatus UQuestStateSubsystem::GetQuestPrereqStatus(FGameplayTag Quest
 	return FQuestPrereqStatus();
 }
 
+bool UQuestStateSubsystem::TryClaimCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, const FOriginatingEventID& Event)
+{
+	if (!Event.CompletionGuid.IsValid() || Scope.IsNone()) return true;
+	bool bAlreadyPublished = false;
+	PublishedGraphCompletions.Add({QuestTag, Outcome, Scope, Event.CompletionGuid}, &bAlreadyPublished);
+	return !bAlreadyPublished;
+}
+
 bool UQuestStateSubsystem::TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope,
 	double ResolutionTime, EQuestResolutionSource Source, const FOriginatingEventID& Event)
 {
-	if (Event.CompletionGuid.IsValid() && !Scope.IsNone())
-	{
-		bool bAlreadyPublished = false;
-		PublishedGraphCompletions.Add({QuestTag, Outcome, Scope, Event.CompletionGuid}, &bAlreadyPublished);
-		if (bAlreadyPublished) return false;
-	}
-
+	if (!TryClaimCompletion(QuestTag, Outcome, Scope, Event)) return false;
 	RecordResolution(QuestTag, Outcome, Outcome.GetTagName(), ResolutionTime, Source, Event, Scope);
 	return true;
 }
 
 void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, double ResolutionTime,
-	EQuestResolutionSource Source, const FOriginatingEventID& OriginatingEventID, FName PublicationScope)
+	EQuestResolutionSource Source, const FOriginatingEventID& OriginatingEventID, FName PublicationScope, bool bWrapperCompletion)
 {
 	if (!QuestTag.IsValid()) return;
 
@@ -437,6 +439,7 @@ void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag 
 		Entry.ResolutionTime = ResolutionTime;
 		Entry.Source = Source;
 		Entry.PublicationScope = PublicationScope;
+		Entry.bWrapperCompletion = bWrapperCompletion;
 		if (!PublicationScope.IsNone()) Entry.CompletionGuid = OriginatingEventID.CompletionGuid;
 
 		// Index maintenance for HasResolvedWith (outcome-keyed). Skipped when OutcomeTag is invalid (the "resolve
@@ -1054,7 +1057,10 @@ void UQuestStateSubsystem::RebuildRegistryIndices()
 		for (const FQuestResolutionEntry& Entry : Pair.Value.History)
 		{
 			if (Entry.CompletionGuid.IsValid() && !Entry.PublicationScope.IsNone())
-				PublishedGraphCompletions.Add({Pair.Key, Entry.OutcomeTag, Entry.PublicationScope, Entry.CompletionGuid});
+			{
+				const FGameplayTag OutcomeKey = Entry.bWrapperCompletion ? FGameplayTag() : Entry.OutcomeTag;
+				PublishedGraphCompletions.Add({Pair.Key, OutcomeKey, Entry.PublicationScope, Entry.CompletionGuid});
+			}
 			if (Entry.OutcomeTag.IsValid())
 			{
 				ResolvedOutcomesByQuest.FindOrAdd(Pair.Key).Add(Entry.OutcomeTag);

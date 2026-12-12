@@ -30,7 +30,6 @@ void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
     if (bBypassPrerequisitesOnce)
     {
         bBypassPrerequisitesOnce = false;
-        CancelDeferredActivation();
         ExecuteActivation(InContextualTag);
         return;
     }
@@ -53,9 +52,19 @@ void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
 
 void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
 {
+    CancelDeferredActivation();
     const FQuestObjectiveRuntimeContext Context = PendingActivationContext;
     TGuardValue<const FQuestObjectiveRuntimeContext*> ActiveContext(ExecutingActivation, &Context);
     ActivateInternal(InContextualTag);
+}
+
+TArray<FQuestObjectiveRuntimeContext> UQuestNodeBase::DrainPendingActivations()
+{
+    TArray<FQuestObjectiveRuntimeContext> Accepted;
+    Swap(Accepted, PendingActivations);
+    if (Accepted.IsEmpty()) Accepted.Add(PendingActivationContext);
+    PendingActivationContext = {};
+    return Accepted;
 }
 
 EPrereqTriState UQuestNodeBase::EvaluateActivationPrerequisites() const
@@ -79,6 +88,8 @@ void UQuestNodeBase::DeactivateInternal(FGameplayTag InContextualTag)
 {
     // Cancel any deferred prereq subscriptions that are still live
     CancelDeferredActivation();
+    if (QueuesActivations()) PendingActivationContext = {};
+    PendingActivations.Reset();
 }
 
 void UQuestNodeBase::ForwardActivation()
@@ -95,6 +106,7 @@ void UQuestNodeBase::ResetTransientState()
     bWasGiverGated = false;
     bBypassPrerequisitesOnce = false;
     PendingActivationContext = FQuestObjectiveRuntimeContext{};
+    PendingActivations.Reset();
     LastIncomingEventID = FOriginatingEventID{};
 }
 
@@ -119,6 +131,7 @@ void UQuestNodeBase::EndRun()
     bWasGiverGated = false;
     bBypassPrerequisitesOnce = false;
     PendingActivationContext = FQuestObjectiveRuntimeContext{};
+    PendingActivations.Reset();
     LastIncomingEventID = FOriginatingEventID{};
 }
 
@@ -235,12 +248,7 @@ void UQuestNodeBase::TryActivateDeferred()
         return;
     }
 
-    USignalSubsystem* Signals = CachedGameInstance->GetSubsystem<USignalSubsystem>();
-    FPrereqLeafSubscription::UnsubscribeAll(Signals, PrereqSubscriptionHandles);
-
-    const FGameplayTag TagToActivate = DeferredContextualTag;
-    DeferredContextualTag = FGameplayTag::EmptyTag;
-    ExecuteActivation(TagToActivate);
+    ExecuteActivation(DeferredContextualTag);
 }
 
 void UQuestNodeBase::ResolveContextualTag(FName TagName)

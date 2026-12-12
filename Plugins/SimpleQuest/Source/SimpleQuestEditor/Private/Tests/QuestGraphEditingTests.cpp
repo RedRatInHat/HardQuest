@@ -1268,7 +1268,9 @@ void FQuestEntryKeepsSourceWire::GetTests(TArray<FString>& Names, TArray<FString
 		TEXT("OutcomeToDeactivateJson"), TEXT("OutcomeToDeactivateTsv"), TEXT("UnavailableWireDestination"),
 		TEXT("DeferredEntryRoundTrip"), TEXT("DeferredEntryLegacy"), TEXT("CancelledEntry"), TEXT("QualifiedPrerequisite"),
 		TEXT("EnteredGatePrerequisite"), TEXT("HiddenDeactivationInput"), TEXT("HeldEntryOrder"),
-		TEXT("HoldDeactivationHandoff"), TEXT("RefusedActivationKeepsProgressContext"), TEXT("GiveStartsWithFreshContext"), TEXT("ImportedRootsOwnTheirSaveState") };
+		TEXT("HoldDeactivationHandoff"), TEXT("HoldDeactivationForwardBypass"), TEXT("HoldDeactivationForwardParked"), TEXT("DeactivationDoesNotQualifyAsOutcome"),
+		TEXT("ReentrantDeferredEntry"), TEXT("CaptureReplaysHeldEntryOnce"), TEXT("RefusedActivationKeepsProgressContext"), TEXT("GiveStartsWithFreshContext"),
+		TEXT("ImportedRootsOwnTheirSaveState"), TEXT("ImportedRootsLegacyForward"), TEXT("ImportedRootsLegacyReverse"), TEXT("ImportedRootsLegacyAutomatic") };
 }
 
 bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
@@ -1287,10 +1289,13 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 	const bool bOutcomeToDeactivate = Scenario.StartsWith(TEXT("OutcomeToDeactivate"));
 	const bool bCancelled = Scenario == TEXT("CancelledEntry");
 	const bool bHeld = Scenario == TEXT("HeldEntryOrder");
+	const bool bReentry = Scenario == TEXT("ReentrantDeferredEntry");
+	const bool bCaptureHold = Scenario == TEXT("CaptureReplaysHeldEntryOnce");
 	const bool bGive = Scenario == TEXT("GiveStartsWithFreshContext");
 	const bool bRefusal = Scenario == TEXT("RefusedActivationKeepsProgressContext");
-	const bool bImportedRoots = Scenario == TEXT("ImportedRootsOwnTheirSaveState");
-	const bool bDeferredRoundTrip = Scenario.StartsWith(TEXT("DeferredEntry")) || bCancelled || bHeld || bImportedRoots;
+	const bool bAmbiguousLegacy = Scenario.StartsWith(TEXT("ImportedRootsLegacy"));
+	const bool bImportedRoots = Scenario == TEXT("ImportedRootsOwnTheirSaveState") || bAmbiguousLegacy;
+	const bool bDeferredRoundTrip = Scenario.StartsWith(TEXT("DeferredEntry")) || bCancelled || bHeld || bImportedRoots || bReentry || bCaptureHold;
 	const bool bLegacyDeferred = Scenario == TEXT("DeferredEntryLegacy");
 	const bool bDeactivated = Scenario == TEXT("DeactivatedOutput") || bLegacyDeactivation || bUnavailableDestination;
 	FGameplayTag EnteredOutcome, DeactivatedOutcome;
@@ -1313,7 +1318,7 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 	{
 		return From && To && From->GetSchema()->TryCreateConnection(From->FindPin(Output, EGPD_Output), To->FindPin(Input, EGPD_Input));
 	};
-	auto AddSource = [&](const TCHAR* Label)
+	auto AddSource = [&](const TCHAR* Label, bool bRouteToReceiver = true)
 	{
 		auto* Source = AddNode<UQuestlineNode_Quest>(*Root);
 		Source->NodeLabel = FText::FromString(Label);
@@ -1326,6 +1331,7 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		Source->RebuildOutcomePinsFromInnerGraph();
 		if (!Wire(EntryOf(Root), TEXT("Entered"), Source) || !Wire(EntryOf(Inner), TEXT("Entered"), Work)
 			|| !Wire(Work, TEXT("Any Outcome"), Exit, TEXT("Outcome"))) return static_cast<UQuestlineNode_Quest*>(nullptr);
+		if (!bRouteToReceiver) return Source;
 		const bool bUseForward = bThroughForward || (bHeld && FCString::Strcmp(Label, TEXT("SecondSource")) == 0)
 			|| (bGive && FCString::Strcmp(Label, TEXT("FirstSource")) == 0);
 		if (!bUseForward) return Wire(Source, Solved.GetTagName(), Receiver) ? Source : nullptr;
@@ -1392,7 +1398,7 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		return USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, TagOf(Path));
 	};
 
-	if (Scenario == TEXT("HoldDeactivationHandoff"))
+	if (Scenario.StartsWith(TEXT("HoldDeactivation")))
 	{
 		auto* SourceLevel = First->GetInnerGraph();
 		TArray<UQuestlineNode_Step*> Steps;
@@ -1403,19 +1409,55 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		auto* Next = AddNode<UQuestlineNode_Step>(*SourceLevel);
 		Next->NodeLabel = FText::FromString(TEXT("Next"));
 		Next->ObjectiveClass = UCountingQuestObjective::StaticClass();
-		if (!TestTrue(TEXT("Wire the source's Deactivated output to Next"), Wire(Work, TEXT("Deactivated"), Next))) return false;
+		const bool bForward = Scenario.StartsWith(TEXT("HoldDeactivationForward"));
+		const bool bHoldDeactivation = Scenario != TEXT("HoldDeactivationForwardBypass");
+		if (bForward)
+		{
+			auto* Relay = AddNode<UQuestlineNode_AddFact>(*SourceLevel);
+			if (!Wire(Work, TEXT("Deactivated"), Relay, TEXT("Enter")) || !Wire(Relay, TEXT("Forward"), Next)) return false;
+		}
+		else if (!Wire(Work, TEXT("Deactivated"), Next)) return false;
 		FQuestlineGraphCompiler Compiler;
 		if (!TestTrue(TEXT("Compile the deactivation handoff"), Compiler.Compile(Fixture.Graph))) return false;
 		return WithEntryTestWorld(*this, [&](UGameInstance&, UWorld& World)
 		{
 			USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
 			const FGameplayTag Source = TagOf(TEXT("FirstSource.Work"));
-			const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World, Source, TEXT("Cutscene"), true);
+			const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World, Source, TEXT("Cutscene"), bHoldDeactivation);
 			if (!TestTrue(TEXT("The source is live and its handoff is held"), Hold.IsValid() && Active(World, TEXT("FirstSource.Work")))) return false;
 			USimpleQuestBlueprintLibrary::DeactivateQuest(&World, Source);
-			const bool bParked = TestNull(TEXT("Next has not started during the hold"), Active(World, TEXT("FirstSource.Next")));
+			const bool bParked = TestEqual(TEXT("Forward preserves the hold's deactivation policy"),
+				Active(World, TEXT("FirstSource.Next")) == nullptr, bHoldDeactivation);
 			USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(&World, Hold);
 			return TestNotNull(TEXT("Releasing the hold starts Next"), Active(World, TEXT("FirstSource.Next"))) && bParked;
+		});
+	}
+	if (Scenario == TEXT("DeactivationDoesNotQualifyAsOutcome"))
+	{
+		First->FindPinChecked(Solved.GetTagName())->BreakLinkTo(Receiver->FindPinChecked(TEXT("Activate")));
+		First->EnsureDeactivationPinsForAutowire();
+		if (!Wire(First, TEXT("Any Outcome"), Receiver) || !Wire(First, TEXT("Deactivated"), Receiver) || !Import()) return false;
+		const auto* Wildcard = Entry->IncomingSignals.FindByPredicate([&](const auto& Signal)
+		{
+			return Signal.SourceNodeGuid == First->QuestGuid && !Signal.Outcome.IsValid();
+		});
+		const auto* Qualified = Wildcard ? Entry->FindActiveOutcomePin(*Wildcard) : nullptr;
+		auto* Ordinary = AddNode<UQuestlineNode_Step>(*Inner);
+		Ordinary->NodeLabel = FText::FromString(TEXT("Ordinary"));
+		Ordinary->ObjectiveClass = UCountingQuestObjective::StaticClass();
+		if (!Qualified || !Wire(Entry, Qualified->PinName, Target) || !Wire(Entry, TEXT("Entered"), Ordinary)) return false;
+		FQuestlineGraphCompiler Compiler;
+		if (!TestTrue(TEXT("Compile both the lifecycle and qualified outcome wires"), Compiler.Compile(Fixture.Graph))) return false;
+		return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+		{
+			USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+			const FGameplayTag Source = TagOf(TEXT("FirstSource"));
+			USimpleQuestBlueprintLibrary::DeactivateQuest(&World, Source);
+			auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
+			return TestNotNull(TEXT("Deactivation still activates the ordinary entry"), Active(World, TEXT("Receiver.Ordinary")))
+				&& TestNull(TEXT("No qualified outcome route fired"), Active(World, TEXT("Receiver.Target")))
+				&& TestFalse(TEXT("Deactivation did not record a qualified outcome arrival"),
+					State->HasEnteredFrom(TagOf(TEXT("Receiver")), Source.GetTagName(), FGameplayTag()));
 		});
 	}
 	if (bGive)
@@ -1582,10 +1624,18 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		auto* OtherTarget = AddNode<UQuestlineNode_Step>(*Inner);
 		OtherTarget->NodeLabel = FText::FromString(TEXT("OtherTarget"));
 		OtherTarget->ObjectiveClass = UCountingQuestObjective::StaticClass();
-		auto* Gate = AddNode<UQuestlineNode_PrerequisiteFactTag>(*Root);
-		Gate->FactTag = Solved;
-		if (!TestTrue(TEXT("Each source has its own target and the receiver waits on a fact"),
-			Wire(Entry, PinFor(*Second)->PinName, OtherTarget) && Wire(Gate, TEXT("Exit"), Receiver, TEXT("Prerequisites")))) return false;
+		if (!Wire(Entry, PinFor(*Second)->PinName, OtherTarget)) return false;
+		if (bCaptureHold)
+		{
+			auto* Prerequisite = AddSource(TEXT("Prerequisite"), false);
+			if (!Wire(Prerequisite, Solved.GetTagName(), Receiver, TEXT("Prerequisites"))) return false;
+		}
+		else
+		{
+			auto* Gate = AddNode<UQuestlineNode_PrerequisiteFactTag>(*Root);
+			Gate->FactTag = Solved;
+			if (!Wire(Gate, TEXT("Exit"), Receiver, TEXT("Prerequisites"))) return false;
+		}
 		if (bCancelled)
 		{
 			Entry->bShowDeactivationPins = true;
@@ -1682,6 +1732,20 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 						|| !CompleteEntrySource(Objective(World, *Graph, Source2), Solved)) return false;
 				}
 				FSimpleQuestSaveSnapshot Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(&World);
+				if (bAmbiguousLegacy)
+				{
+					const auto GetGuid = [&](const TCHAR* Node)
+					{
+						return Imports[0]->GetCompiledNodes().FindRef(TagFor(*Imports[0], Node).GetTagName())->GetQuestGuid();
+					};
+					if (Snapshot.ObjectiveStates.IsEmpty() || Snapshot.DeferredActivations.IsEmpty()) return false;
+					const auto SavedObjective = Snapshot.ObjectiveStates.CreateConstIterator().Value();
+					const auto SavedActivation = Snapshot.DeferredActivations.CreateConstIterator().Value();
+					Snapshot.ObjectiveStates = {{GetGuid(TEXT("Progress")), SavedObjective}};
+					Snapshot.DeferredActivations = {{GetGuid(TEXT("Receiver")), SavedActivation}};
+					Snapshot.DeferredEntryQueues.Reset();
+					Snapshot.ActiveGraphs = {FSoftObjectPath(Imports[0]), FSoftObjectPath(Imports[1])};
+				}
 				FMemoryWriter Writer(Bytes);
 				FObjectAndNameAsStringProxyArchive Archive(Writer, false);
 				Archive.ArIsSaveGame = true;
@@ -1697,15 +1761,30 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 				Archive.ArIsSaveGame = true;
 				FSimpleQuestSaveSnapshot::StaticStruct()->SerializeTaggedProperties(Archive, reinterpret_cast<uint8*>(&Snapshot), nullptr, nullptr);
 				if (Archive.IsError()) return false;
-				Algo::Reverse(Snapshot.ActiveGraphs);
-				USimpleQuestBlueprintLibrary::RestoreQuestState(&World, Snapshot);
+				if (bAmbiguousLegacy)
+				{
+					AddExpectedMessagePlain(TEXT("names multiple questlines"), EAutomationExpectedMessageFlags::Contains, 2);
+					if (Scenario.EndsWith(TEXT("Automatic"))) USimpleQuestBlueprintLibrary::RestoreQuestState(&World, Snapshot);
+					else
+					{
+						USimpleQuestBlueprintLibrary::ApplyQuestSnapshot(&World, Snapshot, false);
+						const int32 First = Scenario.EndsWith(TEXT("Reverse")) ? 1 : 0;
+						USimpleQuestBlueprintLibrary::RestoreQuestline(&World, Imports[First]);
+						USimpleQuestBlueprintLibrary::RestoreQuestline(&World, Imports[1 - First]);
+					}
+				}
+				else
+				{
+					Algo::Reverse(Snapshot.ActiveGraphs);
+					USimpleQuestBlueprintLibrary::RestoreQuestState(&World, Snapshot);
+				}
 				auto* Facts = Instance.GetSubsystem<UWorldStateSubsystem>();
 				auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
 				if (!Facts || !State) return false;
 				for (int32 Index = 0; Index < Imports.Num(); ++Index)
 				{
 					auto* Progress = Cast<UCountingQuestObjective>(Objective(World, *Imports[Index], TEXT("Progress")));
-					TestTrue(TEXT("Each imported root restores its own progress"), Progress && Progress->GetCurrentElements() == Index + 1);
+					TestTrue(TEXT("Only progress with a verified owner is restored"), Progress && Progress->GetCurrentElements() == (bAmbiguousLegacy ? 0 : Index + 1));
 				}
 				Facts->AddFact(Solved);
 				bool bOrdered = true;
@@ -1713,6 +1792,11 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 				{
 					const auto* A = State->GetAllEntries().Find(TagFor(*Imports[Index], TEXT("Receiver.Target")));
 					const auto* B = State->GetAllEntries().Find(TagFor(*Imports[Index], TEXT("Receiver.OtherTarget")));
+					if (bAmbiguousLegacy)
+					{
+						bOrdered &= TestTrue(TEXT("Neither root gets the ambiguous legacy activation"), !A && !B);
+						continue;
+					}
 					bOrdered &= TestTrue(TEXT("Both arrivals restore in the order captured by their own root"),
 						A && B && A->History.Num() == 1 && B->History.Num() == 1
 						&& (A->History[0].EntrySequence < B->History[0].EntrySequence) == (Index == 0));
@@ -1729,6 +1813,51 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 		};
 		const FGameplayTag A = Tag(TEXT("Receiver.Target"));
 		const FGameplayTag B = Tag(TEXT("Receiver.OtherTarget"));
+		if (bReentry || bCaptureHold)
+		{
+			return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
+			{
+				auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
+				auto* Facts = Instance.GetSubsystem<UWorldStateSubsystem>();
+				if (!State || !Facts) return false;
+				const FGameplayTag ReceiverTag = Tag(TEXT("Receiver"));
+				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+				const auto Finish = [&](const TCHAR* Path) { return CompleteEntrySource(Active(World, Path), Solved); };
+				const auto Arrivals = [&]()
+				{
+					const auto* Record = State->GetAllEntries().Find(ReceiverTag);
+					return Record ? Record->History.Num() : 0;
+				};
+				if (bReentry)
+				{
+					TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+					Observer->FirstStart = [&]
+					{
+						Facts->RemoveFact(Solved);
+						TestTrue(TEXT("A Started observer delivers B while the fact is false"), Finish(TEXT("SecondSource.Work")));
+					};
+					Instance.GetSubsystem<USignalSubsystem>()->SubscribeMessage(ReceiverTag, Observer.Get(), &UQuestEditingStartObserver::Observe);
+					Facts->AddFact(Solved);
+					if (!Finish(TEXT("FirstSource.Work"))) return false;
+					TestEqual(TEXT("Only A entered during the first activation"), Arrivals(), 1);
+					TestFalse(TEXT("B still waits for the fact"), State->GetAllEntries().Contains(B));
+					Facts->AddFact(Solved);
+				}
+				else
+				{
+					if (!Finish(TEXT("Prerequisite.Work"))) return false;
+					const auto HoldPrerequisite = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World, Tag(TEXT("Prerequisite")), TEXT("P"), false);
+					const auto HoldB = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World, Tag(TEXT("SecondSource")), TEXT("B"), false);
+					if (!HoldPrerequisite.IsValid() || !HoldB.IsValid() || !Finish(TEXT("FirstSource.Work")) || !Finish(TEXT("SecondSource.Work"))) return false;
+					TestEqual(TEXT("A is deferred and B is parked before capture"), Arrivals(), 0);
+					const auto Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(&World);
+					TestTrue(TEXT("Capture leaves no armed receiver behind"), Snapshot.DeferredActivations.IsEmpty());
+					USimpleQuestBlueprintLibrary::CaptureQuestState(&World);
+				}
+				return TestEqual(TEXT("Each original arrival enters once"), Arrivals(), 2)
+					&& TestTrue(TEXT("Each source reached its own target"), State->GetAllEntries().Contains(A) && State->GetAllEntries().Contains(B));
+			});
+		}
 		if (bCancelled)
 		{
 			return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
@@ -2215,6 +2344,91 @@ bool FQuestEntryKeepsSourceWire::RunTest(const FString& Scenario)
 	}
 	CheckWire(true);
 	return SaveAndPlay(true);
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestApplyChecksReconstructedEdges, "SimpleQuest.GraphEditor.ApplyChecksReconstructedEdges",
+	QuestGraphEditingTests::Flags)
+void FQuestApplyChecksReconstructedEdges::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("LinkedJson"), TEXT("LinkedTsv"), TEXT("HiddenJson"), TEXT("HiddenTsv")};
+}
+
+bool FQuestApplyChecksReconstructedEdges::RunTest(const FString& Scenario)
+{
+	using namespace QuestGraphEditingTests;
+	const bool bLinked = Scenario.StartsWith(TEXT("Linked"));
+	const TCHAR* Format = Scenario.EndsWith(TEXT("Tsv")) ? TEXT("TSV") : TEXT("JSON");
+	FCompileFixture Caller(*NewPackageName()), FirstLibrary(*NewPackageName()), SecondLibrary(*NewPackageName());
+	auto& Root = *Caller.Graph->QuestlineEdGraph;
+	const FGameplayTag Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	const auto AddOutcome = [&](UEdGraph& Level)
+	{
+		AddNode<UQuestlineNode_Exit>(Level)->OutcomeTag = Solved;
+	};
+	auto* Target = AddNode<UQuestlineNode_Step>(Root);
+	UQuestlineNode_LinkedQuestline* Linked = nullptr;
+	UEdGraphPin* Exported = nullptr;
+	UEdGraphPin* Replaced = nullptr;
+	UEdGraphPin* Input = nullptr;
+	if (bLinked)
+	{
+		AddOutcome(*FirstLibrary.Graph->QuestlineEdGraph);
+		Linked = AddNode<UQuestlineNode_LinkedQuestline>(Root);
+		Linked->LinkedGraph = FirstLibrary.Graph;
+		Linked->RebuildOutcomePinsFromLinkedGraph();
+		Exported = Linked->FindPinChecked(Solved.GetTagName());
+		Input = Target->FindPinChecked(TEXT("Activate"));
+	}
+	else
+	{
+		const auto AddWrapperOutput = [&]()
+		{
+			auto* Wrapper = AddNode<UQuestlineNode_Quest>(Root);
+			AddOutcome(*Wrapper->GetInnerGraph());
+			Wrapper->RebuildOutcomePinsFromInnerGraph();
+			return Wrapper->FindPinChecked(Solved.GetTagName());
+		};
+		Exported = AddWrapperOutput();
+		Replaced = AddWrapperOutput();
+		Target->EnsureDeactivationPinsForAutowire();
+		Input = Target->FindPinChecked(TEXT("Deactivate"));
+	}
+	if (!Root.GetSchema()->TryCreateConnection(Exported, Input)) return false;
+	PrepareEntryExport(Root);
+
+	TMap<FString, FString> Files;
+	TArray<FString> Warnings;
+	FString Error;
+	auto& Module = ISimpleQuestEditorModule::Get();
+	if (!TestTrue(TEXT("Export the originally valid wire"), Module.ExportQuestline(Caller.Graph, Format, nullptr, Files, Warnings, Error))) return false;
+	UEdGraphPin* Preserved = Exported;
+	if (bLinked)
+	{
+		int32 Replacements = 0;
+		for (auto& Pair : Files) Replacements += Pair.Value.ReplaceInline(*FirstLibrary.Graph->GetPathName(), *SecondLibrary.Graph->GetPathName());
+		if (!TestEqual(TEXT("Source changes only the linked asset path"), Replacements, 1)) return false;
+	}
+	else
+	{
+		Exported->BreakLinkTo(Input);
+		if (!Root.GetSchema()->TryCreateConnection(Replaced, Input)) return false;
+		Target->bShowDeactivationPins = false;
+		FPropertyChangedEvent Change(FindFProperty<FProperty>(Target->GetClass(), TEXT("bShowDeactivationPins")));
+		Target->PostEditChangeProperty(Change);
+		Input = Target->FindPinChecked(TEXT("Deactivate"));
+		Preserved = Replaced;
+		if (!TestTrue(TEXT("The hidden input still holds its authored wire"), Input->bOrphanedPin && Input->LinkedTo.Contains(Preserved))) return false;
+	}
+	const FGuid PinId = Input->PinId;
+	FQuestInPlacePlan Plan, Applied;
+	if (!TestTrue(TEXT("Plan and attempt Apply through the Source Data entry point"),
+		Module.PlanInPlaceImport(Files, Format, Caller.Graph, nullptr, false, Plan, Error)
+		&& Module.ApplyInPlaceImport(Files, Format, Caller.Graph, nullptr, false, false, Plan, Applied, Error))) return false;
+	TestFalse(TEXT("The staged graph refuses a changed effective wire set"), Applied.Refusals.IsEmpty());
+	TestTrue(TEXT("The working graph keeps the exact input and its single source"), Input->PinId == PinId
+		&& Input->bOrphanedPin == !bLinked && Input->LinkedTo.Num() == 1 && Input->LinkedTo.Contains(Preserved));
+	return bLinked ? TestTrue(TEXT("The linked asset path was preserved"), Linked->LinkedGraph.Get() == FirstLibrary.Graph)
+		: TestFalse(TEXT("The hidden pin stays hidden"), Target->bShowDeactivationPins);
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRefreshLinkedPins, "SimpleQuest.GraphEditor.RefreshLinkedOutcomes", QuestGraphEditingTests::Flags)

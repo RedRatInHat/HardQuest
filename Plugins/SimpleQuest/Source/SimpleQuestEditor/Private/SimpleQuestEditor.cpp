@@ -848,6 +848,8 @@ void FSimpleQuestEditor::BeginCompileBatch()
 	bBatchHasStaleTags = false;
 	bBatchAddedNewTag = false;
 	BatchStaleNames.Reset();
+	// A previous Save may have queued an older snapshot before this explicit Compile or Apply began.
+	ApplySavedCompilations();
 }
 
 void FSimpleQuestEditor::BeginSaveCompileBatch()
@@ -924,10 +926,8 @@ bool FSimpleQuestEditor::FlushSavedCompilations(float)
 	return false;
 }
 
-void FSimpleQuestEditor::EndCompileBatch()
+void FSimpleQuestEditor::ApplySavedCompilations()
 {
-	if (!bBatchActive) return;
-	bWaitForPackageSave = false;
 	for (auto& [PackageName, Saved] : SavedQuestCompilations)
 	{
 		if (const auto* Candidate = UnpublishedTagsByPackage.Find(PackageName); Candidate && *Candidate == Saved.Tags)
@@ -937,6 +937,13 @@ void FSimpleQuestEditor::EndCompileBatch()
 		PendingDisplaySections.Add(MoveTemp(Saved.DisplayID), MoveTemp(Saved.DisplayRecords));
 	}
 	SavedQuestCompilations.Reset();
+}
+
+void FSimpleQuestEditor::EndCompileBatch()
+{
+	if (!bBatchActive) return;
+	bWaitForPackageSave = false;
+	ApplySavedCompilations();
 
 	TMap<FName, FName> ConfirmedRenames;
 	int32 Added = 0;

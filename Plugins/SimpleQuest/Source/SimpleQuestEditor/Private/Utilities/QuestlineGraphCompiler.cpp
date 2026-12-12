@@ -553,7 +553,8 @@ static UQuestlineGraph* LoadSavedQuestline(const FAssetData& Asset)
 }
 
 FSoftObjectPath FQuestlineGraphCompiler::FindLegacyPlacementSource(const UQuestlineGraph& Parent,
-	const FSoftObjectPath& ParentPath, const UQuestNodeBase& Placement)
+	const FSoftObjectPath& ParentPath, const UQuestNodeBase& Placement,
+	TFunctionRef<const UQuestlineGraph*(const UQuestlineGraph*)> ReadSavedGraph)
 {
 	const FGuid AuthoredGuid = Placement.GetAuthoredNodeGuid();
 	const FGuid PlacementGuid = Placement.GetQuestGuid();
@@ -581,13 +582,8 @@ FSoftObjectPath FQuestlineGraphCompiler::FindLegacyPlacementSource(const UQuestl
 				if (!Child) continue;
 				const FSoftObjectPath ChildPath(Child);
 				if (ActiveAssets.Contains(ChildPath)) continue;
-				TStrongObjectPtr<UQuestlineGraph> SavedChild;
-				if (Child->GetOutermost()->IsDirty())
-				{
-					SavedChild.Reset(LoadSavedQuestline(FAssetRegistryModule::GetRegistry().GetAssetByObjectPath(ChildPath, true)));
-					if (!SavedChild) continue;
-					Child = SavedChild.Get();
-				}
+				Child = ReadSavedGraph(Child);
+				if (!Child) continue;
 				ActiveAssets.Add(ChildPath);
 				const auto Found = Visit(Child->QuestlineEdGraph, LinkedChain);
 				ActiveAssets.Remove(ChildPath);
@@ -631,6 +627,15 @@ bool FQuestlineGraphCompiler::ValidateIdentityOwner(const UQuestlineGraph& Sourc
 	Filter.bRecursiveClasses = true;
 	TArray<FAssetData> Assets;
 	Registry.GetAssets(Filter, Assets);
+	TMap<FSoftObjectPath, TStrongObjectPtr<UQuestlineGraph>> Readbacks;
+	const auto ReadSavedGraph = [&](const UQuestlineGraph* Loaded) -> const UQuestlineGraph*
+	{
+		if (!Loaded || !Loaded->GetOutermost()->IsDirty()) return Loaded;
+		const FSoftObjectPath Path(Loaded);
+		if (const auto* Snapshot = Readbacks.Find(Path)) return Snapshot->Get();
+		return Readbacks.Add(Path, TStrongObjectPtr<UQuestlineGraph>(
+			LoadSavedQuestline(Registry.GetAssetByObjectPath(Path, true)))).Get();
+	};
 
 	auto PublishedByGraph = [Identity](const UQuestlineGraph& Graph)
 	{
@@ -668,17 +673,10 @@ bool FQuestlineGraphCompiler::ValidateIdentityOwner(const UQuestlineGraph& Sourc
 		return Placements.ContainsByPredicate([&](const FString& Pair)
 		{
 			if (!Pair.Split(TEXT("="), &Key, &Value) || FName(Value) != Identity) return false;
-			const UQuestlineGraph* Parent = Cast<UQuestlineGraph>(Asset.GetAsset());
-			TStrongObjectPtr<UQuestlineGraph> SavedParent;
-			if (Parent && Parent->GetOutermost()->IsDirty())
-			{
-				SavedParent.Reset(LoadSavedQuestline(Asset));
-				Parent = SavedParent.Get();
-			}
-
+			const UQuestlineGraph* Parent = ReadSavedGraph(Cast<UQuestlineGraph>(Asset.GetAsset()));
 			const auto* Placement = Parent ? Parent->GetCompiledNodes().FindRef(FName(Key)).Get() : nullptr;
 			if (!Placement) return true;
-			const FSoftObjectPath OwnerPath = FindLegacyPlacementSource(*Parent, Asset.GetSoftObjectPath(), *Placement);
+			const FSoftObjectPath OwnerPath = FindLegacyPlacementSource(*Parent, Asset.GetSoftObjectPath(), *Placement, ReadSavedGraph);
 			if (OwnerPath != SourcePath && OwnerPath.ResolveObject() != &Source) return true;
 
 			// A saved draft can retarget the same wrapper GUID without republishing it. Confirm the
@@ -711,7 +709,8 @@ bool FQuestlineGraphCompiler::ValidateIdentityOwner(const UQuestlineGraph& Sourc
 				}
 				return Remaining.IsEmpty();
 			};
-			if (!CanOwnPlacement(Source)) return true;
+			const auto* SavedSource = Registry.GetAssetByObjectPath(SourcePath, true).IsValid() ? ReadSavedGraph(&Source) : &Source;
+			if (!SavedSource || !CanOwnPlacement(*SavedSource)) return true;
 
 			// Source Data preserves authored identities. If a second asset matches the same evidence,
 			// leave the legacy reservation intact until the parent is successfully republished.
@@ -719,7 +718,10 @@ bool FQuestlineGraphCompiler::ValidateIdentityOwner(const UQuestlineGraph& Sourc
 			{
 				if (OtherAsset.GetSoftObjectPath() == SourcePath) continue;
 				const auto* Other = Cast<UQuestlineGraph>(OtherAsset.GetAsset());
-				if (Other && Other != &Source && CanOwnPlacement(*Other)) return true;
+				if (!Other || Other == &Source) continue;
+				const auto* SavedOther = Registry.GetAssetByObjectPath(OtherAsset.GetSoftObjectPath(), true).IsValid()
+					? ReadSavedGraph(Other) : Other;
+				if (!SavedOther || CanOwnPlacement(*SavedOther)) return true;
 			}
 			return false;
 		});
@@ -2765,7 +2767,7 @@ int32 FQuestlineGraphCompiler::CompilePrerequisiteFromOutputPin(
 	TSet<const UEdGraphNode*>& OnPath,
 	FPrerequisiteExpression& OutExpression)
 {
-	if (!OutputPin) return INDEX_NONE;
+	if (!OutputPin || OutputPin->bOrphanedPin) return INDEX_NONE;
 	UEdGraphNode* Node = OutputPin->GetOwningNode();
 	if (!Node) return INDEX_NONE;
 	
@@ -2944,11 +2946,11 @@ int32 FQuestlineGraphCompiler::CompilePrerequisiteFromOutputPin(
             const FString Label = SanitizeTagSegment(CN->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
             const FName NodeTagName = MakeNodeTagName(TagPrefix, Label);
 
-            // Collect all named QuestOutcome pins on this node
+            // The outcome wildcard covers active output pins, including on a reconstructed node.
             TArray<UEdGraphPin*> OutcomePins;
             for (UEdGraphPin* Pin : Node->Pins)
             {
-                if (Pin->Direction == EGPD_Output && Pin->PinType.PinCategory == TEXT("QuestOutcome"))
+                if (Pin && !Pin->bOrphanedPin && Pin->Direction == EGPD_Output && Pin->PinType.PinCategory == TEXT("QuestOutcome"))
                     OutcomePins.Add(Pin);
             }
 
@@ -3109,7 +3111,7 @@ FGuid FQuestlineGraphCompiler::CombineGuids(const FGuid& Outer, const FGuid& Inn
 FPrerequisiteExpression FQuestlineGraphCompiler::CompilePrerequisiteExpression(UEdGraphPin* PrerequisiteInputPin, const FString& TagPrefix, TArray<FString>& VisitedAssetPaths)
 {
     FPrerequisiteExpression Expression;
-    if (!PrerequisiteInputPin || PrerequisiteInputPin->LinkedTo.IsEmpty()) return Expression;
+    if (!PrerequisiteInputPin || PrerequisiteInputPin->bOrphanedPin || PrerequisiteInputPin->LinkedTo.IsEmpty()) return Expression;
 
 	// Fresh per root, never shared between expressions - the guard is about one walk's own path, not about what some
 	// earlier prerequisite happened to touch.

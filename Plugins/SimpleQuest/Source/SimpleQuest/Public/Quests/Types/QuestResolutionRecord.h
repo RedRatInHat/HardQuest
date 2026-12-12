@@ -53,12 +53,16 @@ struct SIMPLEQUEST_API FQuestResolutionEntry
 	UPROPERTY(BlueprintReadOnly, SaveGame)
 	EQuestResolutionSource Source = EQuestResolutionSource::Graph;
 
-	/** For an Exit publication, retain the actual originating completion for delayed routes and save/restore. */
+	/** The originating completion retained for delayed Exit routes and save/restore. */
 	UPROPERTY(SaveGame)
 	FGuid CompletionGuid;
 
 	UPROPERTY(SaveGame)
 	FName PublicationScope;
+
+	/** A wrapper publishes one outcome per originating event, across all routes to its exits. */
+	UPROPERTY(SaveGame)
+	bool bWrapperCompletion = false;
 };
 
 /**

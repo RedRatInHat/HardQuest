@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Events/QuestProgressEvent.h"
+#include "Events/QuestStartedEvent.h"
 #include "Nodes/QuestlineNode_Step.h"
 #include "QuestEditingTestNode.generated.h"
 
@@ -26,5 +27,19 @@ public:
 	{
 		++Reports;
 		Progress = Event.Payload;
+	}
+};
+
+UCLASS(Transient)
+class UQuestEditingStartObserver : public UObject
+{
+	GENERATED_BODY()
+public:
+	TFunction<void()> FirstStart;
+
+	void Observe(FGameplayTag, const FQuestStartedEvent&)
+	{
+		auto Action = MoveTemp(FirstStart);
+		if (Action) Action();
 	}
 };

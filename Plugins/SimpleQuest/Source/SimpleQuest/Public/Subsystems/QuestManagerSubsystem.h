@@ -366,7 +366,9 @@ protected:
 	{
 		++RestoreGeneration;
 		PendingRestoreGraphs = Graphs;
-		AmbiguousLegacySaveKeys.Reset();
+		RestoreSaveRoots = Graphs;
+		bLegacySaveOwnersIndexed = false;
+		LegacySaveOwners.Reset();
 		PendingDeferredActivations = Deferred;
 		PendingDeferredEntryQueues.Reset();
 		PendingObjectiveStates = ObjectiveStates;
@@ -903,7 +905,8 @@ private:
 	 */
 	void DeriveAllAncestorContainersForStep(UQuestStep* Step);
 	
-	void SetQuestResolved(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, EQuestResolutionSource Source, const FOriginatingEventID& OriginatingEventID = {});
+	void SetQuestResolved(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, EQuestResolutionSource Source,
+		const FOriginatingEventID& OriginatingEventID = {}, bool bWrapperCompletion = false);
 	void SetQuestPendingGiver(FGameplayTag QuestTag);
 	void ClearQuestPendingGiver(FGameplayTag QuestTag);
 
@@ -966,9 +969,14 @@ private:
 	 * survives the transition between applying the data and rebuilding the graphs.
 	 */
 	TArray<FSoftObjectPath> PendingRestoreGraphs;
+	TArray<FSoftObjectPath> RestoreSaveRoots;
 	uint32 RestoreGeneration = 0;
 	const FSoftObjectPath* RestoringSaveRoot = nullptr;
-	TSet<FGuid> AmbiguousLegacySaveKeys;
+	bool bLegacySaveOwnersIndexed = false;
+	TMap<FGuid, FSoftObjectPath> LegacySaveOwners;
+	bool HasLegacyState(FGuid PlacementGuid) const;
+	void IndexLegacySaveOwners(const UQuestlineGraph& Graph, const FSoftObjectPath& Path,
+		TMap<FGuid, FSoftObjectPath>& Owners) const;
 	void RestoreQuestlineFromSavePath(UQuestlineGraph* Graph, const FSoftObjectPath& SavedPath);
 	TMap<FGuid, FQuestObjectiveRuntimeContext> PendingDeferredActivations;
 	UPROPERTY(Transient)

@@ -108,6 +108,7 @@ private:
 	FTSTicker::FDelegateHandle SavedCompilationTicker;
 	void OnQuestPackageSaved(const FString& Filename, UPackage* Package, class FObjectPostSaveContext Context);
 	bool FlushSavedCompilations(float DeltaTime);
+	void ApplySavedCompilations();
 
 	/**
 	 * Every other SimpleQuest asset's browser identity, registered together and unregistered together so the two

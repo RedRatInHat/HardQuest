@@ -609,8 +609,9 @@ private:
     	FName PathIdentity,
     	double ResolutionTime,
     	EQuestResolutionSource Source,
-		const FOriginatingEventID& OriginatingEventID = {}, FName PublicationScope = NAME_None);
+		const FOriginatingEventID& OriginatingEventID = {}, FName PublicationScope = NAME_None, bool bWrapperCompletion = false);
 
+	bool TryClaimCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, const FOriginatingEventID& Event);
 	bool TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, double ResolutionTime,
 		EQuestResolutionSource Source, const FOriginatingEventID& Event);
 
