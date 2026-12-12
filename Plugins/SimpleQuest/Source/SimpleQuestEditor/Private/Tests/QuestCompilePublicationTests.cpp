@@ -962,7 +962,8 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestLegacyPlacementOwner, "SimpleQuest.Compi
 	QuestCompilePublicationTests::Flags)
 void FQuestLegacyPlacementOwner::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("LoadedParent"), TEXT("ChildWithParentOnDisk"), TEXT("DirtyLegacyParent"), TEXT("SavedDraftRetargetsLegacyParent")};
+	Names = Commands = {TEXT("LoadedParent"), TEXT("ChildWithParentOnDisk"), TEXT("DirtyLegacyParent"),
+		TEXT("DirtyIntermediateParent"), TEXT("SavedDraftRetargetsLegacyParent")};
 }
 
 bool FQuestLegacyPlacementOwner::RunTest(const FString& Scenario)
@@ -983,9 +984,43 @@ bool FQuestLegacyPlacementOwner::RunTest(const FString& Scenario)
 	}
 	Parent.Graph->SetQuestlineID(UniqueName());
 	Applicant.Graph->SetQuestlineID(UniqueName());
+	FSavePackageArgs Args;
+	Args.SaveFlags = SAVE_NoError;
+	TUniquePtr<QuestTestFixtures::FCompileFixture> Intermediate;
+	FString IntermediateFilename;
+	ON_SCOPE_EXIT
+	{
+		if (!Intermediate) return;
+		ResetLoaders(Intermediate->Package);
+		FAssetRegistryModule::PackageDeleted(Intermediate->Package);
+		IFileManager::Get().Delete(*IntermediateFilename);
+		IFileManager::Get().DeleteDirectory(*FPaths::GetPath(IntermediateFilename));
+	};
+	UQuestlineGraph* DirectChild = Child.Graph;
+	if (Scenario == TEXT("DirtyIntermediateParent"))
+	{
+		Intermediate = MakeUnique<QuestTestFixtures::FCompileFixture>(*(Dir + TEXT("Intermediate")));
+		DirectChild = Intermediate->Graph;
+		IntermediateFilename = FPackageName::LongPackageNameToFilename(Intermediate->Package->GetName(), FPackageName::GetAssetPackageExtension());
+		DirectChild->SetQuestlineID(UniqueName());
+		TArray<UQuestlineNode_Step*> Steps;
+		DirectChild->QuestlineEdGraph->GetNodesOfClass(Steps);
+		for (auto* Step : Steps) Step->DisplayData = nullptr;
+		auto* Nested = AddNode<UQuestlineNode_LinkedQuestline>(*DirectChild->QuestlineEdGraph);
+		Nested->LinkedGraph = Child.Graph;
+		Nested->RebuildOutcomePinsFromLinkedGraph();
+		if (!TestTrue(TEXT("The intermediate asset links the child"),
+			Wire(EntryOf(*DirectChild->QuestlineEdGraph), TEXT("Entered"), Nested, TEXT("Activate")))) return false;
+		IFileManager::Get().MakeDirectory(*FPaths::GetPath(IntermediateFilename), true);
+		FAssetRegistryModule::AssetCreated(DirectChild);
+		if (!TestTrue(TEXT("Save the authored intermediate graph before its own publication"),
+			UPackage::SavePackage(Intermediate->Package, DirectChild, *IntermediateFilename, Args))) return false;
+		Intermediate->Package->SetDirtyFlag(false);
+		FAssetRegistryModule::GetRegistry().ScanFilesSynchronous({IntermediateFilename}, true);
+	}
 	auto* Placement = AddNode<UQuestlineNode_LinkedQuestline>(*Parent.Graph->QuestlineEdGraph);
 	Placement->NodeLabel = FText::FromString(TEXT("Placement"));
-	Placement->LinkedGraph = Child.Graph;
+	Placement->LinkedGraph = DirectChild;
 	Placement->RebuildOutcomePinsFromLinkedGraph();
 	if (!TestTrue(TEXT("The parent places the child and the child has a reachable objective"),
 		StartFirst(*Child.Graph) && Wire(EntryOf(*Parent.Graph->QuestlineEdGraph), TEXT("Entered"), Placement, TEXT("Activate"))))
@@ -1014,8 +1049,6 @@ bool FQuestLegacyPlacementOwner::RunTest(const FString& Scenario)
 		IFileManager::Get().Delete(*Filename);
 		IFileManager::Get().DeleteDirectory(*FPaths::GetPath(Filename));
 	};
-	FSavePackageArgs Args;
-	Args.SaveFlags = SAVE_NoError;
 	if (!TestTrue(TEXT("Save a parent with the released placement metadata"), UPackage::SavePackage(Parent.Package, Parent.Graph, *Filename, Args)))
 		return false;
 	Parent.Package->SetDirtyFlag(false);
@@ -1043,14 +1076,16 @@ bool FQuestLegacyPlacementOwner::RunTest(const FString& Scenario)
 		Parent.Graph = Cast<UQuestlineGraph>(ParentPath.ResolveObject());
 		Parent.Package = Parent.Graph ? Parent.Graph->GetOutermost() : nullptr;
 	}
-	else if (Scenario == TEXT("DirtyLegacyParent"))
+	else if (Scenario == TEXT("DirtyLegacyParent") || Intermediate)
 	{
-		auto* Comment = NewObject<UEdGraphNode_Comment>(Parent.Graph->QuestlineEdGraph);
-		Parent.Graph->QuestlineEdGraph->AddNode(Comment);
-		Parent.Package->SetDirtyFlag(true);
-		TestTrue(TEXT("The published placement still belongs to the Child while Parent has a comment draft"), Compiler.Compile(Child.Graph));
-		TestTrue(TEXT("Reading the old published placement leaves the parent's file available for its next save"),
-			UPackage::SavePackage(Parent.Package, Parent.Graph, *Filename, Args));
+		UQuestlineGraph* Draft = Intermediate ? Intermediate->Graph : Parent.Graph;
+		const FString& DraftFilename = Intermediate ? IntermediateFilename : Filename;
+		auto* Comment = NewObject<UEdGraphNode_Comment>(Draft->QuestlineEdGraph);
+		Draft->QuestlineEdGraph->AddNode(Comment);
+		Draft->MarkPackageDirty();
+		TestTrue(TEXT("The published placement still belongs to the Child while its ancestor has a comment draft"), Compiler.Compile(Child.Graph));
+		TestTrue(TEXT("Reading the published placement leaves the ancestor's file available for its next save"),
+			UPackage::SavePackage(Draft->GetOutermost(), Draft, *DraftFilename, Args));
 	}
 	else if (Scenario == TEXT("SavedDraftRetargetsLegacyParent"))
 	{

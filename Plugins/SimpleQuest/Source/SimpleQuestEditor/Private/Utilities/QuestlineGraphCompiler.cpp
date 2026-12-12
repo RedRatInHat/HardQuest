@@ -529,6 +529,7 @@ FQuestlineGraphCompiler::~FQuestlineGraphCompiler() = default;
 
 static UQuestlineGraph* LoadSavedQuestline(const FAssetData& Asset)
 {
+	if (!Asset.IsValid()) return nullptr;
 	const FPackagePath PackagePath = FPackagePath::FromPackageNameChecked(Asset.PackageName);
 	if (!FPackageName::DoesPackageExist(PackagePath)) return nullptr;
 
@@ -551,13 +552,14 @@ static UQuestlineGraph* LoadSavedQuestline(const FAssetData& Asset)
 	return FindObjectFast<UQuestlineGraph>(Package, Asset.AssetName);
 }
 
-FSoftObjectPath FQuestlineGraphCompiler::FindLegacyPlacementSource(const UQuestlineGraph& Parent, const UQuestNodeBase& Placement)
+FSoftObjectPath FQuestlineGraphCompiler::FindLegacyPlacementSource(const UQuestlineGraph& Parent,
+	const FSoftObjectPath& ParentPath, const UQuestNodeBase& Placement)
 {
 	const FGuid AuthoredGuid = Placement.GetAuthoredNodeGuid();
 	const FGuid PlacementGuid = Placement.GetQuestGuid();
 	if (!AuthoredGuid.IsValid() || !PlacementGuid.IsValid()) return {};
 
-	TSet<const UQuestlineGraph*> ActiveAssets{&Parent};
+	TSet<FSoftObjectPath> ActiveAssets{ParentPath};
 	TFunction<FSoftObjectPath(const UEdGraph*, const FGuid&)> Visit;
 	Visit = [&](const UEdGraph* Graph, const FGuid& OuterChain) -> FSoftObjectPath
 	{
@@ -576,10 +578,19 @@ FSoftObjectPath FQuestlineGraphCompiler::FindLegacyPlacementSource(const UQuestl
 					return Linked->LinkedGraph.ToSoftObjectPath();
 
 				const UQuestlineGraph* Child = Linked->LinkedGraph.LoadSynchronous();
-				if (!Child || Child->GetOutermost()->IsDirty() || ActiveAssets.Contains(Child)) continue;
-				ActiveAssets.Add(Child);
+				if (!Child) continue;
+				const FSoftObjectPath ChildPath(Child);
+				if (ActiveAssets.Contains(ChildPath)) continue;
+				TStrongObjectPtr<UQuestlineGraph> SavedChild;
+				if (Child->GetOutermost()->IsDirty())
+				{
+					SavedChild.Reset(LoadSavedQuestline(FAssetRegistryModule::GetRegistry().GetAssetByObjectPath(ChildPath, true)));
+					if (!SavedChild) continue;
+					Child = SavedChild.Get();
+				}
+				ActiveAssets.Add(ChildPath);
 				const auto Found = Visit(Child->QuestlineEdGraph, LinkedChain);
-				ActiveAssets.Remove(Child);
+				ActiveAssets.Remove(ChildPath);
 				if (!Found.IsNull()) return Found;
 			}
 		}
@@ -667,7 +678,7 @@ bool FQuestlineGraphCompiler::ValidateIdentityOwner(const UQuestlineGraph& Sourc
 
 			const auto* Placement = Parent ? Parent->GetCompiledNodes().FindRef(FName(Key)).Get() : nullptr;
 			if (!Placement) return true;
-			const FSoftObjectPath OwnerPath = FindLegacyPlacementSource(*Parent, *Placement);
+			const FSoftObjectPath OwnerPath = FindLegacyPlacementSource(*Parent, Asset.GetSoftObjectPath(), *Placement);
 			if (OwnerPath != SourcePath && OwnerPath.ResolveObject() != &Source) return true;
 
 			// A saved draft can retarget the same wrapper GUID without republishing it. Confirm the
