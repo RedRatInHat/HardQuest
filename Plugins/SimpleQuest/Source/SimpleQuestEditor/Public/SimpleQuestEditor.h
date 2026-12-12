@@ -29,6 +29,8 @@ public:
 	virtual void UnregisterCompilerFactory() override;
 	virtual TUniquePtr<FQuestlineGraphCompiler> CreateCompiler() const override;
 	virtual void RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames) override;
+	/** Makes compiled names available to native transaction records before post-undo graph reconciliation. */
+	void RegisterTagsForUndoRedo(const TSet<FName>& TagNames);
 	virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames) override;
 	virtual bool HasPendingTagRenameSource(FName Tag) const override;
 	virtual bool IsTagRenameAwaitingPublication(const UQuestlineGraph& Graph, FName CurrentName) const override;
@@ -125,6 +127,8 @@ private:
 	void OnQuestUndoRedo();
 	FTSTicker::FDelegateHandle SavedCompilationTicker;
 	FDelegateHandle TagReferencePreSaveHandle;
+	FDelegateHandle TagReferenceAssetLoadedHandle;
+	TArray<FName> UndoRedoTagNames;
 	void OnQuestPackageSaved(const FString& Filename, UPackage* Package, class FObjectPostSaveContext Context);
 	bool FlushSavedCompilations(float DeltaTime);
 	void ApplySavedCompilations();

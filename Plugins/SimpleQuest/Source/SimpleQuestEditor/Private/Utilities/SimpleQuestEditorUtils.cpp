@@ -4,6 +4,7 @@
 #include "Utilities/SimpleQuestEditorUtils.h"
 #include "DataTableEditorUtils.h"
 #include "DiffUtils.h"
+#include "SimpleQuestEditor.h"
 #include "SimpleQuestLog.h"
 #include "Editor.h"
 #include "Editor/Transactor.h"
@@ -578,9 +579,10 @@ namespace
 		return UpdatedActors;
 	}
 
-	using FRevertTagReference = TFunction<bool(const FProperty&, void*, const TMap<FName, FName>&, TFunctionRef<void()>)>;
+	using FRevertTagReference = TFunction<bool(const FProperty&, void*, const TMap<FName, FName>&,
+		const TMap<FName, FName>&, TFunctionRef<void()>)>;
 
-	struct FDeferredTagReferenceChange
+	struct FTagReferenceJournal
 	{
 		struct FFieldChange
 		{
@@ -592,9 +594,8 @@ namespace
 		TMap<FName, FName> Renames;
 		TSet<FSoftObjectPath> OriginalConsumers;
 		bool bPlanning = false;
-		bool bApplied = true;
 
-		void KeepOriginalOwnership(const FDeferredTagReferenceChange& Planned)
+		void KeepOriginalOwnership(const FTagReferenceJournal& Planned)
 		{
 			for (auto It = Objects.CreateIterator(); It; ++It)
 			{
@@ -609,7 +610,7 @@ namespace
 			for (auto& Entry : Objects) Entry.Key.AddReferencedObjects(Collector);
 		}
 
-		void Revert()
+		void RevertTo(const TMap<FName, FName>& Retained)
 		{
 			for (const auto& [Reference, Fields] : Objects)
 			{
@@ -633,7 +634,7 @@ namespace
 							FDataTableEditorUtils::BroadcastPreChange(Table, FDataTableEditorUtils::EDataTableChangeInfo::RowList);
 						}
 					};
-					bChanged |= Change.Revert(*Property, Address, Renames, BeforeWrite);
+					bChanged |= Change.Revert(*Property, Address, Renames, Retained, BeforeWrite);
 				}
 				if (!bChanged) continue;
 				Owner->GetPackage()->SetDirtyFlag(true);
@@ -643,12 +644,12 @@ namespace
 		}
 	};
 
-	FDeferredTagReferenceChange* CapturingDeferredTagReferences = nullptr;
+	FTagReferenceJournal* CapturingDeferredTagReferences = nullptr;
 
-	int32 ApplyDeferredTagRenames(FDeferredTagReferenceChange& Change)
+	int32 ApplyDeferredTagRenames(FTagReferenceJournal& Change)
 	{
 		const TGuardValue<ITransaction*> SuspendNativeUndo(GUndo, nullptr);
-		const TGuardValue<FDeferredTagReferenceChange*> Capture(CapturingDeferredTagReferences, &Change);
+		const TGuardValue<FTagReferenceJournal*> Capture(CapturingDeferredTagReferences, &Change);
 		Change.Objects.Reset();
 		return ApplyTagRenamesToLoadedConsumers(Change.Renames);
 	}
@@ -662,6 +663,44 @@ namespace
 	{
 		if (IsPlanningTagRenames()) CapturingDeferredTagReferences->OriginalConsumers.Add(FSoftObjectPath(&Owner));
 	}
+
+	struct FDeferredTagReferenceChange
+	{
+		TMap<FName, FName> Renames;
+		TArray<TSharedRef<FTagReferenceJournal>> Applications;
+
+		void Redo(const TMap<FName, FName>& Restored)
+		{
+			const auto Application = MakeShared<FTagReferenceJournal>();
+			for (const auto& [Old, New] : Renames)
+				if (Restored.Contains(Old)) Application->Renames.Add(Old, New);
+			for (const auto& Prior : Applications)
+				for (const auto& Entry : Prior->Renames) Application->Renames.Remove(Entry.Key);
+			if (Application->Renames.IsEmpty()) return;
+			ApplyDeferredTagRenames(Application.Get());
+			Applications.Add(Application);
+		}
+
+		void Undo(const TMap<FName, FName>& Restored)
+		{
+			for (int32 Index = Applications.Num() - 1; Index >= 0; --Index)
+			{
+				const auto& Application = Applications[Index];
+				TMap<FName, FName> Retained;
+				for (const auto& [Old, New] : Application->Renames)
+					if (!Restored.Contains(Old)) Retained.Add(Old, New);
+				if (Retained.Num() == Application->Renames.Num()) continue;
+				Application->RevertTo(Retained);
+				Application->Renames = MoveTemp(Retained);
+				if (Application->Renames.IsEmpty()) Applications.RemoveAt(Index);
+			}
+		}
+
+		void AddReferencedObjects(FReferenceCollector& Collector)
+		{
+			for (const auto& Application : Applications) Application->AddReferencedObjects(Collector);
+		}
+	};
 
 	void RecordDeferredTagReference(UObject& Owner, const FTagReferenceLocation& Location, FRevertTagReference Revert)
 	{
@@ -686,38 +725,46 @@ namespace
 	{
 		// The old explicit keys are placement anchors. Undo keeps all current unrelated tags in their current order.
 		return [OriginalOrder = Before.GetGameplayTagArray(), Moves = MoveTemp(Moves)](
-			const FProperty& Field, void* Address, const TMap<FName, FName>& Renames, TFunctionRef<void()> Notify)
+			const FProperty& Field, void* Address, const TMap<FName, FName>& Published,
+			const TMap<FName, FName>& Retained, TFunctionRef<void()> Notify)
 		{
 			auto* Tags = GetTagField<FGameplayTagContainer>(Field, Address);
 			if (!Tags) return false;
-			TSet<FGameplayTag> Affected;
-			FGameplayTagContainer Projected;
-			for (FGameplayTag Tag : OriginalOrder)
+			const auto Project = [&](const TMap<FName, FName>& Renames)
 			{
-				const auto* Target = Moves.Find(Tag);
-				if (Target && Renames.FindRef(Tag.GetTagName()) == Target->Name)
+				FGameplayTagContainer Result;
+				for (FGameplayTag Tag : OriginalOrder)
 				{
-					Affected.Add(Tag);
-					Tag = Target->Tag;
-					if (Tag.IsValid()) Affected.Add(Tag);
+					const auto* Target = Moves.Find(Tag);
+					if (Target && Renames.FindRef(Tag.GetTagName()) == Target->Name) Tag = Target->Tag;
+					Result.AddTag(Tag);
 				}
-				Projected.AddTag(Tag);
-			}
-			if (Projected.GetGameplayTagArray() == OriginalOrder) return false;
+				return Result;
+			};
+			const FGameplayTagContainer Expected = Project(Published);
+			const FGameplayTagContainer Desired = Project(Retained);
+			if (Expected.GetGameplayTagArray() == Desired.GetGameplayTagArray()) return false;
 
-			FGameplayTagContainer Removed;
-			for (FGameplayTag Tag : OriginalOrder)
-				if (!Projected.HasTagExact(Tag)) Removed.AddTag(Tag);
-			FGameplayTagContainer Expected;
-			for (FGameplayTag Tag : Projected)
-				if (Affected.Contains(Tag)) Expected.AddTag(Tag);
-			if (!Tags->HasAllExact(Expected) || Tags->HasAnyExact(Removed)) return false;
+			TSet<FGameplayTag> Affected;
+			for (const auto& [Old, Target] : Moves)
+			{
+				if (Published.FindRef(Old.GetTagName()) != Target.Name || Retained.Contains(Old.GetTagName())) continue;
+				Affected.Add(Old);
+				if (Target.Tag.IsValid()) Affected.Add(Target.Tag);
+			}
+			FGameplayTagContainer RestoredMembership = Desired;
+			RestoredMembership.RemoveTags(Expected);
+			if (Tags->HasAnyExact(RestoredMembership)) return false;
+			for (FGameplayTag Tag : Expected)
+				if (Affected.Contains(Tag) && !Tags->HasTagExact(Tag)) return false;
+
 			TArray<FGameplayTag> Restored = Tags->GetGameplayTagArray();
 			Restored.RemoveAll([&](FGameplayTag Tag) { return Affected.Contains(Tag); });
 			int32 InsertBefore = Restored.Num();
-			for (int32 Index = OriginalOrder.Num() - 1; Index >= 0; --Index)
+			const auto& DesiredOrder = Desired.GetGameplayTagArray();
+			for (int32 Index = DesiredOrder.Num() - 1; Index >= 0; --Index)
 			{
-				const FGameplayTag Tag = OriginalOrder[Index];
+				const FGameplayTag Tag = DesiredOrder[Index];
 				if (Affected.Contains(Tag))
 				{
 					Restored.Insert(Tag, InsertBefore);
@@ -809,7 +856,8 @@ namespace
 			FTagReferenceLocation Location;
 			Location.Fields.Add(Change.Name);
 			RecordDeferredTagReference(Observer, Location, [Moves = MoveTemp(Change.Moves)](
-				const FProperty& Field, void* Address, const TMap<FName, FName>& Published, TFunctionRef<void()> BeforeWrite)
+				const FProperty& Field, void* Address, const TMap<FName, FName>& Published,
+				const TMap<FName, FName>& Retained, TFunctionRef<void()> BeforeWrite)
 			{
 				const auto* MapProperty = GetTagKeyedMap(&Field);
 				if (!MapProperty) return false;
@@ -818,7 +866,7 @@ namespace
 				TMap<int32, FGameplayTag> NewByIndex;
 				for (const auto& [Old, New] : Moves)
 				{
-					if (Published.FindRef(Old.GetTagName()) != New.GetTagName()) continue;
+					if (Published.FindRef(Old.GetTagName()) != New.GetTagName() || Retained.Contains(Old.GetTagName())) continue;
 					const int32* Index = Existing.Find(New);
 					if (!Index) return false;
 					NewByIndex.Add(*Index, Old);
@@ -863,10 +911,12 @@ namespace
 					if (Location && Old != New)
 					{
 						RecordDeferredTagReference(Owner, *Location, [Old, New, Destination = *NewName](
-							const FProperty& Field, void* Address, const TMap<FName, FName>& Published, TFunctionRef<void()> Notify)
+							const FProperty& Field, void* Address, const TMap<FName, FName>& Published,
+							const TMap<FName, FName>& Retained, TFunctionRef<void()> Notify)
 						{
 							auto* Tag = GetTagField<FGameplayTag>(Field, Address);
-							if (!Tag || *Tag != New || Published.FindRef(Old.GetTagName()) != Destination) return false;
+							const FName Source = Old.GetTagName();
+							if (!Tag || *Tag != New || Published.FindRef(Source) != Destination || Retained.Contains(Source)) return false;
 							Notify();
 							*Tag = Old;
 							return true;
@@ -984,17 +1034,20 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(UObject* Object, cons
 	return Swaps;
 }
 
-int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(const TMap<FName, FName>& Renames)
+namespace
 {
-	if (Renames.Num() == 0 || !GEditor) return 0;
-
-	int32 ModifiedActors = 0;
-
-	for (const FWorldContext& Context : GEditor->GetWorldContexts())
+	int32 ApplyTagRenamesToComponent(UActorComponent& Component, const TMap<FName, FName>& Renames)
 	{
-		UWorld* World = Context.World();
-		if (!World || Context.WorldType != EWorldType::Editor) continue;
+		int32 Swaps = FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(&Component, Renames);
+		if (auto* Observer = Cast<USimpleCoreObserverComponent>(&Component)) Swaps += ApplyObserverTagRenames(*Observer, Renames);
+		return Swaps;
+	}
 
+	int32 ApplyTagRenamesToWorld(UWorld* World, const TMap<FName, FName>& Renames)
+	{
+		if (!World || !World->PersistentLevel) return 0;
+		RememberOriginalTagConsumer(*World);
+		int32 ModifiedActors = 0;
 		for (TActorIterator<AActor> It(World); It; ++It)
 		{
 			AActor* Actor = *It;
@@ -1002,7 +1055,7 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(const TMap<FNam
 
 			// Actor-level FGameplayTag UPROPERTYs (adopter use case where the tag field lives directly on the actor
 			// rather than on a component). Reflection sweep covers the generic case.
-			const int32 ActorLevelSwaps = ApplyTagRenamesToObject(Actor, Renames);
+			const int32 ActorLevelSwaps = FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(Actor, Renames);
 			if (ActorLevelSwaps > 0)
 			{
 				ActorSwapCount += ActorLevelSwaps;
@@ -1021,12 +1074,7 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(const TMap<FNam
 			{
 				if (!Comp) continue;
 
-				int32 CompSwaps = ApplyTagRenamesToObject(Comp, Renames);
-
-				if (USimpleCoreObserverComponent* QuestComp = Cast<USimpleCoreObserverComponent>(Comp))
-				{
-					CompSwaps += ApplyObserverTagRenames(*QuestComp, Renames);
-				}
+				const int32 CompSwaps = ApplyTagRenamesToComponent(*Comp, Renames);
 
 				if (CompSwaps > 0)
 				{
@@ -1042,8 +1090,20 @@ int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(const TMap<FNam
 				++ModifiedActors;
 			}
 		}
+		return ModifiedActors;
 	}
 
+	int32 ApplyTagRenamesToBlueprint(UBlueprint& Blueprint, const TMap<FName, FName>& Renames);
+}
+
+int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(const TMap<FName, FName>& Renames)
+{
+	if (Renames.IsEmpty() || !GEditor) return 0;
+	int32 ModifiedActors = 0;
+	for (const FWorldContext& Context : GEditor->GetWorldContexts())
+	{
+		if (Context.WorldType == EWorldType::Editor) ModifiedActors += ApplyTagRenamesToWorld(Context.World(), Renames);
+	}
 	return ModifiedActors;
 }
 
@@ -1071,7 +1131,7 @@ struct FQuestTagRedirectTransaction
 	TMap<FName, FName> Before;
 	TMap<FName, FName> After;
 	TArray<TSharedRef<FDeferredTagReferenceChange>> LateEdits;
-	TSharedPtr<FDeferredTagReferenceChange> OriginalPlan;
+	TSharedPtr<FTagReferenceJournal> OriginalPlan;
 	TMap<FName, TSharedPtr<FTagReferencePackageRevision>> PackageRevisions;
 	TSet<TWeakObjectPtr<UObject>> RecordedReferences;
 	TSet<TWeakObjectPtr<UObject>> ResidentAssets;
@@ -1265,11 +1325,11 @@ namespace
 		}
 	}
 
-	bool ReconcileBlueprintObserverTags(UBlueprint& Live, const UBlueprint& Saved, const FTagLoadReplay& Replay)
+	bool ReconcileBlueprintComponentTags(UBlueprint& Live, const UBlueprint& Saved, const FTagLoadReplay& Replay)
 	{
-		const auto CollectObservers = [](const UBlueprint& Blueprint)
+		const auto CollectComponents = [](const UBlueprint& Blueprint)
 		{
-			TMap<FString, USimpleCoreObserverComponent*> Observers;
+			TMap<FString, UActorComponent*> Templates;
 			if (auto* Class = Cast<UBlueprintGeneratedClass>(Blueprint.GeneratedClass))
 			{
 				TArray<UActorComponent*> Components;
@@ -1277,21 +1337,28 @@ namespace
 				const UPackage* Package = Blueprint.GetPackage();
 				for (UActorComponent* Component : Components)
 				{
-					if (auto* Observer = Cast<USimpleCoreObserverComponent>(Component); Observer && Observer->GetPackage() == Package)
-						Observers.Add(Observer->GetPathName(Package), Observer);
+					if (Component && Component->GetPackage() == Package)
+						Templates.Add(Component->GetPathName(Package), Component);
 				}
 			}
-			return Observers;
+			return Templates;
 		};
-		const auto SavedObservers = CollectObservers(Saved);
+		const auto SavedComponents = CollectComponents(Saved);
 		bool bChanged = false;
-		for (const auto& [Path, Observer] : CollectObservers(Live))
+		for (const auto& [Path, Component] : CollectComponents(Live))
 		{
-			if (const auto* Original = SavedObservers.FindRef(Path))
+			if (const auto* Original = SavedComponents.FindRef(Path))
 			{
-				const FTagLoadChanges Changes = Replay.ForConsumer(Live, *Observer);
-				bChanged |= Changes.ReconcileObserverMap(*Observer, *Original, TEXT("ObservedFacts"));
-				bChanged |= Changes.ReconcileObserverMap(*Observer, *Original, TEXT("ObservedTags"));
+				const FTagLoadChanges Changes = Replay.ForConsumer(Live, *Component);
+				bChanged |= Changes.Reconcile(*Component->GetClass(), Component, *Original->GetClass(), Original);
+				if (auto* Observer = Cast<USimpleCoreObserverComponent>(Component))
+				{
+					if (const auto* SavedObserver = Cast<USimpleCoreObserverComponent>(Original))
+					{
+						bChanged |= Changes.ReconcileObserverMap(*Observer, *SavedObserver, TEXT("ObservedFacts"));
+						bChanged |= Changes.ReconcileObserverMap(*Observer, *SavedObserver, TEXT("ObservedTags"));
+					}
+				}
 			}
 		}
 		return bChanged;
@@ -1349,7 +1416,7 @@ namespace
 				if (auto* LiveBlueprint = Cast<UBlueprint>(Asset))
 				{
 					if (const auto* SavedBlueprint = Cast<UBlueprint>(SavedAsset))
-						bChanged |= ReconcileBlueprintObserverTags(*LiveBlueprint, *SavedBlueprint, Replay);
+						bChanged |= ReconcileBlueprintComponentTags(*LiveBlueprint, *SavedBlueprint, Replay);
 				}
 				UObject* Live = GetTagAssetData(Asset);
 				UObject* Saved = GetTagAssetData(SavedAsset);
@@ -1574,30 +1641,32 @@ namespace
 				for (const auto& Redirect : GetDefault<UGameplayTagsSettings>()->GameplayTagRedirects)
 					Before.FindOrAdd(Redirect.OldTagName, GetLoadedTagName(Redirect.OldTagName));
 				for (const auto& Entry : Restored) Before.FindOrAdd(Entry.Key, GetLoadedTagName(Entry.Key));
+				// The graph's native records are reconciled after the whole transaction. Keep its known tags
+				// available while these commands replay in their original position among those records.
+				TSet<FName> ReplayTags;
+				for (const auto& Late : Changes->LateEdits)
+					for (const auto& [Old, New] : Late->Renames)
+						if (Restored.Contains(Old)) ReplayTags.Add(bRedo ? New : Old);
+				if (auto* EditorModule = FModuleManager::GetModulePtr<FSimpleQuestEditor>(TEXT("SimpleQuestEditor")))
+					EditorModule->RegisterTagsForUndoRedo(ReplayTags);
 				FTagRedirectConfig::RefreshSettings(Restored);
 				for (auto It = Before.CreateIterator(); It; ++It)
 					if (It.Value() == GetLoadedTagName(It.Key())) It.RemoveCurrent();
 				if (!Before.IsEmpty()) RestoredTagLoads.Add({Changes, MoveTemp(Before)});
 			}
-			// Replay delayed records here so UE orders them with the other records in the original transaction.
+			// Keep the allowed delayed edits in their original position among UE's native records.
 			for (int32 Index = 0; Index < Changes->LateEdits.Num(); ++Index)
 			{
 				const auto& Late = Changes->LateEdits[bRedo ? Index : Changes->LateEdits.Num() - 1 - Index];
-				if (Late->bApplied == bRedo) continue;
-				bool bCanRestore = true;
-				for (const auto& Entry : Late->Renames) bCanRestore &= Restored.Contains(Entry.Key);
-				if (!bCanRestore) continue;
 				if (bRedo)
 				{
-					// An independent Undo can restore a reference or move it to another row before this Redo.
 					const TGuardValue<FQuestTagRedirectTransaction*> Capture(CapturingTagReferenceUndo, &Changes.Get());
-					ApplyDeferredTagRenames(Late.Get());
+					Late->Redo(Restored);
 				}
 				else
 				{
-					Late->Revert();
+					Late->Undo(Restored);
 				}
-				Late->bApplied = bRedo;
 			}
 		}
 
@@ -1620,6 +1689,35 @@ bool FSimpleQuestEditorUtilities::IsTagRedirectTransactionActive(const TSharedPt
 {
 	return GUndo && Transaction && Transaction->NativeTransactionId.IsValid()
 		&& GUndo->GetContext().TransactionId == Transaction->NativeTransactionId;
+}
+
+void FSimpleQuestEditorUtilities::PlanPendingTagRenames(const TMap<FName, FName>& Renames,
+	const TSharedPtr<FQuestTagRedirectTransaction>& Transaction)
+{
+	if (Renames.IsEmpty() || !IsTagRedirectTransactionActive(Transaction) || Transaction->OriginalPlan) return;
+	const auto Plan = MakeShared<FTagReferenceJournal>();
+	Plan->bPlanning = true;
+	Plan->Renames = Renames;
+	ApplyDeferredTagRenames(Plan.Get());
+	Transaction->OriginalPlan = Plan;
+}
+
+void FSimpleQuestEditorUtilities::RememberLoadedTagReferenceAsset(UObject* Asset)
+{
+	if (!IsInGameThread() || !Asset || !Asset->IsAsset() || CapturingDeferredTagReferences
+		|| Asset->GetPackage()->HasAnyPackageFlags(PKG_ForDiffing | PKG_PlayInEditor)) return;
+	const FSoftObjectPath Path(Asset);
+	for (const auto& Weak : TagRedirectHistory)
+	{
+		const auto Transaction = Weak.Pin();
+		if (!Transaction || !Transaction->bApplied || !Transaction->OriginalPlan) continue;
+		auto& Plan = *Transaction->OriginalPlan;
+		if (Plan.OriginalConsumers.Contains(Path)) continue;
+		const TGuardValue<FTagReferenceJournal*> Capture(CapturingDeferredTagReferences, &Plan);
+		if (auto* Blueprint = Cast<UBlueprint>(Asset)) ApplyTagRenamesToBlueprint(*Blueprint, Plan.Renames);
+		else if (auto* World = Cast<UWorld>(Asset)) ApplyTagRenamesToWorld(World, Plan.Renames);
+		else ApplyTagRenamesToObject(Asset, Plan.Renames);
+	}
 }
 
 void FSimpleQuestEditorUtilities::PreserveTagReferenceRevision(UObject* Asset, FObjectPreSaveContext Context)
@@ -1824,15 +1922,7 @@ bool FSimpleQuestEditorUtilities::TryWriteGameplayTagRedirects(const TMap<FName,
 	bool bPublished = false;
 	ON_SCOPE_EXIT
 	{
-		// The original command is still open, before any independent editor transaction can change these consumers.
-		if (!bPublished && IsTagRedirectTransactionActive(Transaction) && !Transaction->OriginalPlan)
-		{
-			const auto Plan = MakeShared<FDeferredTagReferenceChange>();
-			Plan->bPlanning = true;
-			Plan->Renames = Renames;
-			ApplyDeferredTagRenames(Plan.Get());
-			Transaction->OriginalPlan = Plan;
-		}
+		if (!bPublished) PlanPendingTagRenames(Renames, Transaction);
 	};
 	if (!FlushPendingTagRedirectUndo()) return false;
 	FString Conflict;
@@ -2041,10 +2131,13 @@ int32 FSimpleQuestEditorUtilities::ApplyPublishedTagRenames(const TMap<FName, FN
 	{
 		const auto Late = MakeShared<FDeferredTagReferenceChange>();
 		Late->Renames = Renames;
+		const auto Application = MakeShared<FTagReferenceJournal>();
+		Application->Renames = Renames;
 		// Even an empty first application can have live consumers after an independent native Undo.
+		Late->Applications.Add(Application);
 		Owner->LateEdits.Add(Late);
-		UpdatedActors = ApplyDeferredTagRenames(Late.Get());
-		if (Owner->OriginalPlan) Late->KeepOriginalOwnership(*Owner->OriginalPlan);
+		UpdatedActors = ApplyDeferredTagRenames(Application.Get());
+		if (Owner->OriginalPlan) Application->KeepOriginalOwnership(*Owner->OriginalPlan);
 	}
 	if (Owner && Owner->OriginalPlan)
 	{
@@ -2137,42 +2230,43 @@ namespace
 	}
 }
 
-int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(const TMap<FName, FName>& Renames)
+namespace
 {
-	if (Renames.Num() == 0) return 0;
-
-	int32 ModifiedBPs = 0;
-
-	for (TObjectIterator<UBlueprint> BPIt; BPIt; ++BPIt)
+	int32 ApplyTagRenamesToBlueprint(UBlueprint& Blueprint, const TMap<FName, FName>& Renames)
 	{
-		UBlueprint* BP = *BPIt;
-		if (!BP || !BP->GeneratedClass) continue;
-		const UPackage* Package = BP->GetPackage();
-		if (Package->HasAnyPackageFlags(PKG_ForDiffing | PKG_PlayInEditor)) continue;
+		const UPackage* Package = Blueprint.GetPackage();
+		if (Package->HasAnyPackageFlags(PKG_ForDiffing | PKG_PlayInEditor)) return 0;
+		UObject* CDO = Blueprint.GeneratedClass ? Blueprint.GeneratedClass->GetDefaultObject(false) : nullptr;
+		if (!CDO) return 0;
 
-		UObject* CDO = BP->GeneratedClass->GetDefaultObject(/*bCreateIfNeeded*/ false);
-		if (!CDO) continue;
-
-		int32 SwapsInBP = ApplyTagRenamesToObject(CDO, Renames);
-		if (auto* BlueprintClass = Cast<UBlueprintGeneratedClass>(BP->GeneratedClass))
+		RememberOriginalTagConsumer(Blueprint);
+		int32 Swaps = FSimpleQuestEditorUtilities::ApplyTagRenamesToObject(CDO, Renames);
+		if (auto* BlueprintClass = Cast<UBlueprintGeneratedClass>(Blueprint.GeneratedClass))
 		{
 			TArray<UActorComponent*> Components;
 			CollectActorBlueprintComponents(*BlueprintClass, Cast<AActor>(CDO), Components);
 			for (UActorComponent* Component : Components)
 			{
-				if (auto* Observer = Cast<USimpleCoreObserverComponent>(Component); Observer && Observer->GetPackage() == Package)
-					SwapsInBP += ApplyObserverTagRenames(*Observer, Renames);
+				if (Component && Component->GetPackage() == Package) Swaps += ApplyTagRenamesToComponent(*Component, Renames);
 			}
 		}
-		if (SwapsInBP > 0)
-		{
-			BP->MarkPackageDirty();
-			++ModifiedBPs;
-			UE_LOG(LogSimpleQuestCompiler, Log, TEXT("ApplyTagRenamesToLoadedBlueprintCDOs: '%s' - %d field(s) updated"),
-				*BP->GetName(), SwapsInBP);
-		}
+		if (Swaps > 0) Blueprint.MarkPackageDirty();
+		return Swaps;
 	}
+}
 
+int32 FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(const TMap<FName, FName>& Renames)
+{
+	if (Renames.IsEmpty()) return 0;
+	int32 ModifiedBPs = 0;
+	for (TObjectIterator<UBlueprint> It; It; ++It)
+	{
+		const int32 Swaps = ApplyTagRenamesToBlueprint(**It, Renames);
+		if (Swaps == 0) continue;
+		++ModifiedBPs;
+		UE_LOG(LogSimpleQuestCompiler, Log, TEXT("ApplyTagRenamesToLoadedBlueprintCDOs: '%s' - %d field(s) updated"),
+			*It->GetName(), Swaps);
+	}
 	return ModifiedBPs;
 }
 

@@ -313,6 +313,7 @@ void FSimpleQuestEditor::StartupModule()
 	AssetDuplicateHandle = UQuestlineGraph::OnAuthoredGraphDuplicated.AddStatic(&FQuestGraphEditing::RemapDuplicatedAsset);
 	FEditorDelegates::PostUndoRedo.AddRaw(this, &FSimpleQuestEditor::OnQuestUndoRedo);
 	TagReferencePreSaveHandle = FCoreUObjectDelegates::OnObjectPreSave.AddStatic(&FSimpleQuestEditorUtilities::PreserveTagReferenceRevision);
+	TagReferenceAssetLoadedHandle = FCoreUObjectDelegates::OnAssetLoaded.AddStatic(&FSimpleQuestEditorUtilities::RememberLoadedTagReferenceAsset);
 	UPackage::PackageSavedWithContextEvent.AddRaw(this, &FSimpleQuestEditor::OnQuestPackageSaved);
 	if (!AR.IsLoadingAssets())
 	{
@@ -698,6 +699,7 @@ void FSimpleQuestEditor::ShutdownModule()
 	FEditorDelegates::PostUndoRedo.RemoveAll(this);
 	UPackage::PackageSavedWithContextEvent.RemoveAll(this);
 	FCoreUObjectDelegates::OnObjectPreSave.Remove(TagReferencePreSaveHandle);
+	FCoreUObjectDelegates::OnAssetLoaded.Remove(TagReferenceAssetLoadedHandle);
 	FTSTicker::RemoveTicker(SavedCompilationTicker);
 	FEditorDelegates::MapChange.RemoveAll(this);
 
@@ -943,6 +945,17 @@ void FSimpleQuestEditor::QueueTagRenames(UQuestlineGraph& Graph, const TMap<FNam
 	}
 }
 
+void FSimpleQuestEditor::RegisterTagsForUndoRedo(const TSet<FName>& TagNames)
+{
+	TArray<FName> Missing;
+	UGameplayTagsManager& Tags = UGameplayTagsManager::Get();
+	for (FName Name : TagNames)
+		if (!Name.IsNone() && !Tags.RequestGameplayTag(Name, false).IsValid()) Missing.Add(Name);
+	if (Missing.IsEmpty()) return;
+	AddNativeTagsForGraph(Missing);
+	UndoRedoTagNames.Append(Missing);
+}
+
 void FSimpleQuestEditor::OnQuestUndoRedo()
 {
 	if (bBatchActive) return;
@@ -957,6 +970,9 @@ void FSimpleQuestEditor::OnQuestUndoRedo()
 		RegisterCompiledTags(Package, Graph->GetCompiledQuestTags());
 		AccumulateCompiledDisplay(Graph);
 	}
+	// A grouped undo/redo can transiently use a name between two compiled revisions of the same graph.
+	const TArray<FName> ReplayTags = MoveTemp(UndoRedoTagNames);
+	RemoveNativeTagsForGraph(ReplayTags);
 	FSimpleQuestEditorUtilities::ReconcileTagReferencesAfterUndo();
 }
 
@@ -1092,18 +1108,23 @@ void FSimpleQuestEditor::EndCompileBatch()
 
 void FSimpleQuestEditor::FlushTagRenames()
 {
-	if (!FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo()) return;
+	const bool bCanPublish = FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo();
 	TMap<TSharedPtr<FQuestTagRedirectTransaction>, TMap<FName, FName>> Previous;
 	TMap<FName, FName> Current;
 	for (const auto& [Old, Pending] : PendingRedirectWrites)
 	{
 		if (!Pending.IsCurrent(Old)) continue;
 		if (BatchTagRenameSources.Contains(Old)) Current.Add(Old, Pending.Destination);
-		else if (!AttemptedTagRenameRetries.Contains(Old))
+		else if (bCanPublish && !AttemptedTagRenameRetries.Contains(Old))
 		{
 			Previous.FindOrAdd(Pending.Transaction).Add(Old, Pending.Destination);
 			AttemptedTagRenameRetries.Add(Old);
 		}
+	}
+	if (!bCanPublish)
+	{
+		FSimpleQuestEditorUtilities::PlanPendingTagRenames(Current, BatchRenameTransaction);
+		return;
 	}
 	for (const auto& [Transaction, Renames] : Previous)
 	{

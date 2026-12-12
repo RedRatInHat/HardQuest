@@ -5,6 +5,7 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
+#include "Components/QuestGiverComponent.h"
 #include "Components/QuestObserverComponent.h"
 #include "DataTableEditorUtils.h"
 #include "Editor.h"
@@ -1828,7 +1829,9 @@ void FQuestObserverRenamePreservesSubscriptions::GetTests(TArray<FString>& Names
 {
 	Names = Commands = {TEXT("LoadedBlueprint"), TEXT("UnloadedBlueprint"), TEXT("LoadedFactObserver"),
 		TEXT("UnloadedFactObserver"), TEXT("MixedObserver"), TEXT("IndependentObserversUndoRedo"),
-		TEXT("IndependentColdFactObservers"), TEXT("IndependentColdMixedObservers"), TEXT("IndependentColdMixedChain")};
+		TEXT("IndependentColdFactObservers"), TEXT("IndependentColdMixedObservers"), TEXT("IndependentColdMixedChain"),
+		TEXT("IndependentSCSGiverFirst"), TEXT("IndependentSCSGiverLast"),
+		TEXT("IndependentColdSCSGiverFirst"), TEXT("IndependentColdSCSGiverLast")};
 #if PLATFORM_WINDOWS
 	Names.Add(TEXT("IndependentDeferredMixed"));
 	Names.Add(TEXT("IndependentDeferredMixedRemovedSource"));
@@ -1839,6 +1842,8 @@ void FQuestObserverRenamePreservesSubscriptions::GetTests(TArray<FString>& Names
 bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario)
 {
 	const bool bSeparateObservers = Scenario.StartsWith(TEXT("Independent"));
+	const bool bGiver = Scenario.Contains(TEXT("SCSGiver"));
+	const bool bSourceFirst = Scenario.EndsWith(TEXT("First"));
 	const bool bMixed = Scenario.Contains(TEXT("Mixed"));
 	const bool bPlainFactObserver = Scenario.EndsWith(TEXT("FactObserver")) || (bSeparateObservers && !bMixed);
 	const bool bCold = Scenario.StartsWith(TEXT("Unloaded")) || Scenario.StartsWith(TEXT("IndependentCold"));
@@ -1852,6 +1857,11 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 	if (Steps.IsEmpty()) return false;
 	auto* Step = Steps[0];
 	Step->QuestGuid = FGuid::NewGuid();
+	if (bGiver)
+	{
+		if (!TestTrue(TEXT("Two steps define independent offers"), Steps.Num() == 2)) return false;
+		Steps[1]->QuestGuid = FGuid::NewGuid();
+	}
 	FQuestlineGraphCompiler Compiler;
 	if (!Compiler.Compile(Fixture.Graph)) return false;
 	const FGameplayTag Old = FSimpleQuestEditorUtilities::FindCompiledTagForNode(Step);
@@ -1868,6 +1878,7 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 	auto* Blueprint = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), Package, TEXT("BP_Observer"), BPTYPE_Normal);
 	if (!Blueprint || !Blueprint->SimpleConstructionScript) return false;
 	UClass* ObserverClass = bPlainFactObserver ? USimpleCoreObserverComponent::StaticClass() : UQuestObserverComponent::StaticClass();
+	if (bGiver) ObserverClass = UQuestGiverComponent::StaticClass();
 	auto* Node = Blueprint->SimpleConstructionScript->CreateNode(ObserverClass, TEXT("QuestObserver"));
 	Blueprint->SimpleConstructionScript->AddNode(Node);
 	USCS_Node* SiblingNode = nullptr;
@@ -1915,6 +1926,35 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 		const USCS_Node* SCSNode = Asset && Asset->SimpleConstructionScript ? Asset->SimpleConstructionScript->FindSCSNode(Name) : nullptr;
 		return SCSNode ? Cast<USimpleCoreObserverComponent>(SCSNode->ComponentTemplate) : nullptr;
 	};
+	FGameplayTag UnrelatedOffer;
+	const auto OrderedOffers = [&](FGameplayTag Expected)
+	{
+		return bSourceFirst ? TArray<FGameplayTag>{Expected, UnrelatedOffer} : TArray<FGameplayTag>{UnrelatedOffer, Expected};
+	};
+	const auto CheckOffers = [&](const UBlueprint* Asset, FGameplayTag Expected)
+	{
+		if (!bGiver) return;
+		const auto* FirstGiver = Cast<UQuestGiverComponent>(GetComponent(Asset, TEXT("QuestObserver")));
+		const auto* DirectGiver = Cast<UQuestGiverComponent>(GetComponent(Asset, TEXT("OtherObserver")));
+		const TArray<FGameplayTag> Direct{New};
+		TestTrue(*FString::Printf(TEXT("SCS offers on %s follow %s in authored order"), *GetNameSafe(Asset), *Expected.ToString()),
+			FirstGiver && FirstGiver->GetQuestTagsToGive().GetGameplayTagArray() == OrderedOffers(Expected));
+		TestTrue(TEXT("The independent SCS giver keeps its direct destination"),
+			DirectGiver && DirectGiver->GetQuestTagsToGive().GetGameplayTagArray() == Direct);
+	};
+	if (bGiver)
+	{
+		UnrelatedOffer = FSimpleQuestEditorUtilities::FindCompiledTagForNode(Steps[1]);
+		if (!TestTrue(TEXT("A distinct second quest is available"), UnrelatedOffer.IsValid()
+			&& UnrelatedOffer != Old && UnrelatedOffer != New)) return false;
+		FGameplayTagContainer Offers;
+		Offers.AddTag(bSourceFirst ? Old : UnrelatedOffer);
+		Offers.AddTag(bSourceFirst ? UnrelatedOffer : Old);
+		CastChecked<UQuestGiverComponent>(Component)->AddTagsToGive(Offers);
+		CastChecked<UQuestGiverComponent>(Sibling)->AddTagsToGive(FGameplayTagContainer(New));
+		CheckOffers(Blueprint, Old);
+		if (HasAnyErrors()) return false;
+	}
 	const auto SaveBlueprintAsset = [&](UBlueprint& Asset)
 	{
 		FSavePackageArgs Args;
@@ -1988,6 +2028,8 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 		}
 		const auto KeysMatch = [&](const UBlueprint* Asset, FGameplayTag A, FGameplayTag B)
 		{
+			// Keep the existing independent fact maps as controls. An offer failure must not skip Save and readback.
+			CheckOffers(Asset, A);
 			const auto* First = GetComponent(Asset, TEXT("QuestObserver"));
 			const auto* Other = GetComponent(Asset, TEXT("OtherObserver"));
 			if (!HasSettings(First, A, Added) || !HasSettings(Other, B, Removed)
@@ -2102,6 +2144,13 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 			if (!TestEqual(TEXT("Both independent observers are instantiated"), Observers.Num(), 2)) return false;
 			for (USimpleCoreObserverComponent* Observer : Observers)
 			{
+				if (bGiver)
+				{
+					const auto* SpawnedGiver = Cast<UQuestGiverComponent>(Observer);
+					const auto ExpectedOffers = Observer->GetObservedFacts().Contains(Old) ? OrderedOffers(Old) : TArray<FGameplayTag>{New};
+					TestTrue(TEXT("Spawned giver offers match the restored source and its direct neighbor"),
+						SpawnedGiver && SpawnedGiver->GetQuestTagsToGive().GetGameplayTagArray() == ExpectedOffers);
+				}
 				UQuestEditingStartObserver* Delivery = Observer->GetObservedFacts().Contains(Old) ? SourceDelivery.Get() : DirectDelivery.Get();
 				Observer->OnFactAdded.AddDynamic(Delivery, &UQuestEditingStartObserver::OnFactAdded);
 				Observer->OnFactRemoved.AddDynamic(Delivery, &UQuestEditingStartObserver::OnFactRemoved);
@@ -2118,7 +2167,7 @@ bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario
 		}
 		return TestTrue(TEXT("Redo reapplies only the first migrated key"), GEditor->RedoTransaction() && KeysMatch(Blueprint, New, New))
 			&& (!bChain || TestTrue(TEXT("Redo of the second rename remigrates both intermediate keys"),
-				GEditor->RedoTransaction() && KeysMatch(Blueprint, Last, Last)));
+				GEditor->RedoTransaction() && KeysMatch(Blueprint, Last, Last))) && !HasAnyErrors();
 	}
 	Step->NodeLabel = INVTEXT("Renamed");
 	AddExpectedMessagePlain(bCheckFacts ? TEXT("Cannot publish this rename: ObservedFacts") : TEXT("Cannot publish this rename: ObservedTags"),
@@ -2379,6 +2428,11 @@ void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FStri
 	Commands = {TEXT("Immediate"), TEXT("LateLoadedPackage"), TEXT("LateLoadedThenSaved"), TEXT("LateOpenedBetweenRenamesThenSaved"),
 		TEXT("ManualEditBeforeRenameThenSaved"), TEXT("UntouchedManualEdit"), TEXT("UntouchedManualEditThenSaved")};
 #if PLATFORM_WINDOWS
+	Commands.Append({TEXT("RetryExplicitOrderPartialIniJSON"), TEXT("RetryExplicitOrderPartialIniTSV"),
+		TEXT("RetryExplicitOrderFreshDestinationJSON"), TEXT("RetryExplicitOrderFreshDestinationTSV")});
+	Commands.Append({TEXT("RetryDirectOwnerOpenBetweenJSON"), TEXT("RetryDirectOwnerOpenBetweenTSV"),
+		TEXT("RetryDirectOwnerOpenBetweenSavedBeforeRetryJSON"), TEXT("RetryDirectOwnerOpenBetweenSavedBeforeRetryTSV"),
+		TEXT("RetryDirectOwnerBehindUndoJSON"), TEXT("RetryDirectOwnerBehindUndoTSV")});
 	Commands.Append({TEXT("RetryDirectOwnerJSON"), TEXT("RetryDirectOwnerTSV"),
 		TEXT("RetryExplicitOrderJSON"), TEXT("RetryExplicitOrderTSV")});
 	Commands.Append({TEXT("RetryThenUndo"), TEXT("UndoThenRetry"), TEXT("ReadOnlyDuringUndo"),
@@ -2394,6 +2448,16 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const FString ID = TEXT("TagRenameUndo_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	const bool bContainerEdit = Scenario == TEXT("RetryPreservesContainerAfterIndependentEdit");
 	const bool bRowMove = Scenario == TEXT("RetryWithIndependentRowRename");
+	const bool bPartialIni = Scenario.StartsWith(TEXT("RetryExplicitOrderPartialIni"));
+	const bool bFreshDestination = Scenario.StartsWith(TEXT("RetryExplicitOrderFreshDestination"));
+	const bool bSaveRecipientBeforeRetry = Scenario.Contains(TEXT("SavedBeforeRetry"));
+	if (bFreshDestination) UGameplayTagsManager::Get().SetShouldUnloadTagsOverride(true);
+	ON_SCOPE_EXIT
+	{
+		if (bFreshDestination) UGameplayTagsManager::Get().ClearShouldUnloadTagsOverride();
+	};
+	const bool bOpenBetween = Scenario.StartsWith(TEXT("RetryDirectOwnerOpenBetween"));
+	const bool bBehindUndo = Scenario.StartsWith(TEXT("RetryDirectOwnerBehindUndo"));
 	const bool bDirectOwner = Scenario.StartsWith(TEXT("RetryDirectOwner"));
 	const bool bExplicitOrder = Scenario.StartsWith(TEXT("RetryExplicitOrder"));
 	const bool bCheckReplay = bDirectOwner || bExplicitOrder;
@@ -2405,6 +2469,11 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	Fixture.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
 	auto* Step = Steps[0];
 	Step->QuestGuid = FGuid::NewGuid();
+	if (bPartialIni)
+	{
+		if (!TestTrue(TEXT("Two independently renamed steps"), Steps.Num() == 2)) return false;
+		Steps[1]->QuestGuid = FGuid::NewGuid();
+	}
 	const FText Original = Step->NodeLabel;
 	FQuestlineGraphCompiler Compiler;
 	if (!Compiler.Compile(Fixture.Graph)) return false;
@@ -2467,7 +2536,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const bool bManualEdit = bManualOnly || Scenario == TEXT("ManualEditBeforeRenameThenSaved");
 	const bool bSaveLateAsset = Scenario.EndsWith(TEXT("ThenSaved"));
 	const bool bSaveBetweenRenames = Scenario == TEXT("LateOpenedBetweenRenamesThenSaved") || Scenario == TEXT("LateOpenedAfterRetryThenSaved");
-	const bool bLateLoad = Scenario == TEXT("LateLoadedPackage") || bChainedLateLoad || bSaveLateAsset || bManualEdit;
+	const bool bLateLoad = bOpenBetween || Scenario == TEXT("LateLoadedPackage") || bChainedLateLoad || bSaveLateAsset || bManualEdit;
 	const FString LatePackageName = TEXT("/Game/SimpleQuestAutomation/") + ID + TEXT("/DT_LateReference");
 	const FString LateFilename = FPackageName::LongPackageNameToFilename(LatePackageName, FPackageName::GetAssetPackageExtension());
 	const FSoftObjectPath LatePath(LatePackageName + TEXT(".DT_LateReference"));
@@ -2501,7 +2570,18 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	int32 LastDot = 0;
 	DestinationName.FindLastChar(TEXT('.'), LastDot);
 	DestinationName = DestinationName.Left(LastDot + 1) + TEXT("Renamed");
-	const FScopedFixtureGameplayTags DestinationTag(TEXT("SimpleQuest"), TEXT("SimpleQuest"), {{DirectDestination, *DestinationName}});
+	TUniquePtr<FScopedFixtureGameplayTags> DestinationTag;
+	if (bFreshDestination)
+	{
+		if (!TestFalse(TEXT("The destination is not registered before Apply"),
+			FGameplayTag::RequestGameplayTag(FName(*DestinationName), false).IsValid())) return false;
+		DirectDestination = Unrelated;
+	}
+	else
+	{
+		DestinationTag = MakeUnique<FScopedFixtureGameplayTags>(TEXT("SimpleQuest"), TEXT("SimpleQuest"),
+			std::initializer_list<FScopedFixtureGameplayTags::FBinding>{{DirectDestination, *DestinationName}});
+	}
 	FQuestTagRenameTestRow Direct = Row;
 	Direct.outcome = DirectDestination;
 	Direct.ReferencedTags.Reset();
@@ -2509,8 +2589,8 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	const FName ReverseName(TEXT("ReverseOrder"));
 	if (bCheckReplay)
 	{
-		if (!TestTrue(TEXT("Fixture references are distinct"), Unrelated.IsValid() && DirectDestination.IsValid()
-			&& Unrelated != Old && Unrelated != DirectDestination && Old != DirectDestination)) return false;
+		if (!TestTrue(TEXT("Fixture has valid independent references"), Unrelated.IsValid() && DirectDestination.IsValid()
+			&& Unrelated != Old && DirectDestination != Old && (bFreshDestination || Unrelated != DirectDestination))) return false;
 		Direct.ReferencedTags.AddTag(DirectDestination);
 		Table->AddRow(ControlName, Direct);
 		if (bExplicitOrder)
@@ -2559,7 +2639,13 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		UPackage* Package = CreatePackage(*LatePackageName);
 		auto* Late = NewObject<UDataTable>(Package, TEXT("DT_LateReference"), RF_Public | RF_Standalone);
 		Late->RowStruct = FQuestTagRenameTestRow::StaticStruct();
-		if (!bManualOnly)
+		if (bOpenBetween)
+		{
+			// This asset has never held A. The donor stays in the resident table.
+			Late->AddRow(ControlName, Direct);
+			Late->AddRow(DirectRowName, Direct);
+		}
+		else if (!bManualOnly)
 		{
 			Late->AddRow(RowName, Row);
 			Late->AddRow(DirectRowName, Direct);
@@ -2569,7 +2655,7 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		FSavePackageArgs Args;
 		Args.TopLevelFlags = RF_Public | RF_Standalone;
 		IFileManager::Get().MakeDirectory(*FPaths::GetPath(LateFilename), true);
-		if (!TestTrue(TEXT("Save a late consumer with both the old tag and a genuine destination tag"),
+		if (!TestTrue(TEXT("Save the late consumer with its original references"),
 			UPackage::SavePackage(Package, Late, *LateFilename, Args))) return false;
 		FAssetRegistryModule::GetRegistry().ScanFilesSynchronous({FPaths::ConvertRelativePathToFull(LateFilename)}, true);
 		Package->SetDirtyFlag(false);
@@ -2594,10 +2680,18 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	TMap<FString, FString> Files;
 	TArray<FString> Warnings;
 	FString Error;
+	const FGameplayTag OtherOld = bPartialIni ? FSimpleQuestEditorUtilities::FindCompiledTagForNode(Steps[1]) : FGameplayTag();
+	const FText OtherOriginal = bPartialIni ? Steps[1]->NodeLabel : FText::GetEmpty();
+	ON_SCOPE_EXIT
+	{
+		if (bPartialIni && OtherOld.IsValid()) FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({OtherOld.GetTagName()});
+	};
+	if (bPartialIni) Steps[1]->NodeLabel = INVTEXT("SecondRenamed");
 	const FText Renamed = FText::FromString(TEXT("Renamed"));
 	Step->NodeLabel = Renamed;
 	auto& Module = ISimpleQuestEditorModule::Get();
 	const bool bExported = Module.ExportQuestline(Fixture.Graph, Format, nullptr, Files, Warnings, Error);
+	if (bPartialIni) Steps[1]->NodeLabel = OtherOriginal;
 	Step->NodeLabel = Original;
 	FQuestInPlacePlan Reviewed, Applied;
 	if (!bExported || !Module.PlanInPlaceImport(Files, Format, Fixture.Graph, nullptr, false, Reviewed, Error)) return false;
@@ -2609,15 +2703,64 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 	auto& Platform = FPlatformFileManager::Get().GetPlatformFile();
 	const bool bOriginalReadOnly = Platform.IsReadOnly(*TagConfig);
 	ON_SCOPE_EXIT { if (bRetry || bUndoFileLocked) Platform.SetReadOnly(*TagConfig, bOriginalReadOnly); };
+	// T0 belongs to a different graph. Its Undo cannot reach disk while the file is read-only.
+	TUniquePtr<QuestTestFixtures::FCompileFixture> Earlier;
+	FGameplayTag PriorOld;
+	const auto PriorOnDisk = [&]
+	{
+		FString TextOnDisk;
+		return PriorOld.IsValid() && FFileHelper::LoadFileToString(TextOnDisk, *TagConfig)
+			&& TextOnDisk.Contains(FString::Printf(TEXT("OldTagName=\"%s\""), *PriorOld.ToString()));
+	};
+	ON_SCOPE_EXIT
+	{
+		if (bBehindUndo && PriorOld.IsValid())
+		{
+			Platform.SetReadOnly(*TagConfig, bOriginalReadOnly);
+			FSimpleQuestEditorUtilities::FlushPendingTagRedirectUndo();
+			FSimpleQuestEditorUtilities::RemoveGameplayTagRedirects({PriorOld.GetTagName()});
+		}
+	};
+	if (bBehindUndo)
+	{
+		Earlier = MakeUnique<QuestTestFixtures::FCompileFixture>(*(TEXT("/Temp/") + ID + TEXT("_Earlier")));
+		Earlier->Graph->SetQuestlineID(ID + TEXT("_Earlier"));
+		TArray<UQuestlineNode_Step*> OtherSteps;
+		Earlier->Graph->QuestlineEdGraph->GetNodesOfClass(OtherSteps);
+		if (OtherSteps.IsEmpty()) return false;
+		auto* PriorStep = OtherSteps[0];
+		PriorStep->QuestGuid = FGuid::NewGuid();
+		FQuestlineGraphCompiler EarlierCompiler;
+		if (!EarlierCompiler.Compile(Earlier->Graph)) return false;
+		PriorOld = FSimpleQuestEditorUtilities::FindCompiledTagForNode(PriorStep);
+		if (!TestTrue(TEXT("Distinct source of the earlier operation"), PriorOld.IsValid() && PriorOld != Old)) return false;
+		TMap<FString, FString> PriorFiles;
+		TArray<FString> PriorWarnings;
+		const FText PriorLabel = PriorStep->NodeLabel;
+		PriorStep->NodeLabel = INVTEXT("EarlierRenamed");
+		const bool bPriorExported = Module.ExportQuestline(Earlier->Graph, Format, nullptr, PriorFiles, PriorWarnings, Error);
+		PriorStep->NodeLabel = PriorLabel;
+		FQuestInPlacePlan PriorReview, PriorApplied;
+		if (!bPriorExported || !Module.PlanInPlaceImport(PriorFiles, Format, Earlier->Graph, nullptr, false, PriorReview, Error)) return false;
+		{
+			const FScopedTransaction EarlierEdit(INVTEXT("Apply an unrelated rename before T1"));
+			if (!Module.ApplyInPlaceImport(PriorFiles, Format, Earlier->Graph, nullptr, false, false, PriorReview, PriorApplied, Error)) return false;
+		}
+		if (!TestTrue(TEXT("T0 was published before locking the INI"), PriorOnDisk())) return false;
+	}
 	if (bRetry)
 	{
 		if (!TestTrue(TEXT("Make the tag INI temporarily unwritable"), Platform.SetReadOnly(*TagConfig, true))) return false;
-		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, 1);
+		AddExpectedMessagePlain(TEXT("WriteGameplayTagRedirects: failed to write"), EAutomationExpectedMessageFlags::Contains, bBehindUndo ? 0 : 1);
+		if (bBehindUndo && !TestTrue(TEXT("T0 Undo still needs the INI while T1 starts"),
+			GEditor->UndoTransaction() && PriorOnDisk() && FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo())) return false;
 	}
 	{
 		const FScopedTransaction Transaction(NSLOCTEXT("QuestResolverTests", "ApplyTagRename", "Apply quest tag rename"));
 		if (!Module.ApplyInPlaceImport(Files, Format, Fixture.Graph, nullptr, false, false, Reviewed, Applied, Error)) return false;
 	}
+	if (bBehindUndo && !TestTrue(TEXT("The older write is still pending after T1"),
+		PriorOnDisk() && FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo())) return false;
 	const FGameplayTag New = FSimpleQuestEditorUtilities::FindCompiledTagForNode(Step);
 	const auto HasCompiledExport = [&](FGameplayTag Tag)
 	{
@@ -2695,15 +2838,36 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 		};
 		if (bCheckReplay)
 		{
-			if (!TestTrue(TEXT("The authored destination is the new compiled tag"), New == DirectDestination)) return false;
+			if (!TestTrue(TEXT("The authored destination is the new compiled tag"),
+				bFreshDestination ? New.GetTagName() == FName(*DestinationName) : New == DirectDestination)) return false;
 			const auto Read = [](const UDataTable* Asset, FName Name) -> const FQuestTagRenameTestRow*
 			{
 				return Asset ? Asset->FindRow<FQuestTagRenameTestRow>(Name, TEXT("Retry ownership")) : nullptr;
 			};
 			const auto IsDirect = [&](const FQuestTagRenameTestRow* Value, int32 Amount)
 			{
-				return Value && Value->outcome == New && Value->amount == Amount
-					&& Value->ReferencedTags.Num() == 1 && Value->ReferencedTags.HasTagExact(New);
+				return Value && Value->outcome == DirectDestination && Value->amount == Amount
+					&& Value->ReferencedTags.Num() == 1 && Value->ReferencedTags.HasTagExact(DirectDestination);
+			};
+			UDataTable* Recipient = Table;
+			if (bOpenBetween)
+			{
+				Recipient = Cast<UDataTable>(LatePath.TryLoad());
+				if (!TestTrue(TEXT("Open the B-only consumer after failed T1 and before T2"),
+					Recipient && Recipient != Table && !Recipient->GetPackage()->IsDirty()
+					&& Recipient->GetRowMap().Num() == 2 && IsDirect(Read(Recipient, DirectRowName), 10)
+					&& IsDirect(Read(Recipient, ControlName), 10))) return false;
+				Recipient->SetFlags(RF_Transactional);
+			}
+			const auto CheckRecipient = [&](const UDataTable* Asset, int32 Amount, const TCHAR* Stage)
+			{
+				const auto* Value = Read(Asset, DirectRowName);
+				const FString Prefix = FString(Stage) + TEXT(" / recipient / ");
+				TestTrue(*(Prefix + TEXT("direct scalar B")), Value && Value->outcome == New);
+				TestTrue(*(Prefix + TEXT("only B in container")), Value && Value->ReferencedTags.Num() == 1
+					&& Value->ReferencedTags.HasTagExact(New));
+				TestTrue(*(Prefix + TEXT("amount")), Value && Value->amount == Amount);
+				TestTrue(*(Prefix + TEXT("untouched B")), IsDirect(Read(Asset, ControlName), 10));
 			};
 			const auto ExactPair = [](const FQuestTagRenameTestRow* Value, FGameplayTag First, FGameplayTag Second)
 			{
@@ -2717,11 +2881,11 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 				const auto* Destination = Read(Asset, DirectRowName);
 				const FString Prefix = FString(Stage) + TEXT(" / ");
 				TestTrue(*(Prefix + TEXT("source tag")), Source && Source->outcome == Expected);
-				TestTrue(*(Prefix + TEXT("untouched B")), IsDirect(Read(Asset, ControlName), 10));
-				TestTrue(*(Prefix + TEXT("direct scalar B and amount")), Destination && Destination->outcome == New
+				TestTrue(*(Prefix + TEXT("untouched direct reference")), IsDirect(Read(Asset, ControlName), 10));
+				TestTrue(*(Prefix + TEXT("direct scalar and amount")), Destination && Destination->outcome == DirectDestination
 					&& Destination->amount == DirectAmount);
-				TestTrue(*(Prefix + TEXT("direct container has only B")), Destination && Destination->ReferencedTags.Num() == 1
-					&& Destination->ReferencedTags.HasTagExact(New));
+				TestTrue(*(Prefix + TEXT("direct container holds only the original tag")), Destination && Destination->ReferencedTags.Num() == 1
+					&& Destination->ReferencedTags.HasTagExact(DirectDestination));
 				if (bExplicitOrder)
 				{
 					TestTrue(*(Prefix + TEXT("source first")), ExactPair(Source, Expected, Unrelated));
@@ -2733,31 +2897,63 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 			if (bDirectOwner)
 			{
 				const FScopedTransaction EditDirectReference(INVTEXT("Copy a tag into a direct reference"));
-				FDataTableEditorUtils::BroadcastPreChange(Table, FDataTableEditorUtils::EDataTableChangeInfo::RowData);
-				Table->Modify();
-				auto Edited = *Read(Table, DirectRowName);
+				FDataTableEditorUtils::BroadcastPreChange(Recipient, FDataTableEditorUtils::EDataTableChangeInfo::RowData);
+				Recipient->Modify();
+				auto Edited = *Read(Recipient, DirectRowName);
 				Edited.amount = 60;
 				Edited.outcome = TableTag();
 				Edited.ReferencedTags.AddTag(Edited.outcome);
-				Table->AddRow(DirectRowName, Edited);
-				FDataTableEditorUtils::BroadcastPostChange(Table, FDataTableEditorUtils::EDataTableChangeInfo::RowData);
-				const auto* Temp = Read(Table, DirectRowName);
+				Recipient->AddRow(DirectRowName, Edited);
+				FDataTableEditorUtils::BroadcastPostChange(Recipient, FDataTableEditorUtils::EDataTableChangeInfo::RowData);
+				const auto* Temp = Read(Recipient, DirectRowName);
 				if (!TestTrue(TEXT("T2 copied A into a genuine B row"), Temp && Temp->amount == 60 && Temp->outcome == Old
 					&& Temp->ReferencedTags.Num() == 2 && Temp->ReferencedTags.HasTagExact(Old)
 					&& Temp->ReferencedTags.HasTagExact(New))) return false;
 			}
+			if (bSaveRecipientBeforeRetry && !TestTrue(TEXT("Save the temporary copy before retrying"), SaveLate(*Recipient))) return false;
 			if (!Platform.SetReadOnly(*TagConfig, bOriginalReadOnly) || !CompilePeer()) return false;
-			CheckTable(Table, New, bDirectOwner ? 60 : 10, TEXT("Retry"));
+			CheckTable(Table, New, bDirectOwner && !bOpenBetween ? 60 : 10, TEXT("Retry"));
+			if (bOpenBetween) CheckRecipient(Recipient, 60, TEXT("Retry"));
+			if (bBehindUndo && !TestTrue(TEXT("The same Compile flushed T0"),
+				!PriorOnDisk() && !FSimpleQuestEditorUtilities::HasPendingTagRedirectUndo())) return false;
 			if (!TestTrue(TEXT("The redirect is active after retry"), ReloadReference() == New && HasCompiledExport(New))
 				|| HasAnyErrors()) return false;
 			if (bDirectOwner && !TestTrue(TEXT("T2 undo restores the original direct B"),
-				GEditor->UndoTransaction() && IsDirect(Read(Table, DirectRowName), 10))) return false;
+				GEditor->UndoTransaction() && IsDirect(Read(Recipient, DirectRowName), 10))) return false;
+			FString IndependentLine;
+			if (bPartialIni)
+			{
+				// Model a second writer changing only the other step's test-owned redirect.
+				const FName OtherNew(*(DestinationName.Left(LastDot + 1) + TEXT("SecondRenamed")));
+				const auto* OtherExport = Fixture.Graph->GetCompiledNodes().FindRef(OtherNew).Get();
+				if (!TestTrue(TEXT("Second pair is independent"), OtherOld.IsValid() && OtherExport
+					&& OtherExport->GetAuthoredNodeGuid() == Steps[1]->QuestGuid && OtherExport->GetOuter() == Fixture.Graph
+					&& OtherOld != Old && OtherNew != New.GetTagName() && OtherOld.GetTagName() != OtherNew && OtherNew != Unrelated.GetTagName())) return false;
+				const auto LineFor = [&](FName Destination)
+				{
+					return FString::Printf(TEXT("+GameplayTagRedirects=(OldTagName=\"%s\",NewTagName=\"%s\")"),
+						*OtherOld.ToString(), *Destination.ToString());
+				};
+				const FString PublishedLine = LineFor(OtherNew);
+				IndependentLine = LineFor(Unrelated.GetTagName());
+				FString Ini;
+				if (!TestTrue(TEXT("The same retry published both names"), FFileHelper::LoadFileToString(Ini, *TagConfig)
+					&& Ini.Contains(PublishedLine) && Ini.Contains(FString::Printf(TEXT("OldTagName=\"%s\""), *Old.ToString())))) return false;
+				if (!TestTrue(TEXT("Change exactly one fixture redirect outside the transaction"),
+					Ini.ReplaceInline(*PublishedLine, *IndependentLine, ESearchCase::CaseSensitive) == 1
+					&& FFileHelper::SaveStringToFile(Ini, *TagConfig))) return false;
+				AddExpectedMessagePlain(TEXT("Cannot restore redirect"), EAutomationExpectedMessageFlags::Contains, 0);
+			}
 			const auto CheckReplay = [&](bool bUndo, const TCHAR* Stage)
 			{
 				if (!TestTrue(Stage, bUndo ? GEditor->UndoTransaction() : GEditor->RedoTransaction())) return false;
 				const FGameplayTag Expected = bUndo ? Old : New;
 				TestTrue(TEXT("Export and published name agree"), HasCompiledExport(Expected) && ReloadReference() == Expected);
 				CheckTable(Table, Expected, 10, Stage);
+				if (bFreshDestination && bUndo)
+					TestFalse(TEXT("Undo removes the compiler-owned destination from the tag tree"),
+						FGameplayTag::RequestGameplayTag(FName(*DestinationName), false).IsValid());
+				if (bOpenBetween) CheckRecipient(Recipient, 10, Stage);
 				return true;
 			};
 			if (!CheckReplay(true, TEXT("Undo T1")) || !SaveResidentTable()) return false;
@@ -2769,12 +2965,42 @@ bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
 			if (!TestNotNull(TEXT("Read saved Undo package"), Snapshot)) return false;
 			CheckTable(FindObjectFast<UDataTable>(Snapshot, Table->GetFName()), Old, 10, TEXT("Saved Undo T1"));
 			ResetLoaders(Snapshot);
+			if (bOpenBetween)
+			{
+				if (!TestTrue(TEXT("Save the independent consumer after Undo T1"), SaveLate(*Recipient))) return false;
+				UPackage* ColdSnapshot = CreatePackage(*(TEXT("/Temp/") + ID + TEXT("_AfterBothUndos")));
+				ColdSnapshot->SetPackageFlags(PKG_ForDiffing);
+				FLinkerInstancingContext ColdInstancing;
+				ColdInstancing.AddPackageMapping(Recipient->GetPackage()->GetFName(), ColdSnapshot->GetFName());
+				ColdSnapshot = LoadPackage(ColdSnapshot, *LatePackageName, LOAD_None, nullptr, &ColdInstancing);
+				if (!TestNotNull(TEXT("Separate package read of late recipient"), ColdSnapshot)) return false;
+				CheckRecipient(FindObjectFast<UDataTable>(ColdSnapshot, Recipient->GetFName()), 10, TEXT("Saved Undo T1"));
+				ResetLoaders(ColdSnapshot);
+			}
+			if (bPartialIni)
+			{
+				const auto CheckPartialFile = [&](bool bPublished)
+				{
+					FString ActualIni;
+					const FString Owned = FString::Printf(TEXT("OldTagName=\"%s\""), *Old.ToString());
+					TestTrue(TEXT("Only the first redirect follows the transaction, the independent update survives"),
+						FFileHelper::LoadFileToString(ActualIni, *TagConfig) && ActualIni.Contains(IndependentLine)
+						&& ActualIni.Contains(Owned) == bPublished);
+				};
+				CheckPartialFile(false);
+				if (!CheckReplay(false, TEXT("Redo T1 with the other redirect owned externally"))) return false;
+				CheckPartialFile(true);
+				if (!CheckReplay(true, TEXT("Undo T1 again with the external change"))) return false;
+				CheckPartialFile(false);
+				return !HasAnyErrors();
+			}
 			if (!CheckReplay(false, TEXT("Redo T1")) || !CheckReplay(true, TEXT("Undo T1 again"))
 				|| !CheckReplay(false, TEXT("Redo T1 again"))) return false;
 			if (bDirectOwner)
 			{
 				if (!TestTrue(TEXT("Redo T2"), GEditor->RedoTransaction())) return false;
-				CheckTable(Table, New, 60, TEXT("Redo T2"));
+				CheckTable(Table, New, bOpenBetween ? 10 : 60, TEXT("Redo T2"));
+				if (bOpenBetween) CheckRecipient(Recipient, 60, TEXT("Redo T2"));
 			}
 			return !HasAnyErrors();
 		}

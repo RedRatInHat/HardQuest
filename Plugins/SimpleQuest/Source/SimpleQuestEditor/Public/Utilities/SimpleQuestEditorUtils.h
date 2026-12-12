@@ -330,6 +330,8 @@ public:
 	/** Rejects duplicate destination keys in any authored observer subscription map before publication. */
 	static bool FindObserverTagRenameConflict(const TMap<FName, FName>& Renames, FString& OutError);
 	static bool IsTagRedirectTransactionActive(const TSharedPtr<FQuestTagRedirectTransaction>& Transaction);
+	static void PlanPendingTagRenames(const TMap<FName, FName>& Renames, const TSharedPtr<FQuestTagRedirectTransaction>& Transaction);
+	static void RememberLoadedTagReferenceAsset(UObject* Asset);
 	static int32 ApplyPublishedTagRenames(const TMap<FName, FName>& Renames,
 		const TSharedPtr<FQuestTagRedirectTransaction>& Owner, bool bDeferred);
 	static void PreserveTagReferenceRevision(UObject* Asset, class FObjectPreSaveContext Context);

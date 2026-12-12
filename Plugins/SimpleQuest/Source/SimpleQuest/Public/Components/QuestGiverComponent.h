@@ -267,6 +267,7 @@ public:
 	FGameplayTagContainer GetRegisteredQuestTagsToGive() const;
 
 protected:
+	virtual void Serialize(FArchive& Ar) override;
 	virtual void PerformDeferredRegistration() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
@@ -313,6 +314,10 @@ protected:
 
 private:
 	friend class UQuestManagerSubsystem;
+
+	// UE's container redirect appends renamed tags. This archive-only field preserves the authored offer order.
+	UPROPERTY()
+	TArray<FGameplayTag> SerializedOfferOrder;
 
 	/**
 	 * Every one of these is the Giver's OWN subscription on a tag in QuestTagsToGive, so no handler needs to ask

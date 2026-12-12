@@ -17,6 +17,7 @@
 #include "Events/QuestStartedEvent.h"
 #include "GameplayTagsManager.h"
 #include "Quests/Types/QuestObjectiveActivationParams.h"
+#include "Serialization/Archive.h"
 #include "Subsystems/QuestManagerSubsystem.h"
 #include "Subsystems/SignalSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
@@ -29,6 +30,25 @@ UQuestGiverComponent::UQuestGiverComponent()
 {
 	PrimaryComponentTick.bCanEverTick = false;
 	bWantsInitializeComponent = true;
+}
+
+void UQuestGiverComponent::Serialize(FArchive& Ar)
+{
+	if (Ar.IsPersistent() && Ar.IsSaving() && QuestTagsToGive.Num() > 1)
+	{
+		const TGuardValue<TArray<FGameplayTag>> SaveOrder(SerializedOfferOrder, QuestTagsToGive.GetGameplayTagArray());
+		Super::Serialize(Ar);
+		return;
+	}
+	Super::Serialize(Ar);
+	if (!Ar.IsPersistent() || !Ar.IsLoading() || SerializedOfferOrder.IsEmpty()) return;
+
+	FGameplayTagContainer OrderedOffers;
+	for (FGameplayTag Offer : SerializedOfferOrder)
+		if (QuestTagsToGive.HasTagExact(Offer)) OrderedOffers.AddTag(Offer);
+	OrderedOffers.AppendTags(QuestTagsToGive);
+	QuestTagsToGive = MoveTemp(OrderedOffers);
+	SerializedOfferOrder.Reset();
 }
 
 void UQuestGiverComponent::PerformDeferredRegistration()
