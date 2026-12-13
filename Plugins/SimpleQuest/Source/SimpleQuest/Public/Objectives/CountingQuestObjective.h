@@ -26,7 +26,7 @@ class SIMPLEQUEST_API UCountingQuestObjective : public UQuestObjective
 public:
     
     /** Calls ReportProgress when the value changes. */
-    UFUNCTION(BlueprintCallable)
+    UFUNCTION(BlueprintCallable, meta = (BlueprintProtected = "true"))
     void SetCurrentElements(const int32 NewAmount);
     
     virtual EQuestProgressPolicy GetProgressPolicy() const override { return EQuestProgressPolicy::Required; }
@@ -40,14 +40,14 @@ protected:
      * Increments CurrentElements by Amount, then either completes (if threshold met) or reports progress. Fires exactly
      * one event — never both. Returns true if the objective completed.
      */
-    UFUNCTION(BlueprintCallable, Category = "Quest|Objectives")
+    UFUNCTION(BlueprintCallable, Category = "Quest|Objectives", meta = (BlueprintProtected = "true"))
     bool AddProgress(const FQuestObjectiveTriggerContext& InContext, FGameplayTag OutcomeTag, int32 Amount = 1);
 
 private:
-    UPROPERTY(VisibleAnywhere, BlueprintReadWrite, meta = (AllowPrivateAccess = true), Category = Targets)
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, meta = (AllowPrivateAccess = true), Category = Targets)
     int32 MaxElements = 0;
 
-    UPROPERTY(VisibleAnywhere, BlueprintReadWrite, meta = (AllowPrivateAccess = true), Category = Targets)
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, meta = (AllowPrivateAccess = true), Category = Targets)
     int32 CurrentElements = 0;
 
 public:

@@ -117,14 +117,19 @@ Call `CompleteObjectiveWithOutcome(OutcomeTag)` from `TryCompleteObjective` (or 
 
 ## Save/load hooks
 
-Objectives that carry durable per-instance progress (a counter, a phase index, a partial state) override two virtuals:
-```c++
-    virtual FSimpleQuestObjectiveSaveState CaptureObjectiveState() const override;
-    virtual void RestoreObjectiveState(const FSimpleQuestObjectiveSaveState& State) override;
-```
-Base returns empty / no-op because a stateless Objective needs nothing. Capture runs at save. Restore runs *after* the Objective has been rebuilt on load (which resets it), so the override re-applies the saved values. `UCountingQuestObjective` overrides these to persist its counter as a reference example.
+Declare `GetProgressPolicy()` or set `ProgressPolicy` in the class defaults. Choose `Stateless` for an objective without durable data, `Required` for intermediate progress, or `BlockCapture` when progress cannot be reconstructed. A required snapshot needs `bHasState` and must pass `AcceptsProgress`. Validate the actual set of target identities before restoring a partition of completed and pending targets.
 
-Applying a snapshot replaces the session rather than merging into it: any run in progress ends first, so a running Objective hears `OnObjectiveDeactivated` with reason `Interrupted` before the save's Objectives are rebuilt. Unsubscribe there, and keep anything that reads as a failure out of that path.
+C++ implementations of the Blueprint native events use these hooks.
+
+```cpp
+virtual FSimpleQuestObjectiveSaveState CaptureObjectiveState_Implementation() const override;
+virtual bool AcceptsProgress(const FSimpleQuestObjectiveSaveState& State) const override;
+virtual void RestoreObjectiveState_Implementation(const FSimpleQuestObjectiveSaveState& State) override;
+```
+
+For a native objective that owns its fields, consume the authorization with `ConsumeRestore()` before applying saved progress. An override that delegates storage to a parent should let that parent consume it once. Check `CanWriteProgress()` before changing local state and keep the result of `GuardQuestStateChange()` in scope through synchronous callbacks. The manager supplies the dispatch key for a live step. A detached objective can still be initialized and restored in isolation. Native extensions own the integrity of any extra fields they add.
+
+See the [execution contract](ExecutionOwnership.md) for delayed replies, retries and world replacement.
 
 ## When to write a custom Objective vs use a reference
 

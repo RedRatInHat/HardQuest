@@ -182,6 +182,15 @@ public:
 	 */
 	void DispatchTryCompleteObjective(const FQuestObjectiveTriggerContext& InContext);
 
+	// The manager authorizes one dispatch on this specific instance. The payload carries data only.
+	class FDeliveryKey
+	{
+		friend class UQuestManagerSubsystem;
+		FDeliveryKey() {}
+	};
+	void Deliver(FDeliveryKey, const FQuestObjectiveTriggerContext& Trigger);
+	void Deliver(FDeliveryKey, const FSimpleQuestObjectiveSaveState& Progress);
+
 	/**
 	 * Step-facing entry point for tearing down the objective. Thin C++ forwarder to the protected
 	 * BlueprintNativeEvent OnObjectiveDeactivated. Same thunk-routing behavior as DispatchOnObjectiveActivated.
@@ -240,6 +249,8 @@ public:
 protected:
 	/** Keep synchronous observers from capturing the quest midway through an objective state change. */
 	[[nodiscard]] FQuestStateChange GuardQuestStateChange() const;
+	bool CanWriteProgress() const;
+	bool ConsumeRestore();
 
 	/**
 	 * Set the initial conditions for the quest step. This event may be overridden to provide a convenient place
@@ -419,6 +430,10 @@ private:
 	 */
 	UPROPERTY()
 	bool bHasCompleted = false;
+
+	enum class EDelivery : uint8 { None, Trigger, Restore };
+	EDelivery PendingDelivery = EDelivery::None;
+	bool Consume(EDelivery Expected);
 	
 	/**
 	 * Set by the owning Step when it releases this Objective. Distinct from bHasCompleted: an interrupted Objective is

@@ -3,6 +3,7 @@
 
 
 #include "Objectives/QuestObjective.h"
+#include "Quests/QuestStep.h"
 #include "Engine/GameInstance.h"
 #include "GameplayTagContainer.h"
 #include "SimpleQuestLog.h"
@@ -46,10 +47,45 @@ void UQuestObjective::DispatchOnObjectiveActivated(const FQuestObjectiveAuthored
 	OnObjectiveActivated(Authored, Runtime);
 }
 
+bool UQuestObjective::CanWriteProgress() const
+{
+	if (bIsReleased || bHasCompleted) return false;
+	const auto* Step = GetTypedOuter<UQuestStep>();
+	return !Step || Step->GetLiveObjective() == this;
+}
+
+bool UQuestObjective::Consume(EDelivery Expected)
+{
+	if (!CanWriteProgress()) return false;
+	// A detached objective has no live quest state (asset preview or standalone model).
+	if (!GetTypedOuter<UQuestStep>()) return true;
+	if (PendingDelivery != Expected) return false;
+	PendingDelivery = EDelivery::None;
+	return true;
+}
+
+void UQuestObjective::Deliver(FDeliveryKey, const FQuestObjectiveTriggerContext& Trigger)
+{
+	const TGuardValue<EDelivery> Scope(PendingDelivery, EDelivery::Trigger);
+	DispatchTryCompleteObjective(Trigger);
+}
+
+void UQuestObjective::Deliver(FDeliveryKey, const FSimpleQuestObjectiveSaveState& Progress)
+{
+	if (!CanWriteProgress()) return;
+	const TGuardValue<EDelivery> Scope(PendingDelivery, EDelivery::Restore);
+	RestoreObjectiveState(Progress);
+}
+
+bool UQuestObjective::ConsumeRestore()
+{
+	return Consume(EDelivery::Restore);
+}
+
 void UQuestObjective::DispatchTryCompleteObjective(const FQuestObjectiveTriggerContext& InContext)
 {
+	if (!Consume(EDelivery::Trigger)) return;
 	const auto Updating = GuardQuestStateChange();
-	if (bIsReleased || bHasCompleted) return;
 	const TGuardValue<FQuestObjectiveTriggerContext> Attempt(LastTriggerContext, InContext);
 	TryCompleteObjective(InContext);
 }

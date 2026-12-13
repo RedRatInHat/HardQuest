@@ -776,7 +776,7 @@ void UQuestManagerSubsystem::CheckQuestObjective(FGameplayTag Channel, const FQu
         }
     }
 
-    Step->GetLiveObjective()->DispatchTryCompleteObjective(Context);
+    Step->GetLiveObjective()->Deliver(UQuestObjective::FDeliveryKey{}, Context);
 }
 
 namespace
@@ -2551,7 +2551,7 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
         if (ObjectiveKey.IsValid() && Restore.Objectives.RemoveAndCopyValue(ObjectiveKey, ObjectiveState))
         {
             const auto Activation = CaptureRun(Graph, Step);
-            Objective->RestoreObjectiveState(ObjectiveState);
+            Objective->Deliver(UQuestObjective::FDeliveryKey{}, ObjectiveState);
             if (!IsCurrentRun(Run)) return;
             if (!IsCurrentRun(Activation) || Objective->HasCompleted()) continue;
         }

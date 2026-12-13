@@ -135,7 +135,7 @@ bool UInteractAllTargetsObjective::AcceptsProgress(const FSimpleQuestObjectiveSa
 
 void UInteractAllTargetsObjective::RestoreObjectiveState_Implementation(const FSimpleQuestObjectiveSaveState& State)
 {
-	if (!AcceptsProgress(State)) return;
+	if (!ConsumeRestore() || !AcceptsProgress(State)) return;
 	TSet<TWeakObjectPtr<AActor>> All = PendingTargetActors;
 	All.Append(SatisfiedTargetActors);
 	PendingTargetActors.Reset();
