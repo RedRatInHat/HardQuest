@@ -72,6 +72,7 @@ enum class EGiveAvailabilityChangeReason : uint8
 	 * containers may be non-empty if pre-existing quests were caught up.
 	 */
 	InitialCatchUp,
+	Restored,
 };
 
 

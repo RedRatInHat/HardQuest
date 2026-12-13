@@ -110,6 +110,9 @@ struct FQuestRestoreOperation
 	TMap<FGuid, FSoftObjectPath> LegacyOwners;
 	FString Failure;
 	TMap<FGuid, FQuestSavedPlacement> Required;
+    bool bExactPlacements = false;
+    TSet<FSoftObjectPath> Validated;
+    TMap<FGameplayTag, int32> Contributions;
 	TMap<FGuid, FName> LegacySteps;
 	bool HasUnclaimedWork() const
 	{
@@ -616,6 +619,7 @@ private:
 		static constexpr uint64 InitialRunGeneration = 1;
 		uint64 RunGeneration = InitialRunGeneration;
 		bool bReplay = false;
+        bool bLive = false;
 	};
 
 	// The manager owns the registered version for this game instance; an editor compile can replace the asset's objects.
@@ -630,10 +634,17 @@ private:
 		FName RewardRoot;
 		FSoftObjectPath SaveRoot;
 		TWeakObjectPtr<UQuestlineGraph> RunRoot;
+        bool bLive = false;
+        bool bOffered = false;
 	};
 
 	TMap<TWeakObjectPtr<const UQuestNodeBase>, FRegisteredNodeOwner> RegisteredNodeOwners;
 	FGuid GetNodeSaveKey(const UQuestNodeBase& Node) const;
+
+	// The existing virtual capture hooks share the same work set during a snapshot.
+	using FCaptureWork = TMap<FGuid, FQuestSavedPlacement>;
+	const FCaptureWork* ActiveCaptureWork = nullptr;
+	const FCaptureWork& CaptureWorkOrBuild(FSimpleQuestSaveSnapshot& Standalone) const;
 	UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
 	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
 	FQuestRunToken CaptureRun(UQuestlineGraph* Root, UQuestNodeBase* ActiveNode = nullptr) const;
@@ -642,7 +653,8 @@ private:
 		ETargetScope Scope = ETargetScope::Run) const;
 	// Both watched channels and class filters describe one fire, regardless of the number of matching names.
 	void PublishTriggerToLiveSteps(TArray<FGameplayTag> Channels, FInstancedStruct Payload);
-	FQuestDispatchTargets CaptureGiveTargets(FGameplayTag QuestTag) const;
+	bool IsOfferReady(FGameplayTag Tag) const;
+    FQuestDispatchTargets CaptureGiveTargets(FGameplayTag QuestTag) const;
 	bool HasCurrentActivationTarget(const FQuestDispatchTargets& Targets) const;
     void VisitCurrentTargets(const FQuestDispatchTargets& Targets,
         TFunctionRef<void(FGameplayTag, const FQuestRunToken&)> Action) const;
@@ -691,7 +703,10 @@ private:
 	 * double-bumps under cascade convergence - they don't need per-perspective awareness because canonical
 	 * is the source-of-truth for "is this state already set".
 	 */
-	bool AddStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf);
+	bool* PlacementContribution(FGameplayTag Tag, EQuestStateLeaf Leaf);
+    bool HasPlacementFact(FGameplayTag Tag, EQuestStateLeaf Leaf) const;
+    bool HasPlacementWork(FGameplayTag Tag) const;
+    bool AddStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf);
 	void RemoveStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf);
 	TArray<FGameplayTag> GetStateFactsAcrossPerspectives(FGameplayTag CanonicalTag, EQuestStateLeaf Leaf) const;
 
@@ -838,7 +853,7 @@ private:
 	 * so a Step that ran twice forwarded each matching trigger twice.
 	 */
 	void UnwireStepTriggerSubscriptions(FGameplayTag StepTag);
-	void RetireWaits(FGameplayTag QuestTag);
+	[[nodiscard]] bool RetireWaits(FGameplayTag QuestTag, const FQuestRunToken& Owner);
 
 	/** What one run teardown did, for its summary log line and for tests. */
 	struct FQuestRunTeardownTally
@@ -866,6 +881,7 @@ private:
 	/** Bound to UQuestStateSubsystem's snapshot delegates in Initialize. */
 	void HandleSnapshotApplying();
 	void HandleSnapshotApplied();
+    void FinishRestoringRoles();
 	FDelegateHandle SnapshotApplyingHandle;
 	FDelegateHandle SnapshotAppliedHandle;
 	
@@ -976,7 +992,7 @@ private:
 	 */
 	void DeriveAllAncestorContainersForStep(UQuestStep* Step);
 	
-	void SetQuestResolved(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, EQuestResolutionSource Source,
+	void SetQuestResolved(const FQuestRunToken& Run, FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, EQuestResolutionSource Source,
 		const FOriginatingEventID& OriginatingEventID = {}, bool bWrapperCompletion = false);
 	void SetQuestPendingGiver(FGameplayTag QuestTag);
 	FQuestRunToken ClearQuestPendingGiver(FGameplayTag QuestTag);

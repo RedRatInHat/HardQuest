@@ -35,6 +35,7 @@
 #include "AssetToolsModule.h"
 #include "IAssetTools.h"
 #include "BlueprintFunctionLibs/SimpleQuestBlueprintLibrary.h"
+#include "QuestRuntimeFixture.h"
 #include "DetailLayoutBuilder.h"
 #include "EdGraphNode_Comment.h"
 #include "Editor.h"
@@ -1077,16 +1078,9 @@ bool FQuestImportRetainsCopiedRoute::RunTest(const FString&)
 	if (!TestTrue(TEXT("Reload the saved copy independently of the editor"), Reopened && Reopened != Fixture.Graph)) return false;
 	ON_SCOPE_EXIT { Reopened->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_DoNotDirty | REN_NonTransactional); };
 
-	TStrongObjectPtr<UGameInstance> Instance(NewObject<UGameInstance>(GEngine));
-	Instance->InitializeStandalone();
-	UWorld* World = Instance->GetWorld();
+	const QuestTestFixtures::FQuestWorld Game;
+	UWorld* World = Game.World;
 	if (!TestNotNull(TEXT("Runtime has a world"), World)) return false;
-	ON_SCOPE_EXIT
-	{
-		Instance->Shutdown();
-		GEngine->DestroyWorldContext(World);
-		World->DestroyWorld(false);
-	};
 
 	const FString Prefix = TEXT("SimpleQuest.Questline.") + Reopened->GetQuestlineID() + TEXT(".");
 	auto Active = [&](const TCHAR* Leaf)
@@ -1100,15 +1094,11 @@ bool FQuestImportRetainsCopiedRoute::RunTest(const FString&)
 	if (!TestTrue(TEXT("Both sources activate before either destination"), CopyObjective && OriginalObjective
 		&& !Active(TEXT("Branch.Target")) && !Active(TEXT("Branch_1.Target")))) return false;
 	const FGameplayTag Outcome = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"), false);
-	UFunction* Complete = CopyObjective->FindFunction(TEXT("CompleteObjectiveWithOutcome"));
-	const FStructProperty* OutcomeField = Complete ? FindFProperty<FStructProperty>(Complete, TEXT("OutcomeTag")) : nullptr;
-	if (!TestTrue(TEXT("The Blueprint completion action and test outcome are available"), OutcomeField && Outcome.IsValid())) return false;
-	FStructOnScope Completion(Complete);
-	*OutcomeField->ContainerPtrToValuePtr<FGameplayTag>(Completion.GetStructMemory()) = Outcome;
-	CopyObjective->ProcessEvent(Complete, Completion.GetStructMemory());
+	if (!TestTrue(TEXT("The Blueprint completion action and test outcome are available"),
+		Outcome.IsValid() && QuestTestFixtures::CompleteInstance(CopyObjective, Outcome))) return false;
 	TestTrue(TEXT("Completing the copied source starts only the copied destination"),
 		Active(TEXT("Branch_1.Target")) && !Active(TEXT("Branch.Target")));
-	OriginalObjective->ProcessEvent(Complete, Completion.GetStructMemory());
+	if (!QuestTestFixtures::CompleteInstance(OriginalObjective, Outcome)) return false;
 	TestTrue(TEXT("Completing the original source starts its own destination"),
 		Active(TEXT("Branch.Target")) != nullptr);
 	return true;
@@ -1252,46 +1242,23 @@ namespace QuestGraphEditingTests
 		}
 	}
 
-	bool CompleteEntrySource(UQuestObjective* Objective, FGameplayTag Outcome)
-	{
-		auto* Complete = Objective ? Objective->FindFunction(TEXT("CompleteObjectiveWithOutcome")) : nullptr;
-		const auto* Field = Complete ? FindFProperty<FStructProperty>(Complete, TEXT("OutcomeTag")) : nullptr;
-		if (!Field) return false;
-		FStructOnScope Parameters(Complete);
-		*Field->ContainerPtrToValuePtr<FGameplayTag>(Parameters.GetStructMemory()) = Outcome;
-		Objective->ProcessEvent(Complete, Parameters.GetStructMemory());
-		return true;
-	}
+	using QuestTestFixtures::CompleteInstance;
 
 	bool WithEntryTestWorld(FAutomationTestBase& Test, TFunctionRef<bool(UGameInstance&, UWorld&)> Run)
 	{
-		TStrongObjectPtr<UGameInstance> Instance(NewObject<UGameInstance>(GEngine));
-		Instance->InitializeStandalone();
-		UWorld* World = Instance->GetWorld();
+		const QuestTestFixtures::FQuestWorld Game;
+		UWorld* World = Game.World;
 		if (!Test.TestNotNull(TEXT("A fresh standalone world"), World)) return false;
-		ON_SCOPE_EXIT
-		{
-			Instance->Shutdown();
-			GEngine->DestroyWorldContext(World);
-			World->DestroyWorld(false);
-		};
-		return Run(*Instance, *World);
+		return Run(*Game.Instance, *World);
 	}
 
 	bool PlaysEntryRoute(FAutomationTestBase& Test, UQuestlineGraph& Graph, FGameplayTag Outcome, bool bFirstSource, bool bExpectTarget,
 		const FString& Placement = FString(), const TCHAR* OtherPlacement = nullptr,
 		bool bExpectOrdinaryEntry = false, const TCHAR* TargetPath = TEXT("Receiver.Target"))
 	{
-		TStrongObjectPtr<UGameInstance> Instance(NewObject<UGameInstance>(GEngine));
-		Instance->InitializeStandalone();
-		UWorld* World = Instance->GetWorld();
+		const QuestTestFixtures::FQuestWorld Game;
+		UWorld* World = Game.World;
 		if (!Test.TestNotNull(TEXT("A standalone game world is available"), World)) return false;
-		ON_SCOPE_EXIT
-		{
-			Instance->Shutdown();
-			GEngine->DestroyWorldContext(World);
-			World->DestroyWorld(false);
-		};
 
 		auto Active = [&](const TCHAR* Leaf)
 		{
@@ -1301,7 +1268,7 @@ namespace QuestGraphEditingTests
 		USimpleQuestBlueprintLibrary::StartQuestline(World, &Graph);
 		auto* Objective = Active(bFirstSource ? TEXT("FirstSource.Work") : TEXT("SecondSource.Work"));
 		if (!Test.TestTrue(TEXT("The selected source is active, and Target is waiting"), Objective && !Active(TargetPath))
-			|| !Test.TestTrue(TEXT("Complete the selected source"), CompleteEntrySource(Objective, Outcome)))
+			|| !Test.TestTrue(TEXT("Complete the selected source"), CompleteInstance(Objective, Outcome)))
 		{
 			return false;
 		}
@@ -1313,7 +1280,7 @@ namespace QuestGraphEditingTests
 		if (OtherPlacement)
 		{
 			const FName Other(Graph.GetCompiledIdentityTag().ToString() + TEXT(".") + OtherPlacement + TEXT(".") + TargetPath);
-			const auto* State = Instance->GetSubsystem<UQuestStateSubsystem>();
+			const auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
 			const auto OtherTag = FGameplayTag::RequestGameplayTag(Other, false);
 			Test.TestTrue(TEXT("There is no entry for the other contextual target"),
 				OtherTag.IsValid() && State && !State->GetAllEntries().Contains(OtherTag));
@@ -1684,7 +1651,7 @@ struct FActivationScenario : FEntryGraph
 				Signals->PublishMessage(GiverChannel, FQuestGiverRegisteredEvent(ReceiverTag));
 				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
 				if (!Verify.TestTrue(TEXT("A reaches the giver without starting Target"),
-					CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved) && !ActiveStep(World, TEXT("Receiver.Target")))) return false;
+					CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved) && !ActiveStep(World, TEXT("Receiver.Target")))) return false;
 				USimpleQuestBlueprintLibrary::GiveQuest(&World, ReceiverTag);
 				const FQuestEntryArrival EntryRecord = State->GetLatestEntry(ReceiverTag);
 				const bool bFresh = Verify.TestEqual(TEXT("Acceptance is a GiverGate entry"), EntryRecord.Provenance, EQuestActivationProvenance::GiverGate)
@@ -1696,10 +1663,10 @@ struct FActivationScenario : FEntryGraph
 				USimpleQuestBlueprintLibrary::ActivateQuest(&World, TagOf(TEXT("Receiver.Target")));
 				USimpleQuestBlueprintLibrary::ActivateQuest(&World, TagOf(TEXT("FirstSource.Work")));
 				if (!Verify.TestTrue(TEXT("A reaches the Receiver again with its target already live"),
-					ActiveStep(World, TEXT("Receiver.Target")) && CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved))) return false;
+					ActiveStep(World, TEXT("Receiver.Target")) && CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved))) return false;
 				const bool bSkippedA = Verify.TestFalse(TEXT("B's inactive target does not require a giver for A"),
 					FQuestLifecycleQuery::IsPendingGiver(Facts, ReceiverTag));
-				if (!Verify.TestTrue(TEXT("B now reaches its own target"), CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved))) return false;
+				if (!Verify.TestTrue(TEXT("B now reaches its own target"), CompleteInstance(ActiveStep(World, TEXT("SecondSource.Work")), Solved))) return false;
 				return Verify.TestTrue(TEXT("B still requires a giver"), FQuestLifecycleQuery::IsPendingGiver(Facts, ReceiverTag))
 					&& bSkippedA && bFresh;
 			});
@@ -1762,9 +1729,9 @@ struct FActivationScenario : FEntryGraph
 					const FName Tag(*(Fixture.Graph->GetCompiledIdentityTag().ToString() + TEXT(".") + Path));
 					return USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, FGameplayTag::RequestGameplayTag(Tag));
 				};
-				return Verify.TestTrue(TEXT("The first live wire still starts Target"), CompleteEntrySource(Active(TEXT("SecondSource.Work")), Solved)
+				return Verify.TestTrue(TEXT("The first live wire still starts Target"), CompleteInstance(Active(TEXT("SecondSource.Work")), Solved)
 						&& Active(TEXT("Receiver.Target")))
-					&& Verify.TestTrue(TEXT("Completing A does not execute the hidden input"), CompleteEntrySource(Active(TEXT("FirstSource.Work")), Solved)
+					&& Verify.TestTrue(TEXT("Completing A does not execute the hidden input"), CompleteInstance(Active(TEXT("FirstSource.Work")), Solved)
 						&& Active(TEXT("Receiver.Target")));
 			});
 		}
@@ -1780,7 +1747,7 @@ struct FActivationScenario : FEntryGraph
 			const FGameplayTag TargetTag = TagOf(TEXT("Receiver.Target"));
 			Signals->SubscribeMessage<FQuestProgressEvent>(TargetTag, Observer.Get(), &UQuestEditingProgressObserver::Observe);
 			USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
-			if (!Verify.TestTrue(TEXT("A starts Target"), CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved))) return false;
+			if (!Verify.TestTrue(TEXT("A starts Target"), CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved))) return false;
 			auto* Counting = Cast<UCountingQuestObjective>(ActiveStep(World, TEXT("Receiver.Target")));
 			if (!Verify.TestNotNull(TEXT("The target objective is live"), Counting)) return false;
 			auto* Report = Counting->FindFunction(TEXT("ReportProgress"));
@@ -1797,7 +1764,7 @@ struct FActivationScenario : FEntryGraph
 			if (!Verify.TestEqual(TEXT("Original progress was reported"), Observer->Reports, 1)) return false;
 			const FQuestEventPayload OriginalProgress = Observer->Progress;
 			if (!Verify.TestTrue(TEXT("B completes while Target is already live"),
-				CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved) && ActiveStep(World, TEXT("Receiver.Target")) == Counting)) return false;
+				CompleteInstance(ActiveStep(World, TEXT("SecondSource.Work")), Solved) && ActiveStep(World, TEXT("Receiver.Target")) == Counting)) return false;
 			Advance(2);
 			return Verify.TestEqual(TEXT("Progress is still reported"), Observer->Reports, 2)
 				&& Verify.TestTrue(TEXT("Refused activation did not replace the current objective's lineage"),
@@ -1897,9 +1864,9 @@ struct FDeferredEntry : FEntryGraph
 				FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Questline")), TEXT("Wait"));
 			const auto UnrelatedHold = bEndDuringReplay ? USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World,
 				Unrelated.Graph->GetIdentityTag(), TEXT("Unrelated")) : FQuestAdvancementHold{};
-			if (!Hold.IsValid() || !CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved)
-				|| !CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved)) return false;
-			if (bEndDuringReplay && !CompleteEntrySource(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedSource), Solved)) return false;
+			if (!Hold.IsValid() || !CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved)
+				|| !CompleteInstance(ActiveStep(World, TEXT("SecondSource.Work")), Solved)) return false;
+			if (bEndDuringReplay && !CompleteInstance(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, UnrelatedSource), Solved)) return false;
 			if (!Verify.TestTrue(TEXT("The targets are still held"), !ActiveStep(World, TEXT("Receiver.Target")) && !ActiveStep(World, TEXT("Receiver.OtherTarget")))) return false;
 			bool bObserverRan = false;
 			TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
@@ -2038,8 +2005,8 @@ struct FImportedRootsScenario : FDeferredEntry
 				if (!Verify.TestEqual(TEXT("Each root has independent objective progress"), Progress->GetCurrentElements(), Index + 1)) return false;
 				const TCHAR* Source1 = Index == 0 ? TEXT("FirstSource.Work") : TEXT("SecondSource.Work");
 				const TCHAR* Source2 = Index == 0 ? TEXT("SecondSource.Work") : TEXT("FirstSource.Work");
-				if (!CompleteEntrySource(Objective(World, *Graph, Source1), Solved)
-					|| !CompleteEntrySource(Objective(World, *Graph, Source2), Solved)) return false;
+				if (!CompleteInstance(Objective(World, *Graph, Source1), Solved)
+					|| !CompleteInstance(Objective(World, *Graph, Source2), Solved)) return false;
 			}
 			FSimpleQuestSaveSnapshot Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(&World);
 			if (bAmbiguousLegacy)
@@ -2166,8 +2133,8 @@ struct FDeliveryScenario : FDeferredEntry
 				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
 				if (bEndAtContainerEntry)
 				{
-					if (!CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved)
-						|| !CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved)) return false;
+					if (!CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved)
+						|| !CompleteInstance(ActiveStep(World, TEXT("SecondSource.Work")), Solved)) return false;
 					Instance.GetSubsystem<UWorldStateSubsystem>()->AddFact(Solved);
 				}
 				const auto& Entries = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries();
@@ -2205,13 +2172,13 @@ struct FDeliveryScenario : FDeferredEntry
 					USimpleQuestBlueprintLibrary::DeactivateQuest(&World, ReceiverTag);
 				});
 				ON_SCOPE_EXIT { State->OnAnyRegistryChanged.Remove(Handle); };
-				if (!CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved)) return false;
+				if (!CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved)) return false;
 				Verify.TestTrue(TEXT("A registry observer cancels during the first refusal"), bCancelledInRefusal);
 				Verify.TestTrue(TEXT("The cancelled arrival leaves no deferred save state"),
 					USimpleQuestBlueprintLibrary::CaptureQuestState(&World).DeferredActivations.IsEmpty());
 				Facts->AddFact(Solved);
 				Verify.TestNull(TEXT("Meeting the prerequisite cannot resurrect the cancelled arrival"), ActiveStep(World, TEXT("Receiver.Target")));
-				return CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved)
+				return CompleteInstance(ActiveStep(World, TEXT("SecondSource.Work")), Solved)
 					&& Verify.TestNotNull(TEXT("A later arrival still reaches its target"), ActiveStep(World, TEXT("Receiver.OtherTarget")));
 			});
 		}
@@ -2227,14 +2194,14 @@ struct FDeliveryScenario : FDeferredEntry
 				{
 					if (bCancel) USimpleQuestBlueprintLibrary::DeactivateQuest(&World, ReceiverTag);
 					else Verify.TestTrue(TEXT("The first listener delivers B during the same publish"),
-						CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved));
+						CompleteInstance(ActiveStep(World, TEXT("SecondSource.Work")), Solved));
 				};
 				Instance.GetSubsystem<USignalSubsystem>()->SubscribeMessage(TagOf(TEXT("Prerequisite")), Observer.Get(),
 					&UQuestEditingStartObserver::ObserveResolution, FSignalRoutingDefaults::ExactOnly);
 				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
-				if (!CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved)) return false;
+				if (!CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved)) return false;
 				Verify.TestNull(TEXT("A is still waiting for P"), ActiveStep(World, TEXT("Receiver.Target")));
-				if (!CompleteEntrySource(ActiveStep(World, TEXT("Prerequisite.Work")), Solved)) return false;
+				if (!CompleteInstance(ActiveStep(World, TEXT("Prerequisite.Work")), Solved)) return false;
 				const auto* Record = Instance.GetSubsystem<UQuestStateSubsystem>()->GetAllEntries().Find(ReceiverTag);
 				return Verify.TestEqual(TEXT("A callback copied before disarming cannot accept a new arrival"),
 					Record ? Record->History.Num() : 0, bCancel ? 0 : 2);
@@ -2254,9 +2221,9 @@ struct FDeliveryScenario : FDeferredEntry
 				Instance.GetSubsystem<USignalSubsystem>()->SubscribeMessage(ReceiverTag, Observer.Get(),
 					&UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
 				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
-				if (!CompleteEntrySource(ActiveStep(World, TEXT("Prerequisite.Work")), Solved)) return false;
+				if (!CompleteInstance(ActiveStep(World, TEXT("Prerequisite.Work")), Solved)) return false;
 				const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World, TagOf(TEXT("FirstSource")), TEXT("Original"));
-				if (!Hold.IsValid() || !CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved)) return false;
+				if (!Hold.IsValid() || !CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved)) return false;
 				Verify.TestNull(TEXT("The initial hold keeps A parked"), ActiveStep(World, TEXT("Receiver.Target")));
 				Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(&World);
 				Verify.TestNotNull(TEXT("A transition triggered during capture advances before the snapshot"), ActiveStep(World, TEXT("Receiver.Target")));
@@ -2277,7 +2244,7 @@ struct FDeliveryScenario : FDeferredEntry
 				if (!State || !Facts) return false;
 				const FGameplayTag ReceiverTag = TagOf(TEXT("Receiver"));
 				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
-				const auto Finish = [&](const TCHAR* Path) { return CompleteEntrySource(ActiveStep(World, Path), Solved); };
+				const auto Finish = [&](const TCHAR* Path) { return CompleteInstance(ActiveStep(World, Path), Solved); };
 				const auto Arrivals = [&]()
 				{
 					const auto* Record = State->GetAllEntries().Find(ReceiverTag);
@@ -2390,7 +2357,7 @@ struct FCheckpointScenario : FDeferredEntry
 					if (!Counting || !Counting->CompleteByAddingProgress(Solved)
 						|| !Verify.TestEqual(TEXT("The last progress callback ran"), Observer->Reports, 1)) return false;
 				}
-				else if (!CompleteEntrySource(Work, Solved)) return false;
+				else if (!CompleteInstance(Work, Solved)) return false;
 				Verify.TestNull(TEXT("The successor waits for the completion prerequisite"), ActiveStep(World, TEXT("Receiver.Target")));
 				auto Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(&World);
 				Verify.TestEqual(TEXT("The snapshot contains the accepted completion"), Snapshot.DeferredCompletions.Num(), 1);
@@ -2431,8 +2398,8 @@ struct FCheckpointScenario : FDeferredEntry
 			if (!WithEntryTestWorld(Verify, [&](UGameInstance&, UWorld& World)
 			{
 				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
-				if (!CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved)
-					|| !CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved)) return false;
+				if (!CompleteInstance(ActiveStep(World, TEXT("SecondSource.Work")), Solved)
+					|| !CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved)) return false;
 				return USimpleQuestBlueprintLibrary::TryCaptureQuestState(&World, BeforeRestore) == EQuestSnapshotCaptureResult::Captured;
 			})) return false;
 			if (!WithEntryTestWorld(Verify, [&](UGameInstance& Instance, UWorld& World)
@@ -2485,18 +2452,18 @@ struct FCheckpointScenario : FDeferredEntry
 				};
 				Facts->AddFact(Solved);
 				if (!Verify.TestTrue(TEXT("B enters the receiver and its target stays live"),
-					CompleteEntrySource(Active(TagOf(TEXT("SecondSource.Work"))), Solved) && Active(B))) return false;
+					CompleteInstance(Active(TagOf(TEXT("SecondSource.Work"))), Solved) && Active(B))) return false;
 
 				Facts->RemoveFact(Solved);
 				if (!Verify.TestTrue(TEXT("A is blocked while waiting on the receiver's prerequisite"),
-					CompleteEntrySource(Active(TagOf(TEXT("FirstSource.Work"))), Solved) && !Active(A))) return false;
+					CompleteInstance(Active(TagOf(TEXT("FirstSource.Work"))), Solved) && !Active(A))) return false;
 
 				const FGameplayTag ReceiverTag = TagOf(TEXT("Receiver"));
 				USimpleQuestBlueprintLibrary::DeactivateQuest(&World, ReceiverTag);
 				Facts->AddFact(Solved);
 				if (!Verify.TestTrue(TEXT("Satisfying the prerequisite after cancellation starts neither target"), !Active(A) && !Active(B))) return false;
 				if (!Verify.TestTrue(TEXT("The third source produces a fresh signal"),
-					CompleteEntrySource(Active(TagOf(TEXT("ThirdSource.Work"))), Solved))) return false;
+					CompleteInstance(Active(TagOf(TEXT("ThirdSource.Work"))), Solved))) return false;
 				const FQuestEntryRecord* BRecord = State->GetAllEntries().Find(B);
 				return Verify.TestFalse(TEXT("The cancelled arrival from A was never delivered"), State->GetAllEntries().Contains(A))
 					&& Verify.TestTrue(TEXT("B is delivered once again after the new activation"), Active(B) && BRecord && BRecord->History.Num() == 2);
@@ -2513,8 +2480,8 @@ struct FCheckpointScenario : FDeferredEntry
 				USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
 				const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(&World, TagOf(TEXT("FirstSource")), TEXT("Cutscene"), true);
 				if (!Verify.TestTrue(TEXT("A completes under a hold while B reaches the blocked Receiver via Forward"),
-					Hold.IsValid() && CompleteEntrySource(ActiveStep(World, TEXT("FirstSource.Work")), Solved)
-					&& CompleteEntrySource(ActiveStep(World, TEXT("SecondSource.Work")), Solved))) return false;
+					Hold.IsValid() && CompleteInstance(ActiveStep(World, TEXT("FirstSource.Work")), Solved)
+					&& CompleteInstance(ActiveStep(World, TEXT("SecondSource.Work")), Solved))) return false;
 				USimpleQuestBlueprintLibrary::ReleaseQuestAdvancement(&World, Hold);
 				Facts->AddFact(Solved);
 				const auto* ArrivalA = State->GetAllEntries().Find(A);
@@ -2531,7 +2498,7 @@ struct FCheckpointScenario : FDeferredEntry
 			USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
 			auto Finish = [&](const TCHAR* Path)
 			{
-				return CompleteEntrySource(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, TagOf(Path)), Solved);
+				return CompleteInstance(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, TagOf(Path)), Solved);
 			};
 			// Start B first. A sort by authoring order or tag name would reverse the intended delivery.
 			if (!Verify.TestTrue(TEXT("Finish B and then A while both targets are blocked"),
@@ -2919,10 +2886,10 @@ struct FEditorScenario : FEntryGraph
 							return USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(&World, Tag);
 						};
 						USimpleQuestBlueprintLibrary::StartQuestline(&World, Imported.Get());
-						if (!Verify.TestTrue(TEXT("B starts the imported objective"), CompleteEntrySource(Active(TEXT("SecondSource.Work")), Solved)
+						if (!Verify.TestTrue(TEXT("B starts the imported objective"), CompleteInstance(Active(TEXT("SecondSource.Work")), Solved)
 							&& Active(TEXT("Receiver.StopOnOutcome")))) return false;
 						return Verify.TestTrue(TEXT("A stops the objective and still starts its ordinary target"),
-							CompleteEntrySource(Active(TEXT("FirstSource.Work")), Solved) && !Active(TEXT("Receiver.StopOnOutcome"))
+							CompleteInstance(Active(TEXT("FirstSource.Work")), Solved) && !Active(TEXT("Receiver.StopOnOutcome"))
 							&& Active(TEXT("Receiver.Target")));
 					});
 				}
@@ -3190,7 +3157,7 @@ bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
 		if (Scenario.StartsWith(TEXT("EndWith"))) USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
 		else if (bInterrupt || bDeactivateFanOut)
 			USimpleQuestBlueprintLibrary::DeactivateQuest(&World, bRootDeactivation ? Fixture.Graph->GetIdentityTag() : SourceTag);
-		else if (!CompleteEntrySource(Objective, Solved)) return false;
+		else if (!CompleteInstance(Objective, Solved)) return false;
 		const auto* State = Instance.GetSubsystem<UQuestStateSubsystem>();
 		const auto& Recorded = State->GetAllEntries();
 		if (bControl) return TestTrue(TEXT("Both deactivation routes start without cancellation"),

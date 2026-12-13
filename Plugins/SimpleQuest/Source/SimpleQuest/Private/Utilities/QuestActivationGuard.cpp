@@ -6,6 +6,7 @@
 #include "Quests/Quest.h"
 #include "Quests/QuestNodeBase.h"
 #include "Utilities/QuestLifecycleQuery.h"
+#include "Utilities/QuestTagComposer.h"
 
 
 namespace FQuestActivationGuard
@@ -60,7 +61,8 @@ namespace FQuestActivationGuard
         FGameplayTag NodeTag,
         FGameplayTag IncomingOutcomeTag,
         bool bBypassGiverGate,
-        bool bHasRegisteredGiver, FName IncomingSourceTag)
+        bool bHasRegisteredGiver, FName IncomingSourceTag,
+		TFunction<bool(FGameplayTag, EQuestStateLeaf)> Placement)
     {
         if (!Instance || !NodeTag.IsValid())
         {
@@ -71,8 +73,8 @@ namespace FQuestActivationGuard
 
         FQuestActivationGuardInputs Inputs;
         Inputs.bIsContainer        = Instance->IsContainerNode();
-        Inputs.bIsLive             = FQuestLifecycleQuery::IsLive(WS, NodeTag);
-        Inputs.bIsPendingGiver     = FQuestLifecycleQuery::IsPendingGiver(WS, NodeTag);
+        Inputs.bIsLive             = (Placement ? Placement(NodeTag, EQuestStateLeaf::Live) : FQuestLifecycleQuery::IsLive(WS, NodeTag));
+        Inputs.bIsPendingGiver     = (Placement ? Placement(NodeTag, EQuestStateLeaf::PendingGiver) : FQuestLifecycleQuery::IsPendingGiver(WS, NodeTag));
         Inputs.bIsBlocked          = FQuestLifecycleQuery::IsBlocked(WS, NodeTag);
         Inputs.bBypassGiverGate    = bBypassGiverGate;
         Inputs.bHasRegisteredGiver = bHasRegisteredGiver;
@@ -89,7 +91,7 @@ namespace FQuestActivationGuard
                 Inputs.bAllReachableStepsAlreadyLive = !Steps.IsEmpty();
                 for (FGameplayTag Step : Steps)
                 {
-                    if (!FQuestLifecycleQuery::IsLive(WS, Step))
+                    if (!(Placement ? Placement(Step, EQuestStateLeaf::Live) : FQuestLifecycleQuery::IsLive(WS, Step)))
                     {
                         Inputs.bAllReachableStepsAlreadyLive = false;
                         break;

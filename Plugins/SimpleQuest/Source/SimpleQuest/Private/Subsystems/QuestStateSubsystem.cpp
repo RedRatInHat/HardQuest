@@ -991,6 +991,8 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 		}
 	}
 
+	QuestRefusals.Reset();
+	CachedPrereqStatus.Reset();
 	QuestResolutions = Snapshot.Resolutions;   // Layer 2 - direct overwrite of the histories
 	QuestEntries = Snapshot.Entries;
 	GateForwardHistory = Snapshot.GateForwardHistory;

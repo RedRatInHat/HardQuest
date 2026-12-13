@@ -376,13 +376,6 @@ void UQuestGiverComponent::SubmitGiveRequest(FQuestGivenEvent Event)
 
 void UQuestGiverComponent::GiveAllQuests(const FQuestObjectiveActivationParams& Context)
 {
-	if (EnabledQuestTags.IsEmpty())
-	{
-		UE_LOG(LogSimpleQuestSubscription, Verbose, TEXT("UQuestGiverComponent::GiveAllQuests : '%s' has no enabled quests; no-op."),
-			*GetOwner()->GetActorNameOrLabel());
-		return;
-	}
-
 	const UGameInstance* Game = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
 	if (auto* Manager = Game ? Game->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
 	{
