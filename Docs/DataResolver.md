@@ -74,6 +74,15 @@ The review fingerprint includes case-sensitive file names and contents. A case-o
 An in-place graph preview includes the root, its owned rewards and the editable graph. The preview must satisfy the requested edits when planned again. Verification treats external linked assets as read-only.
 
 
+### Typed edits and review scope (HQ-PLAN)
+
+- A missing managed cell uses the binding's Preserve, Reset or Refuse policy. A JSON `null` explicitly clears a soft reference even when its default is populated. An empty tag array clears the container. An empty TSV cell follows the absent-field policy. A localized text object requires a string `src` and retains its namespace and key.
+- Validate the whole value against the target property before applying any row. An integer accepts `82` and `"82"`. A suffix, fractional value or overflow is an error. Reject a mixed invalid tag list as a unit. Check the diagnostic for the row, property and offending element. This also applies to owned children such as rewards.
+- Reverse export uses output pins and the mapping to identify owned wire columns. Deleting the final connection writes an empty target to the owned column. Unmapped columns, child rows and outputs belonging to other node types remain outside that operation.
+- A table preview records the destination, schema, mapping, source rows and relevant destination values. Apply regenerates the plan before confirmation and again after the dialog. A changed input or destination cell requires review of the refreshed plan, even if the counts match. Editing an unrelated note preserves the review and the note. Undo restores the table as it stood at the actual write.
+
+These contracts run under `SimpleQuest.Resolver` as `Read.TypedSource`, `Plan.ResetReference`, `RoundTrip.RemovedWire` and `RowApplyReviewedValues`.
+
 ## Gating it in CI
 
 The plan the panel shows can also run with no editor session, across a whole tree of exported data at once - which is the form a build server needs.
