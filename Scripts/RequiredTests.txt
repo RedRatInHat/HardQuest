@@ -157,14 +157,17 @@ SimpleQuest.Ordering.SiblingBiasBeatsLayout
 SimpleQuest.Ordering.SiblingFallsToLayoutThenName
 SimpleQuest.Ordering.SortIsIndependentOfInputOrder
 SimpleQuest.Ordering.UnstartedDoesNotCompareOnArrival
+SimpleQuest.Ownership.Access
 SimpleQuest.Ownership.Contributions
 SimpleQuest.Ownership.DirectCommandsInCleanup
 SimpleQuest.Ownership.EffectIsolation
 SimpleQuest.Ownership.HoldAuthority
+SimpleQuest.Ownership.IndependentProjection
 SimpleQuest.Ownership.LateObserver
 SimpleQuest.Ownership.MissingOwner
 SimpleQuest.Ownership.OfferAdmission
 SimpleQuest.Ownership.ReplyLifetime
+SimpleQuest.Ownership.ReplyTrace
 SimpleQuest.Ownership.RequiredProgress
 SimpleQuest.Ownership.Revocation
 SimpleQuest.Ownership.RoundTrip
