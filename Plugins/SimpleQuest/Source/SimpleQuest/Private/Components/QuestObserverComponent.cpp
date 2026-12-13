@@ -434,15 +434,9 @@ void UQuestObserverComponent::ReplayTag(FGameplayTag QuestTag, const FObservedQu
 
 		if (CaughtUpThisPass && CaughtUpThisPass->Contains(EachTag)) continue;
 
-		const auto* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
-		const auto* Owner = GI ? GI->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
-		const auto Activation = Owner ? Owner->ReadActivationVersion(EachTag) : 0;
-		const auto Outdated = [&] {
-			return (Owner && Owner->ReadActivationVersion(EachTag) != Activation) ||
-				(CaughtUpThisPass && CaughtUpThisPass->Contains(EachTag));
-		};
 		const FQuestCatchUpFanout::FTagReconstruction R = FQuestCatchUpFanout::ReconstructTag(EachTag, QuestTag, WorldState, QuestState);
 
+		const auto Outdated = [&] { return !R.IsCurrent() || (CaughtUpThisPass && CaughtUpThisPass->Contains(EachTag)); };
 		for (const FQuestCatchUpFanout::FReconstructedEvent& Event : R.Events)
 		{
 			if (!StillBound()) return;

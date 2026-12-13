@@ -199,6 +199,7 @@ void UQuestManagerSubsystem::RegisterRecipient(UQuestRewardRecipientComponent& C
 
 bool UQuestManagerSubsystem::DeliverReward(FRewardAuthority, FQuestRewardContext& Grant)
 {
+    if (!AllowsGameplayCommand()) return false;
     const auto Session = GetSessionGeneration();
     Grant.DeliveryId = FGuid::NewGuid();
     TWeakObjectPtr<UQuestRewardRecipientComponent> Receiver;
@@ -222,17 +223,42 @@ bool UQuestManagerSubsystem::DeliverReward(FRewardAuthority, FQuestRewardContext
     return Session == GetSessionGeneration();
 }
 
-uint64 UQuestManagerSubsystem::ReadActivationVersion(FGameplayTag Address) const
+FQuestRunToken UQuestManagerSubsystem::ObservePlacement(FGameplayTag Address) const
 {
-    const auto* Node = LoadedNodeInstances.FindRef(Address.GetTagName()).Get();
-    return Node ? Node->ActivationSerial : 0;
+    auto* Node = LoadedNodeInstances.FindRef(Address.GetTagName()).Get();
+    return CaptureRun(Node ? GetRunRoot(*Node) : LiveGraphsByIdentity.FindRef(Address).Get(), Node);
+}
+
+FQuestRunToken UQuestManagerSubsystem::ReadExecution(const UQuestNodeBase* Node) const
+{
+    return CaptureRun(Node ? GetRunRoot(*Node) : nullptr);
+}
+
+void UQuestManagerSubsystem::Give(FRoleCommand, UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context)
+{
+    GiveEnabledQuests(Giver, Context);
+}
+
+bool UQuestManagerSubsystem::FireGroup(FRoleCommand, const UQuestNodeBase& Setter, const FQuestActivationGroupTriggeredEvent& Event)
+{
+    return PublishActivationGroup(Setter, Event);
+}
+
+void UQuestManagerSubsystem::Trigger(FRoleCommand, TArray<FGameplayTag> Channels, FInstancedStruct Payload)
+{
+    PublishTriggerToLiveSteps(MoveTemp(Channels), MoveTemp(Payload));
+}
+
+bool UQuestManagerSubsystem::AllowsGameplayCommand() const
+{
+    const auto* State = QuestStateSubsystem.Get();
+    return !State || (!State->bApplyingSnapshot && !(State->Delivery && State->Delivery->bCleanupOnly));
 }
 
 FQuestCommandTicket UQuestManagerSubsystem::Issue(FIssuedAction Action)
 {
     FQuestCommandTicket Ticket;
-    if (!QuestStateSubsystem || QuestStateSubsystem->bApplyingSnapshot ||
-        (QuestStateSubsystem->Delivery && QuestStateSubsystem->Delivery->bCleanupOnly)) return Ticket;
+    if (!QuestStateSubsystem || !AllowsGameplayCommand()) return Ticket;
     for (auto It = IssuedActions.CreateIterator(); It; ++It)
         if (!IsCurrentRun(It.Value().Lifetime)) It.RemoveCurrent();
     Ticket.Id = FGuid::NewGuid();
@@ -283,6 +309,7 @@ bool UQuestManagerSubsystem::SubmitReply(FQuestCommandTicket Ticket)
 
 void UQuestManagerSubsystem::RequestDeactivation(FGameplayTag Tag, const FQuestEventPayload& Payload)
 {
+    if (!AllowsGameplayCommand()) return;
     if (!QuestSignalSubsystem) return;
     FQuestDeactivateRequestEvent Request(Tag, EDeactivationSource::External, Payload);
     auto* Node = LoadedNodeInstances.FindRef(Tag.GetTagName()).Get();
@@ -292,12 +319,14 @@ void UQuestManagerSubsystem::RequestDeactivation(FGameplayTag Tag, const FQuestE
 
 void UQuestManagerSubsystem::RequestReplayReset(FGameplayTag Tag)
 {
+    if (!AllowsGameplayCommand()) return;
     if (const FGameplayTag Address = ResolveSingleCanonicalForMutation(Tag); Address.IsValid())
         ResetQuestRunState(Address);
 }
 
 void UQuestManagerSubsystem::StopQuestline(TSoftObjectPtr<UQuestlineGraph> Asset)
 {
+    if (!AllowsGameplayCommand()) return;
     PendingQuestlineStarts.Remove(Asset.ToSoftObjectPath());
     if (auto* Graph = Asset.Get()) EndQuestlineRun(Graph);
 }
@@ -309,6 +338,7 @@ bool UQuestManagerSubsystem::HasOutstandingAdvancement() const
 
 bool UQuestManagerSubsystem::ApplySession(const FSimpleQuestSaveSnapshot& Snapshot, bool OnTravel)
 {
+    if (!AllowsGameplayCommand()) return false;
     if (!QuestStateSubsystem || !QuestStateSubsystem->ReplaceRegistry(Snapshot)) return false;
     const auto Generation = GetSessionGeneration();
     StashPendingRestore(Snapshot);
@@ -607,12 +637,61 @@ void UQuestManagerSubsystem::CheckQuestObjective(FGameplayTag Channel, const FQu
     Step->GetLiveObjective()->DispatchTryCompleteObjective(Context);
 }
 
+namespace
+{
+    // Check the union of independently compiled roots before installing any of the new listeners.
+    // Kahn's algorithm also rejects a self-loop, without relying on the C++ recursion limit.
+    template<class TNodes, class TExisting>
+    bool AcyclicDerivedFacts(const TNodes& Incoming, const TExisting& Existing)
+    {
+        TMap<FGameplayTag, TArray<FGameplayTag>> Dependencies;
+        const auto Include = [&Dependencies](const auto& Nodes)
+        {
+            for (const auto& Pair : Nodes)
+                if (const auto* Rule = Cast<UQuestPrereqRuleNode>(Pair.Value.Get()))
+                    Rule->CollectFactInputs(Dependencies.FindOrAdd(Rule->GetDerivedFact()));
+        };
+        Include(Incoming);
+        if (!Dependencies.Num()) return true;
+        Include(Existing);
+
+        TMap<FGameplayTag, TArray<FGameplayTag>> Users;
+        TMap<FGameplayTag, int32> Remaining;
+        TArray<FGameplayTag> Ready;
+        for (const auto& Pair : Dependencies)
+        {
+            auto& Count = Remaining.Add(Pair.Key, 0);
+            for (auto Input : Pair.Value)
+                if (Dependencies.Contains(Input))
+                {
+                    Users.FindOrAdd(Input).Add(Pair.Key);
+                    ++Count;
+                }
+            if (!Count) Ready.Add(Pair.Key);
+        }
+        while (!Ready.IsEmpty())
+        {
+            const auto Fact = Ready.Pop(EAllowShrinking::No);
+            Remaining.Remove(Fact);
+            if (const auto* Next = Users.Find(Fact))
+                for (const auto User : *Next)
+                    if (--Remaining.FindChecked(User) == 0) Ready.Add(User);
+        }
+        return Remaining.IsEmpty();
+    }
+}
+
 void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
 {
     if (!Graph || RegisteredQuestlines.Contains(Graph)) return;
 
     const FGameplayTag Identity = Graph->GetIdentityTag();
     if (!Identity.IsValid() && Graph->GetCompiledNodes().IsEmpty()) return;
+    if (!AcyclicDerivedFacts(Graph->GetCompiledNodes(), LoadedNodeInstances))
+    {
+        UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Derived fact cycle in %s. Registration rejected."), *Graph->GetPathName());
+        return;
+    }
 
     // Preflight the entire definition before publishing the first identity.
     TSet<FGuid> Placements;
@@ -1248,6 +1327,7 @@ void UQuestManagerSubsystem::EndAllQuestlineRuns()
 
 void UQuestManagerSubsystem::ResetQuestState()
 {
+    if (!AllowsGameplayCommand()) return;
     if (!QuestStateSubsystem)
     {
         UE_LOG(LogSimpleQuestActivation, Warning, TEXT("ResetQuestState: no QuestStateSubsystem - nothing reset."));
@@ -2360,6 +2440,7 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
 
 void UQuestManagerSubsystem::RestorePendingGraphs()
 {
+    if (!AllowsGameplayCommand()) return;
     const TArray<FSoftObjectPath> Paths = ConsumePendingRestoreGraphs();
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("RestorePendingGraphs: restoring %d stashed graph(s)."), Paths.Num());
     if (Paths.IsEmpty()) return;
@@ -3078,7 +3159,7 @@ static constexpr float AbandonedHoldCheckIntervalSeconds = 5.f;
 FQuestAdvancementHold UQuestManagerSubsystem::HoldQuestAdvancement(FGameplayTag QuestTag, FName Reason, bool bHoldDeactivation)
 {
     FQuestAdvancementHold Handle;
-    if (bDrainingAdvancementHoldsForCapture) return Handle;
+    if (!AllowsGameplayCommand() || bDrainingAdvancementHoldsForCapture) return Handle;
     if (!QuestTag.IsValid())
     {
         UE_LOG(LogSimpleQuestActivation, Warning, TEXT("HoldQuestAdvancement: refused - invalid QuestTag (reason '%s')"), *Reason.ToString());
@@ -3089,6 +3170,7 @@ FQuestAdvancementHold UQuestManagerSubsystem::HoldQuestAdvancement(FGameplayTag 
     const bool bFirstHoldForTag = !HasDirectAdvancementHold(QuestTag);
     Handle.Id = NextHoldId++;
     FQuestHoldRecord& Record = ActiveHolds.Add(Handle.Id);
+    Record.Authority = Handle.Authority = FGuid::NewGuid();
     Record.QuestTag          = QuestTag;
     Record.Reason            = Reason;
     Record.bHoldDeactivation = bHoldDeactivation;
@@ -3114,7 +3196,9 @@ FQuestAdvancementHold UQuestManagerSubsystem::HoldQuestAdvancement(FGameplayTag 
 
 void UQuestManagerSubsystem::ReleaseQuestAdvancement(const FQuestAdvancementHold& Hold)
 {
-    if (!Hold.IsValid()) return;
+    if (!Hold.IsValid() || !AllowsGameplayCommand()) return;
+    const auto* Issued = ActiveHolds.Find(Hold.Id);
+    if (!Issued || Hold.Authority != Issued->Authority) return;
 
     FQuestHoldRecord Removed;
     if (!ActiveHolds.RemoveAndCopyValue(Hold.Id, Removed))
@@ -4392,6 +4476,7 @@ void UQuestManagerSubsystem::VisitCurrentTargets(const FQuestDispatchTargets& Ta
 
 void UQuestManagerSubsystem::GiveEnabledQuests(UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context)
 {
+    if (!AllowsGameplayCommand()) return;
     // A listener on the request channel can run after our per-grant handler while this interaction is still advancing.
     const FQuestStateChange Updating(this);
     TArray<FQuestGivenEvent> Requests;
@@ -4998,6 +5083,7 @@ void UQuestManagerSubsystem::GetActivationGroupListeners(FGameplayTag GroupTag, 
 
 bool UQuestManagerSubsystem::PublishActivationGroup(const UQuestNodeBase& Setter, FQuestActivationGroupTriggeredEvent Event)
 {
+    if (!AllowsGameplayCommand()) return false;
     Event.Run = CaptureRun(GetRunRoot(Setter));
     const auto IsCurrent = [this, &Event] { return IsCurrentRun(Event.Run); };
     const FQuestStateChange Updating(this);
@@ -5038,6 +5124,7 @@ void UQuestManagerSubsystem::CheckClassObjectives(FGameplayTag Channel, const FI
 
 void UQuestManagerSubsystem::PublishTriggerToLiveSteps(TArray<FGameplayTag> Channels, FInstancedStruct Payload)
 {
+    if (!AllowsGameplayCommand()) return;
     if (!QuestSignalSubsystem || Channels.IsEmpty()) return;
     auto Targets = CaptureActivationTargets(Channels, ETargetScope::LiveObjective);
     if (Targets.IsEmpty()) return;

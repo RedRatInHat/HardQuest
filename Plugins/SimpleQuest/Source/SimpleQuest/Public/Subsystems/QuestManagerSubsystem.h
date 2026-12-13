@@ -208,6 +208,22 @@ class SIMPLEQUEST_API UQuestManagerSubsystem : public UGameInstanceSubsystem
 public:
     /** True if the address exists, including an inactive placement. */
     // Native input adapters issue tickets. BP can only return an existing one.
+    // Read-only views and a restricted native command port for quest roles.
+    uint64 GetSessionGeneration() const;
+    bool IsCurrentRun(const FQuestRunToken& Token) const;
+    FQuestRunToken ReadExecution(const UQuestNodeBase* Node) const;
+
+    class FRoleCommand
+    {
+        friend class UQuestTriggerComponent;
+        friend class UQuestGiverComponent;
+        friend class UActivationGroupSetterNode;
+        FRoleCommand() {}
+    };
+    void Trigger(FRoleCommand, TArray<FGameplayTag> Channels, FInstancedStruct Payload);
+    void Give(FRoleCommand, UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context);
+    bool FireGroup(FRoleCommand, const UQuestNodeBase& Setter, const FQuestActivationGroupTriggeredEvent& Event);
+
     void RegisterRecipient(UQuestRewardRecipientComponent& Component, bool bListening);
     class FRewardAuthority
     {
@@ -221,7 +237,7 @@ public:
     UFUNCTION(BlueprintCallable, Category="Quest|Commands")
     bool SubmitReply(FQuestCommandTicket Ticket);
     void ForgetReply(FQuestCommandTicket Ticket);
-    uint64 ReadActivationVersion(FGameplayTag Address) const;
+    FQuestRunToken ObservePlacement(FGameplayTag Address) const;
     void RequestDeactivation(FGameplayTag Tag, const FQuestEventPayload& Payload);
     void RequestReplayReset(FGameplayTag Tag);
     void StopQuestline(TSoftObjectPtr<UQuestlineGraph> Asset);
@@ -247,11 +263,6 @@ private:
 	/** Run-teardown tests. Same reason: the teardown is private, and the hold API it exercises is protected. */
 	friend class FQuestRunTeardownTestAccess;
 
-	/** Deferred activations ask whether a hold applies before going live. */
-	friend class UQuestNodeBase;
-	friend class UQuestObjective;
-	friend class UActivationGroupSetterNode;
-	friend class UActivationGroupListenerNode;
 	
 private:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
@@ -559,8 +570,6 @@ public:
 private:
 
 private:
-	friend class UQuestGiverComponent;
-	friend class UQuestTriggerComponent;
 	friend class FQuestStateChange;
 	EQuestSnapshotCaptureResult SnapshotReadiness() const;
 
@@ -615,6 +624,7 @@ private:
 	/** One active advancement hold. Plain struct, not reflected - it holds no UObject references, so GC has no stake. */
 	struct FQuestHoldRecord
 	{
+		FGuid Authority;
 		FGameplayTag QuestTag;
 		FName        Reason;
 		bool         bHoldDeactivation = true;
@@ -737,6 +747,9 @@ private:
     TMap<FGuid, FIssuedAction> IssuedActions;
     TSet<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
     FQuestCommandTicket Issue(FIssuedAction Action);
+    bool AllowsGameplayCommand() const;
+    UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
+    FQuestRunToken CaptureRun(UQuestlineGraph* Root, UQuestNodeBase* ActiveNode = nullptr) const;
 
 	struct FRegisteredNodeOwner
 	{
@@ -756,9 +769,7 @@ private:
 	using FCaptureWork = TMap<FGuid, FQuestSavedPlacement>;
 	const FCaptureWork* ActiveCaptureWork = nullptr;
 	const FCaptureWork& CaptureWorkOrBuild(FSimpleQuestSaveSnapshot& Standalone) const;
-	UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
 	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
-	FQuestRunToken CaptureRun(UQuestlineGraph* Root, UQuestNodeBase* ActiveNode = nullptr) const;
 	enum class ETargetScope : uint8 { Run, LiveObjective, PendingOffer };
 	FQuestDispatchTargets CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags,
 		ETargetScope Scope = ETargetScope::Run) const;
@@ -770,7 +781,6 @@ private:
     void VisitCurrentTargets(const FQuestDispatchTargets& Targets,
         TFunctionRef<void(FGameplayTag, const FQuestRunToken&)> Action) const;
 	void GiveEnabledQuests(UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context);
-	bool IsCurrentRun(const FQuestRunToken& Token) const;
 	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
 
 	/**
@@ -1160,7 +1170,6 @@ private:
 	};
 	TMap<FSoftObjectPath, FPendingQuestlineStart> PendingQuestlineStarts;
 	uint64 NextStartGeneration = 0;
-	uint64 GetSessionGeneration() const;
 	const FSoftObjectPath* RestoringSaveRoot = nullptr;
 	bool HasLegacyState(FGuid PlacementGuid) const;
 	void IndexLegacySaveOwners(const UQuestlineGraph& Graph, const FSoftObjectPath& Path,

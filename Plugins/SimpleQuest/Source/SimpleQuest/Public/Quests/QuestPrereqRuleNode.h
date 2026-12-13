@@ -20,6 +20,8 @@ class SIMPLEQUEST_API UQuestPrereqRuleNode : public UQuestNodeBase
 	friend class FQuestlineGraphCompiler;
 
 public:
+	FGameplayTag GetDerivedFact() const { return GroupTag; }
+	void CollectFactInputs(TArray<FGameplayTag>& Inputs) const;
 	virtual void ActivateInternal(FGameplayTag InContextualTag) override;
 
 	/**

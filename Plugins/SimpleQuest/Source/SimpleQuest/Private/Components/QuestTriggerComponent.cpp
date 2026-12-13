@@ -319,7 +319,7 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
     if (!LiveChannels.IsEmpty())
     {
         const FQuestTriggerFiredEvent Event(TriggeredActor, Instigator, Context.CustomData, this, Context.CustomTag);
-        if (Manager) Manager->PublishTriggerToLiveSteps(MoveTemp(LiveChannels), FInstancedStruct::Make<FQuestTriggerFiredEvent>(Event));
+        if (Manager) Manager->Trigger(UQuestManagerSubsystem::FRoleCommand{}, MoveTemp(LiveChannels), FInstancedStruct::Make<FQuestTriggerFiredEvent>(Event));
         else SignalSubsystem->PublishMessageOnChannels(MoveTemp(LiveChannels), Event);
     }
     for (FStepDispatch& Dispatch : Dispatches)

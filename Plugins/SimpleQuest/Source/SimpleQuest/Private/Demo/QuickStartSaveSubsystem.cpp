@@ -111,6 +111,9 @@ void UQuickStartSaveSubsystem::RequestLoad(const FString& SlotName)
 	// away.
 	if (!USimpleQuestBlueprintLibrary::TryApplyQuestSnapshot(GetGameInstance(), Save->Snapshot, true)) return;
 	PendingRestore = Save;
+	PendingSession = GetGameInstance()->GetSubsystem<UQuestStateSubsystem>()->GetSessionGeneration();
+	ReceivingWorld.Reset();
+	DeliveredTargets.Reset();
 	ArmRestoreConsumption();
 
 	if (Save->LevelName.IsNone())
@@ -144,8 +147,17 @@ bool UQuickStartSaveSubsystem::RegisterSaveTarget(const TScriptInterface<IQuickS
 
 	// CATCH-UP, the same shape a quest observer uses: something arriving after the state was staged still receives it.
 	// That lets a character call this from BeginPlay without knowing whether it spawned into a fresh game or a restored one.
-	if (PendingRestore)
+	const auto* State = GetGameInstance()->GetSubsystem<UQuestStateSubsystem>();
+	if (PendingRestore && (!State || State->GetSessionGeneration() != PendingSession))
 	{
+		PendingRestore = nullptr;
+		ReceivingWorld.Reset();
+		DeliveredTargets.Reset();
+	}
+	if (PendingRestore && ReceivingWorld.IsValid() && Object->GetWorld() == ReceivingWorld.Get() &&
+		!DeliveredTargets.Contains(Object))
+	{
+		DeliveredTargets.Add(Object);
 		IQuickStartSaveTarget::Execute_ApplySaveData(Object, PendingRestore);
 		return true;
 	}
@@ -162,6 +174,7 @@ void UQuickStartSaveSubsystem::HandleWorldInitForRestore(UWorld* World, const UW
 {
 	if (!World || !World->IsGameWorld() || World->GetGameInstance() != GetGameInstance()) return;
 
+	ReceivingWorld = World;
 	FWorldDelegates::OnPostWorldInitialization.Remove(PostWorldInitHandle);
 	PostWorldInitHandle.Reset();
 
@@ -177,6 +190,8 @@ void UQuickStartSaveSubsystem::HandleWorldInitForRestore(UWorld* World, const UW
 			UE_LOG(LogSimpleQuestActivation, Log,
 				TEXT("Restore wave complete - %d target(s) registered. Clearing the staged save."), Self->SaveTargets.Num());
 			Self->PendingRestore = nullptr;
+			Self->ReceivingWorld.Reset();
+			Self->DeliveredTargets.Reset();
 		}
 	});
 }

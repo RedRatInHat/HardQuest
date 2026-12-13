@@ -379,7 +379,7 @@ void UQuestGiverComponent::GiveAllQuests(const FQuestObjectiveActivationParams& 
 	const UGameInstance* Game = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
 	if (auto* Manager = Game ? Game->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
 	{
-		Manager->GiveEnabledQuests(*this, Context);
+		Manager->Give(UQuestManagerSubsystem::FRoleCommand{}, *this, Context);
 	}
 }
 

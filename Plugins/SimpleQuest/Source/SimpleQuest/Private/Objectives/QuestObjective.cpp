@@ -223,7 +223,7 @@ void UQuestObjective::PublishTriggerSatisfied(const FQuestObjectiveTriggerContex
 
 void UQuestObjective::EnableTargetObject(UObject* Target, bool bIsTargetEnabled) const
 {
-	OnEnableTarget.Broadcast(Target, bIsTargetEnabled);
+	if (!bIsReleased) OnEnableTarget.Broadcast(Target, bIsTargetEnabled);
 }
 
 void UQuestObjective::EnableQuestTargetActors(bool bIsTargetEnabled)
@@ -245,7 +245,7 @@ void UQuestObjective::EnableQuestTargetClasses(bool bIsTargetEnabled) const
 		// Synchronous load at use time - designer authored a soft ref, hard UClass is only needed here.
 		if (UClass* Loaded = SoftClass.LoadSynchronous())
 		{
-			OnEnableTarget.Broadcast(Loaded, bIsTargetEnabled);
+			EnableTargetObject(Loaded, bIsTargetEnabled);
 		}
 	}
 }

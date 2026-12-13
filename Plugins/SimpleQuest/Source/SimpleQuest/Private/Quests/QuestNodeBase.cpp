@@ -63,7 +63,7 @@ void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
     }
     Path.Add(this);
     ON_SCOPE_EXIT { Path.Pop(EAllowShrinking::No); };
-    const TGuardValue<FQuestRunToken> Run(ExecutingRun, Manager ? Manager->CaptureRun(Manager->GetRunRoot(*this)) : FQuestRunToken{});
+    const TGuardValue<FQuestRunToken> Run(ExecutingRun, Manager ? Manager->ReadExecution(this) : FQuestRunToken{});
     CancelDeferredActivation();
     const FQuestObjectiveRuntimeContext Context = PendingActivationContext;
     TGuardValue<const FQuestObjectiveRuntimeContext*> ActiveContext(ExecutingActivation, &Context);

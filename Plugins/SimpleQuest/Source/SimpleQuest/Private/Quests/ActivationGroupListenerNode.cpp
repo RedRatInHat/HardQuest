@@ -50,7 +50,7 @@ void UActivationGroupListenerNode::OnGroupSignalReceived(FGameplayTag Channel, c
 	// An independent publication is a new game input. A stamped dispatch
 	// must never acquire a fresh lifetime, even after the original GI was GCed.
 	const auto Owner = !Event.Run.HasIssuer() && Event.SourceTag.IsNone()
-		? Manager->CaptureRun(nullptr) : Event.Run;
+		? Manager->ReadExecution(nullptr) : Event.Run;
 	if (!Manager->IsCurrentRun(Owner)) return;
 
 	// The group forwards a single scoped arrival, even when a listener synchronously publishes another signal.

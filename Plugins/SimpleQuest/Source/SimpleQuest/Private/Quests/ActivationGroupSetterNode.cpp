@@ -27,7 +27,7 @@ void UActivationGroupSetterNode::ActivateInternal(FGameplayTag InContextualTag)
             : NAME_None;
 
         const FQuestActivationGroupTriggeredEvent Event(GroupTag, Context, ProvenanceSource);
-        if (!Manager->PublishActivationGroup(*this, Event)) return;
+        if (!Manager->FireGroup(UQuestManagerSubsystem::FRoleCommand{}, *this, Event)) return;
 
         UE_LOG(LogSimpleQuestActivation, Verbose,
             TEXT("ActivationGroupSetter '%s' published transient signal — source='%s' chain-depth=%d eventGuid=%s"),
