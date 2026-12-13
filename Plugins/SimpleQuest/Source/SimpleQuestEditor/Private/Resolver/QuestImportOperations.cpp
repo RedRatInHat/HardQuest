@@ -20,6 +20,7 @@
 #include "QuestInPlacePlanner.h"
 #include "QuestInstancedChildren.h"
 #include "QuestPlanReport.h"
+#include "Resolver/QuestRowPlanner.h"
 #include "QuestRowRestore.h"
 #include "Quests/QuestlineGraph.h"
 #include "Resolver/QuestDataBundle.h"
@@ -165,8 +166,18 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 	return true;
 }
 
+bool QuestExport_ConfirmReview(FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current)
+{
+	if (QuestImport_MatchesPreview(Reviewed, Current)) return true;
+	Reviewed = Current;
+	return false;
+}
+
 bool QuestImport_MatchesPreview(const FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current)
 {
+	if (Reviewed.Direction != Current.Direction) return false;
+	if (Reviewed.Direction == EQuestPlanDirection::IntoTable)
+		return Reviewed.TargetAssetPath.Equals(Current.TargetAssetPath, ESearchCase::CaseSensitive) && QuestRowsMatchReview(Reviewed, Current);
 	if (Reviewed.ImportBundleFingerprint == 0 || Reviewed.ImportBundleFingerprint != Current.ImportBundleFingerprint
 		|| Reviewed.ImportTargetFingerprint != Current.ImportTargetFingerprint || Reviewed.bDeleteOrphans != Current.bDeleteOrphans
 		|| Reviewed.ImportRootFingerprint == 0 || Reviewed.ImportRootFingerprint != Current.ImportRootFingerprint)

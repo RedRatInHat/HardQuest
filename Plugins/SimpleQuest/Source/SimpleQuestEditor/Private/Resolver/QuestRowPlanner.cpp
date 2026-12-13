@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestRowPlanner.h"
+#include "Resolver/QuestDataValueBuilder.h"
+#include "Resolver/QuestRowRestore.h"
 
 #include "SimpleQuestLog.h"
 #include "UObject/StructOnScope.h"
@@ -13,6 +15,121 @@
 #include "Resolver/QuestInPlacePlan.h"
 #include "UObject/UnrealType.h"
 
+
+struct FQuestRowReview
+{
+	FQuestDataBundle Source;
+	TWeakObjectPtr<const UQuestImportMapping> Mapping;
+	TArray<FString> Dependencies;
+
+	void AddCell(const FQuestDataValue& Value)
+	{
+		Dependencies.Add(LexToString(static_cast<uint8>(Value.Kind)));
+		switch (Value.Kind)
+		{
+		case EQuestDataValueKind::Text:
+			Dependencies.Add(FTextInspector::GetNamespace(Value.Text).Get(FString()));
+			Dependencies.Add(FTextInspector::GetKey(Value.Text).Get(FString()));
+			if (const auto* Text = FTextInspector::GetSourceString(Value.Text)) Dependencies.Add(*Text);
+			else Dependencies.Add(Value.Text.ToString());
+			break;
+		case EQuestDataValueKind::Tag: Dependencies.Add(Value.Tag.ToString()); break;
+		case EQuestDataValueKind::TagContainer: Dependencies.Add(Value.TagContainer.ToString()); break;
+		case EQuestDataValueKind::Bool: Dependencies.Add(LexToString(Value.bBool)); break;
+		case EQuestDataValueKind::Array:
+			Dependencies.Add(LexToString(Value.Elements.Num()));
+			for (const auto& Element : Value.Elements) AddCell(Element);
+			break;
+		default: Dependencies.Add(Value.StringForm); break;
+		}
+	}
+
+	void Capture(const UDataTable& Table, const UQuestImportMapping& Bindings, const FQuestDataBundle& Bundle)
+	{
+		Source = Bundle;
+		Mapping = &Bindings;
+		Dependencies = {Table.GetPathName(), Table.GetRowStruct()->GetPathName(), Bindings.GetPathName()};
+		for (TFieldIterator<FProperty> It(Bindings.GetClass()); It; ++It)
+		{
+			if (!It->HasAnyPropertyFlags(CPF_Edit)) continue;
+			FString Value;
+			It->ExportText_InContainer(0,Value,&Bindings,nullptr,nullptr,PPF_None);
+			Dependencies.Add(It->GetName());
+			Dependencies.Add(MoveTemp(Value));
+		}
+		for (TFieldIterator<FProperty> It(Table.GetRowStruct()); It; ++It)
+		{
+			Dependencies.Add(Table.GetRowStruct()->GetAuthoredNameForField(*It));
+			Dependencies.Add(It->GetCPPType());
+		}
+	}
+
+	void AddRow(const FQuestDataRow& Row, FName Name, const TMap<FString,FProperty*>& Fields, const uint8* Existing)
+	{
+		Dependencies.Add(Row.Key);
+		Dependencies.Add(Row.bSemanticKey ? TEXT("external") : TEXT("guid"));
+		Dependencies.Add(Name.ToString());
+		Dependencies.Add(Existing ? TEXT("update") : TEXT("create"));
+		TArray<FString> Columns;
+		Row.Cells.GetKeys(Columns);
+		Columns.Sort();
+		Dependencies.Add(LexToString(Columns.Num()));
+		for (const auto& Column : Columns)
+		{
+			const auto& Value = Row.Cells.FindChecked(Column);
+			Dependencies.Add(Column);
+			AddCell(Value);
+			if (!Existing || Value.Kind == EQuestDataValueKind::Empty) continue;
+			if (const auto* Prop = Fields.FindRef(Column)) AddCell(BuildQuestDataValue(Prop, Prop->ContainerPtrToValuePtr<void>(Existing), nullptr));
+		}
+	}
+};
+
+// Compare the edits too. A caller can retain and edit a public plan independently
+// of the immutable input snapshot used to re-plan its destination.
+static TArray<FString> DescribeRowWrites(const FQuestInPlacePlan& Plan)
+{
+	FQuestRowReview Writes;
+	for (const auto& Entry : Plan.Entries)
+	{
+		Writes.Dependencies.Add(Entry.Key);
+		Writes.Dependencies.Add(Entry.DestinationRowName.ToString());
+		Writes.Dependencies.Add(LexToString(static_cast<uint8>(Entry.Action)));
+		Writes.Dependencies.Add(LexToString(Entry.Changes.Num()));
+		for (const auto& Change : Entry.Changes)
+		{
+			Writes.Dependencies.Add(Change.Property);
+			Writes.Dependencies.Add(LexToString(static_cast<uint8>(Change.Kind)));
+			Writes.AddCell(Change.IncomingValue);
+		}
+	}
+	return MoveTemp(Writes.Dependencies);
+}
+
+bool QuestRowsMatchReview(const FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current)
+{
+	const auto Same = [](const TArray<FString>& A, const TArray<FString>& B)
+	{
+		if (A.Num() != B.Num()) return false;
+		for (int32 Index = 0; Index < A.Num(); ++Index)
+			if (!A[Index].Equals(B[Index], ESearchCase::CaseSensitive)) return false;
+		return true;
+	};
+	return Reviewed.RowReview && Current.RowReview && Reviewed.Direction == Current.Direction
+		&& Reviewed.DestinationAssetPath.Equals(Current.DestinationAssetPath, ESearchCase::CaseSensitive)
+		&& Same(Reviewed.Refusals, Current.Refusals) && Same(Reviewed.AmbiguousKeys, Current.AmbiguousKeys)
+		&& Same(Reviewed.RowReview->Dependencies, Current.RowReview->Dependencies)
+		&& Same(DescribeRowWrites(Reviewed), DescribeRowWrites(Current));
+}
+
+bool QuestRowTargetUnchanged(const UDataTable& Destination, const FQuestInPlacePlan& Reviewed)
+{
+	const auto* Mapping = Reviewed.RowReview ? Reviewed.RowReview->Mapping.Get() : nullptr;
+	if (!Mapping) return false;
+	FQuestInPlacePlan Current;
+	PlanQuestRowsIntoTable(Reviewed.RowReview->Source, Destination, *Mapping, Current);
+	return QuestRowsMatchReview(Reviewed,Current);
+}
 
 void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& Destination,
 							const UQuestImportMapping& Mapping, FQuestInPlacePlan& OutPlan)
@@ -42,6 +159,11 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 	}
 	
 	// Asked ONCE against the destination rather than once per row, because a column either fits the struct or never will.
+	auto Review = MakeShared<FQuestRowReview>();
+	Review->Capture(Destination, Mapping, Bundle);
+	OutPlan.RowReview = Review;
+	TMap<FString,FProperty*> Fields;
+	BuildQuestPropertyIndexByAuthoredName(RowStruct,Fields);
 	TSet<FString> StructColumns;
 	for (TFieldIterator<FProperty> It(RowStruct); It; ++It)
 	{
@@ -51,6 +173,19 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 	for (const FQuestColumnBinding& Binding : Mapping.Bindings)
 	{
 		BoundColumns.Add(Binding.SourceColumn.ToString());
+	}
+	// A column consumed by two bindings cannot safely express deletion.
+	for (const auto& Wire : Mapping.WireBindings)
+	{
+		if (Wire.SourceColumn.IsNone()) continue;
+		const FString Column = Wire.SourceColumn.ToString();
+		if (BoundColumns.Contains(Column) || Wire.SourceColumn == Mapping.KeyColumn ||
+			Wire.SourceColumn == Mapping.DiscriminatorColumn)
+		{
+			OutPlan.Refusals.Add(FString::Printf(TEXT("Wire column '%s' has multiple owners."), *Column));
+			continue;
+		}
+		BoundColumns.Add(Column);
 	}
 
 	// A column with nowhere to land splits by WHOSE claim it is. One the recipe BOUND is a disagreement between the
@@ -127,6 +262,7 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 		const bool bMatches = Keys.RowFor(Row.Key) != nullptr;
 		uint8* const* Existing = bMatches ? ExistingRows.Find(RowName) : nullptr;
 		Entry.DestinationRowName = RowName;
+		Review->AddRow(Row, RowName, Fields, Existing ? *Existing : nullptr);
 
 		if (!Existing || !*Existing)
 		{

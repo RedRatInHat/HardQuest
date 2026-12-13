@@ -25,7 +25,7 @@ FString GetQuestBundleClassName(const UClass& Class);
  * dirties a package or counts a change must gate on it, because several arms deliberately decline - an Empty cell, a
  * type mismatch, an array whose elements did not all land - and leave the destination at its existing value.
  */
-bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataValue& Value);
+bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataValue& Value, FString* Error = nullptr);
 
 /**
  * Restore a row's cells onto any reflected layout - a UObject's class or a script struct's contents. The UObject

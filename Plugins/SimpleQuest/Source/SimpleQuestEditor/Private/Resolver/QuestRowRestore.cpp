@@ -19,7 +19,7 @@
 // Declared ahead of RestoreQuestCell because the two are mutually recursive: a cell whose Kind is Array dispatches here,
 // and each element goes back through the public entry point so container elements get the identical typed-write treatment
 // as a top-level cell.
-static bool RestoreArrayCell(const FProperty* Prop, void* ValuePtr, const FQuestDataValue& Value);
+static bool RestoreArrayCell(const FProperty* Prop, void* ValuePtr, const FQuestDataValue& Value, FString* Error);
 
 /**
  * Returns whether it actually WROTE. Void was the bug: ApplyQuestChangesToObject did Modify() -> RestoreQuestCell() ->
@@ -28,8 +28,44 @@ static bool RestoreArrayCell(const FProperty* Prop, void* ValuePtr, const FQuest
  * The Array arm reports through RestoreArrayCell, which fails the whole call if any element declined - a container
  * rebuilt into something other than what the source asked for is not a clean write.
  */
-bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataValue& Value)
+bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataValue& Value, FString* Error)
 {
+	if (Value.Kind == EQuestDataValueKind::Invalid) return false;
+	if (Value.Kind == EQuestDataValueKind::Null)
+	{
+		if (!CastField<FSoftObjectProperty>(Prop)) return false;
+		Prop->ClearValue(ValuePtr);
+		return true;
+	}
+	if (const auto* Numeric = CastField<FNumericProperty>(Prop); Numeric && Numeric->IsInteger() && !Numeric->IsEnum())
+	{
+		if (Value.Kind != EQuestDataValueKind::Number && Value.Kind != EQuestDataValueKind::String) return false;
+		const auto Input = Value.StringForm.TrimStartAndEnd();
+		const bool Negative = Input.StartsWith(TEXT("-"));
+		int32 Index = (Negative || Input.StartsWith(TEXT("+"))) ? 1 : 0;
+		if (Index == Input.Len()) return false;
+		uint64 Magnitude = 0;
+		for (; Index < Input.Len(); ++Index)
+		{
+			const uint64 Digit = Input[Index] - TEXT('0');
+			if (Digit > 9 || Magnitude > (MAX_uint64 - Digit) / 10) return false;
+			Magnitude = Magnitude * 10 + Digit;
+		}
+		if (Negative)
+		{
+			constexpr uint64 Limit = uint64(MAX_int64) + 1;
+			if (Magnitude > Limit) return false;
+			const int64 Signed = Magnitude == Limit ? MIN_int64 : -int64(Magnitude);
+			if (!Numeric->CanHoldValue(Signed)) return false;
+			Numeric->SetIntPropertyValue(ValuePtr, Signed);
+		}
+		else
+		{
+			if (!Numeric->CanHoldValue(Magnitude)) return false;
+			Numeric->SetIntPropertyValue(ValuePtr, Magnitude);
+		}
+		return true;
+	}
 	switch (Value.Kind)
 	{
 	case EQuestDataValueKind::Empty:
@@ -94,7 +130,7 @@ bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataVal
 	case EQuestDataValueKind::Array:
 		{
 			// container-type branch handled inside (array/set); recurses, and reports a partial element write as failure
-			return RestoreArrayCell(Prop, ValuePtr, Value);
+			return RestoreArrayCell(Prop, ValuePtr, Value, Error);
 		}
 
 	case EQuestDataValueKind::Number:
@@ -104,15 +140,16 @@ bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataVal
 	case EQuestDataValueKind::StructLiteral:
 	default:
 		{
-			// String-carrying Kinds - all route through StringForm -> ImportText, which types against the property (a
-			// numeric property parses "3" fine; the Number/String distinction is a provider-render concern, not a
-			// restore concern). Value.StringForm holds the cell string (== today's CellText for the TSV path). The FText
-			// special-case is PRESERVED here because TSV delivers FText cells as Kind=Scalar (a Scalar holding NSLOCTEXT);
-			// routing them to ImportText instead of ReadFromBuffer would regress TSV. JSON never lands here for FText (it
-			// uses Kind=Text above), so this branch only ever sees TSV's FText-as-Scalar - exactly the old behavior.
+			// TSV can carry localized text literals. The remaining properties must
+			// consume the complete value, including any structured delimiters.
 			if (Value.StringForm.IsEmpty())
 			{
 				// An explicit null (including a normalized class default) is distinct from an absent cell.
+				if (Value.Kind == EQuestDataValueKind::String && CastField<FStrProperty>(Prop))
+				{
+					Prop->ClearValue(ValuePtr);
+					return true;
+				}
 				if (Value.Kind != EQuestDataValueKind::Reference || !CastField<FSoftObjectProperty>(Prop)) return false;
 				Prop->ClearValue(ValuePtr);
 				return true;
@@ -132,7 +169,10 @@ bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataVal
 			}
 			// ImportText_Direct returns null when it could not parse the string against this property - the one decline
 			// on this path that was previously indistinguishable from a successful write.
-			return Prop->ImportText_Direct(*Value.StringForm, ValuePtr, /*OwnerObject*/ nullptr, PPF_None) != nullptr;
+			const TCHAR* End = Prop->ImportText_Direct(*Value.StringForm, ValuePtr, nullptr, PPF_None);
+			if (!End) return false;
+			while (FChar::IsWhitespace(*End)) ++End;
+			return *End == 0;
 		}
 	}
 }
@@ -143,7 +183,7 @@ bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataVal
  * a clean write would be reporting a value it does not hold. Over-reporting failure is the safe direction for a
  * signal whose entire job is to stop silent partial success.
  */
-static bool RestoreArrayCell(const FProperty* Prop, void* ValuePtr, const FQuestDataValue& Value)
+static bool RestoreArrayCell(const FProperty* Prop, void* ValuePtr, const FQuestDataValue& Value, FString* Error)
 {
 	// A structured provider (JSON) delivers an FGameplayTagContainer as a Kind=Array of tag-string elements. The
 	// destination property's type decides: a container gets the elements requested as tags + assigned directly (the
@@ -153,10 +193,17 @@ static bool RestoreArrayCell(const FProperty* Prop, void* ValuePtr, const FQuest
 		if (StructProp->Struct == TBaseStructure<FGameplayTagContainer>::Get())
 		{
 			FGameplayTagContainer Container;
-			for (const FQuestDataValue& Elem : Value.Elements)
+			for (int32 Index = 0; Index < Value.Elements.Num(); ++Index)
 			{
-				const FGameplayTag Tag = FGameplayTag::RequestGameplayTag(FName(*Elem.StringForm), false);
-				if (Tag.IsValid()) Container.AddTag(Tag);
+				const auto& Elem = Value.Elements[Index];
+				const FGameplayTag Tag = Elem.Kind == EQuestDataValueKind::Tag ? Elem.Tag :
+					Elem.Kind == EQuestDataValueKind::String ? FGameplayTag::RequestGameplayTag(FName(*Elem.StringForm), false) : FGameplayTag();
+				if (!Tag.IsValid())
+				{
+					if (Error) *Error = FString::Printf(TEXT("invalid gameplay tag at [%d]"), Index);
+					return false;
+				}
+				Container.AddTag(Tag);
 			}
 			*static_cast<FGameplayTagContainer*>(ValuePtr) = Container;
 			return true;

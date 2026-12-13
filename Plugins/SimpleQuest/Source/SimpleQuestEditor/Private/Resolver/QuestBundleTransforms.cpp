@@ -492,6 +492,24 @@ void QuestBundle_ApplyReverseMapping(FQuestDataBundle& Bundle, const UQuestImpor
 			// C. Wiring this row declares, written as their column(s). MUST run before D — WireCellsByRow is keyed by the
 			//     exported GUID, and D is about to replace Row.Key with the studio's key. A single target is written bare;
 			//     several use the same paren list the import parses, so the value round-trips through ParseQuestKeyList.
+			// A missing edge clears a column only when this node actually owns the output.
+			// Use the same named/default-pin selection as the populated-edge path above.
+			if (const auto* Node = NodeByGuid.FindRef(Row.Key))
+			{
+				for (const auto& Binding : Mapping.WireBindings)
+				{
+					if (Binding.SourceColumn.IsNone()) continue;
+					const auto Role = QuestEdgeVerbs::Parse(Binding.EdgeVerb.ToString());
+					for (const UEdGraphPin* Pin : Node->Pins)
+					{
+						if (!Pin || Pin->Direction != EGPD_Output || Pin->bOrphanedPin || Pin->PinType.PinCategory != Role.SourceCategory) continue;
+						const FString Selector = FString::Printf(TEXT("%s(%s)"), *Binding.EdgeVerb.ToString(), *Pin->PinName.ToString());
+						if (FindClaimingWireBinding({Row.Key, Selector, {}}, Mapping, NodeByGuid) != &Binding) continue;
+						Row.Cells.Add(Binding.SourceColumn.ToString(), FQuestDataValue::MakeString({}));
+						break;
+					}
+				}
+			}
 			if (const TMap<FString, TArray<FString>>* Cols = WireCellsByRow.Find(Row.Key))
 			{
 				for (const TPair<FString, TArray<FString>>& ColPair : *Cols)

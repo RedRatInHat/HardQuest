@@ -65,6 +65,7 @@
 #include "Resolver/QuestRowRestore.h"
 #include "Resolver/TsvQuestDataFormat.h"
 #include "Resolver/JsonQuestDataFormat.h"
+#include "Quests/QuestStep.h"
 #include "Rewards/XPReward.h"
 #include "ScopedTransaction.h"
 #include "Subsystems/AssetEditorSubsystem.h"
@@ -4538,8 +4539,8 @@ struct FRowWrite
 };
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRowReview, "SimpleQuest.Resolver.RowApplyReviewedValues", TestFlags)
-bool FQuestRowReview::RunTest(const FString&)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRowReviewTest, "SimpleQuest.Resolver.RowApplyReviewedValues", TestFlags)
+bool FQuestRowReviewTest::RunTest(const FString&)
 {
 	enum class EEdit { Same, Target, Source, Case, Other };
 	for (auto Edit : {EEdit::Same,EEdit::Target,EEdit::Source,EEdit::Case,EEdit::Other})
@@ -4564,7 +4565,7 @@ bool FQuestRowReview::RunTest(const FString&)
 		const auto Apply = [&]
 		{
 			const auto Current = Preview();
-			if (!QuestImport_MatchesPreview(Reviewed,Current)) { Reviewed = Current; return false; }
+			if (!QuestExport_ConfirmReview(Reviewed, Current)) return false;
 			FScopedTransaction Tx(INVTEXT("Apply reviewed data"));
 			FQuestApplyResult Result;
 			ApplyQuestRowPlan(*Rows.Table,Current,Result);
@@ -4600,8 +4601,7 @@ bool FQuestRemovedWire::RunTest(const FString&)
 		AddKind(*Rows.Mapping,UQuestlineNode_Step::StaticClass(),{TEXT("step")});
 		auto& Wire = Rows.Mapping->WireBindings.AddDefaulted_GetRef();
 		Wire.SourceColumn = TEXT("label");
-		Wire.EdgeVerb = TEXT("outcome");
-		Wire.Qualifier = TEXT("SimpleQuest.Outcome.Solved");
+		Wire.EdgeVerb = TEXT("activates");
 		const FString Initial = Last ? TEXT("dest") : TEXT("(dest,other)");
 		auto* Target = Rows.Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"),TEXT("Wire"));
 		Target->label = Initial;
@@ -4614,18 +4614,39 @@ bool FQuestRemovedWire::RunTest(const FString&)
 		Endpoint.Kind = EQuestEndpointKind::DataTable;
 		Endpoint.Table = TSoftObjectPtr<UDataTable>(Rows.Table.Get());
 		TArray<FString> Warnings;
-		const auto Read = [&](FQuestDataBundle& Bundle)
+		const auto Import = [&](TMap<FString, UEdGraphNode*>& ByKey)
 		{
+			FQuestDataBundle Input;
 			FString Error;
-			if (!ReadEndpointBundle(Endpoint,Bundle,Error) || !QuestBundle_ApplyMapping(Bundle,*Rows.Mapping,Warnings)) return false;
-			QuestBundle_ApplyWireBindings(Bundle,*Rows.Mapping,Warnings);
-			return true;
+			TMap<FString, const FQuestDataRow*> Nodes;
+			TSet<FString> Keys, Consumed;
+			if (!QuestImport_ReadAndValidate(Endpoint, Rows.Mapping, Input, Nodes, Keys, Warnings, Error))
+			{
+				AddError(Error);
+				return static_cast<UQuestlineGraph*>(nullptr);
+			}
+			auto* Graph = MakeTestQuestlineGraph();
+			ClearQuestGraphDefaults(Graph->QuestlineEdGraph);
+			ImportQuestGraphLevel(Graph->QuestlineEdGraph, TEXT("root"), Input, Nodes, ByKey, Consumed, Warnings);
+			if (!WireQuestEdges(Input, ByKey, Consumed, Warnings, Error)) AddError(Error);
+			return Graph;
 		};
-		FQuestDataBundle Bundle;
-		if (!Read(Bundle) || !TestEqual(TEXT("Read actual wires"),Bundle.Edges.Num(),Last ? 1 : 2)) return false;
-		Bundle.Edges.RemoveAll([](const auto& Edge){return Edge.To == TEXT("dest");});
-		QuestBundle_ApplyReverseMapping(Bundle,*Rows.Mapping,{}, {},Warnings);
-		PlanQuestRowsIntoTable(Bundle,*Rows.Table,*Rows.Mapping,Rows.Plan);
+		TMap<FString, UEdGraphNode*> ByKey;
+		auto* Graph = Import(ByKey);
+		auto* Step = ByKey.FindRef(TEXT("kill_boss"));
+		auto* Dest = ByKey.FindRef(TEXT("dest"));
+		if (!Graph || !Step || !Dest) return false;
+		auto* Output = Step->FindPinChecked(TEXT("Any Outcome"));
+		if (!TestEqual(TEXT("Imported real pins"), Output->LinkedTo.Num(), Last ? 1 : 2)) return false;
+		Output->BreakLinkTo(Dest->FindPinChecked(TEXT("Activate")));
+
+		FQuestExportRequest Request;
+		Request.Graph = Graph;
+		Request.Endpoint = Endpoint;
+		Request.Mapping = Rows.Mapping;
+		FQuestExportOutcome Out;
+		if (!QuestExport_Run(Request, Out) || !Out.bPlanned) { AddError(Out.Error); return false; }
+		Rows.Plan = MoveTemp(Out.RowPlan);
 		{
 			FScopedTransaction Transaction(INVTEXT("Remove outgoing wire"));
 			ApplyQuestRowPlan(*Rows.Table,Rows.Plan,Rows.Result);
@@ -4635,12 +4656,17 @@ bool FQuestRemovedWire::RunTest(const FString&)
 		TestTrue(TEXT("Exactly one target removed"), Rows.Find()->label == Expected && Rows.Find()->amount == 7 && Rows.Find(TEXT("other"))->amount == 9);
 		TestTrue(TEXT("Undo restores original wire"),GEditor->UndoTransaction() && Rows.Find()->label == Initial);
 		TestTrue(TEXT("Redo confirms removal"),GEditor->RedoTransaction() && Rows.Find()->label == Expected);
-		FQuestDataBundle ReadBack;
-		if (!Read(ReadBack)) return false;
-		TestEqual(TEXT("Deleted edge stays absent"),ReadBack.Edges.Num(),Last ? 0 : 1);
-		FQuestInPlacePlan Repeated;
-		PlanQuestRowsIntoTable(Bundle,*Rows.Table,*Rows.Mapping,Repeated);
-		TestEqual(TEXT("Repeated export is empty"),Repeated.ChangedNodeCount(),0);
+		TMap<FString, UEdGraphNode*> Reloaded;
+		if (!Import(Reloaded)) return false;
+		auto* Restored = Reloaded.FindRef(TEXT("kill_boss"));
+		if (!TestNotNull(TEXT("Reimported owner"), Restored)) return false;
+		const auto& Links = Restored->FindPinChecked(TEXT("Any Outcome"))->LinkedTo;
+		TestEqual(TEXT("Deleted edge stays absent"), Links.Num(), Last ? 0 : 1);
+		if (!Last && Links.Num() == 1)
+			TestTrue(TEXT("Other edge still executes"), Links[0]->GetOwningNode() == Reloaded.FindRef(TEXT("other")));
+		FQuestExportOutcome Repeated;
+		if (!QuestExport_Run(Request, Repeated) || !Repeated.bPlanned) { AddError(Repeated.Error); return false; }
+		TestEqual(TEXT("Repeated export is empty"), Repeated.RowPlan.ChangedNodeCount(), 0);
 	}
 	return !HasAnyErrors();
 }
@@ -5380,6 +5406,23 @@ bool FQuestTypedSource::RunTest(const FString&)
 	Verify(TEXT("ReferencedTags"),TEXT("[\"SimpleQuest.Outcome.Solved\",\"Unknown.Missing.Tag\"]"),false,false);
 	Verify(TEXT("ReferencedTags"),TEXT("[true]"),false,false);
 	Verify(TEXT("ReferencedTags"),TEXT("[]"),false,true);
+	{
+		const FString ID = TEXT("ChildAmount_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+		QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + ID));
+		Fixture.Graph->SetQuestlineID(ID);
+		FQuestDataBundle Data;
+		auto& Content = Data.TablesByType.Add(TEXT("content"));
+		AddRow(Content,TEXT("reward"),{{TEXT("class"),TEXT("QuestlineNode_Reward")},{TEXT("NodeLabel"),TEXT("Valid")}});
+		const TMap<FString,const FQuestDataRow*> Nodes{{TEXT("reward"),&Content.Rows[0]}};
+		auto& Children = Data.TablesByType.Add(TEXT("xp_reward"));
+		AddRow(Children,TEXT("reward/Rewards[0]"),{{TEXT("class"),TEXT("XPReward")},{TEXT("Amount"),TEXT("82steps")}});
+		const int32 Count = Fixture.Graph->QuestlineEdGraph->Nodes.Num();
+		FQuestImportOutcome Out;
+		PlanQuestInPlace(*Fixture.Graph, Data, Nodes, {}, Out.Plan);
+		QuestImport_ApplyInPlace(*Fixture.Graph, Data, Nodes, Out);
+		TestTrue(TEXT("Invalid child amount prevents parent creation"), !Out.bApplied && Fixture.Graph->QuestlineEdGraph->Nodes.Num() == Count &&
+			Out.Plan.Refusals.ContainsByPredicate([](const FString& Why){return Why.Contains(TEXT("reward/Rewards[0]")) && Why.Contains(TEXT("Amount"));}));
+	}
 	for (bool Complete : {false,true})
 	{
 		FQuestDataBundle Data;
@@ -5393,7 +5436,7 @@ bool FQuestTypedSource::RunTest(const FString&)
 		{
 			TArray<FString> Skipped;
 			ApplyQuestChangesToObject(Node, Row.Key, Entry.Changes, Skipped);
-			TestTrue(TEXT("Localized identity retained"), Node->NodeLabel.IdenticalTo(FText::ChangeKey(TEXT("Demo"), TEXT("Id"), FText::FromString(TEXT("A")))));
+			TestTrue(TEXT("Localized identity retained"), Node->NodeLabel.ToString() == TEXT("A") && FTextInspector::GetNamespace(Node->NodeLabel).Get(FString()) == TEXT("Demo") && FTextInspector::GetKey(Node->NodeLabel).Get(FString()) == TEXT("Id"));
 		}
 		else TestTrue(TEXT("Text requires source"), !Plan.Refusals.IsEmpty() && Entry.Changes.IsEmpty());
 	}
@@ -5408,6 +5451,8 @@ bool FQuestResetReference::RunTest(const FString&)
 	Fixture.Graph->QuestlineEdGraph->GetNodesOfClass(Nodes);
 	if (Nodes.IsEmpty()) return false;
 	auto* Step = Nodes[0];
+	Fixture.Graph->SetQuestlineID(TEXT("Config_") + FGuid::NewGuid().ToString(EGuidFormats::Digits));
+	Step->QuestGuid = FGuid::NewGuid();
 	Step->SetFlags(RF_Transactional);
 	const auto* Property = FindFProperty<FSoftObjectProperty>(Step->GetClass(), TEXT("ConfigAsset"));
 	if (!Property) return false;
@@ -5456,6 +5501,16 @@ bool FQuestResetReference::RunTest(const FString&)
 		FQuestNodePlanEntry Again;
 		DiffQuestObjectAgainstRow(Step,Source,{},Again,Plan,Rule);
 		TestTrue(TEXT("Expected reference and no second edit"), Slot->ToSoftObjectPath()==Expected && Again.Changes.IsEmpty());
+		if (!Blank && Policy == EQuestAbsentFieldPolicy::Preserve)
+		{
+			FQuestlineGraphCompiler Compiler;
+			if (!TestTrue(TEXT("Reference edit compiles"),Compiler.Compile(Fixture.Graph))) return false;
+			bool Published = false;
+			for (const auto& Pair : Fixture.Graph->GetCompiledNodes())
+				if (auto* Compiled = Cast<UQuestStep>(Pair.Value.Get()); Compiled && Compiled->GetQuestGuid() == Step->QuestGuid)
+					Published = Compiled->GetConfigAsset().ToSoftObjectPath() == Expected;
+			TestTrue(TEXT("Compiled step has the reviewed reference"),Published);
+		}
 		TestTrue(TEXT("Undo external reference"), GEditor->UndoTransaction() && Slot->ToSoftObjectPath()==Before);
 		TestTrue(TEXT("Redo external reference"), GEditor->RedoTransaction() && Slot->ToSoftObjectPath()==Expected);
 		GEditor->UndoTransaction();

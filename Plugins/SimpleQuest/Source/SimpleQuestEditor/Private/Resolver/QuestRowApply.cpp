@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestRowApply.h"
+#include "Resolver/QuestRowPlanner.h"
 
 #include "DataTableEditorUtils.h"
 #include "Engine/DataTable.h"
@@ -22,6 +23,12 @@ void ApplyQuestRowPlan(UDataTable& Destination, const FQuestInPlacePlan& Plan, F
 
 	// Decode the whole batch before opening a transaction on the asset. A failed conversion
 	// or a changed destination cannot leave earlier rows or partially built arrays behind.
+	if (!QuestRowTargetUnchanged(Destination, Plan))
+	{
+		OutResult.bRefused = true;
+		OutResult.Skipped.Add(TEXT("Reviewed row inputs changed. Please review the new plan."));
+		return;
+	}
 	struct FWrite
 	{
 		FName Name;

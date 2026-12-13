@@ -62,6 +62,8 @@ struct FQuestPreparedImport
 bool QuestImport_PrepareInPlace(UQuestlineGraph& Target, const FQuestImportRequest& Request,
 	FQuestPreparedImport& Prepared, FQuestImportOutcome& Out);
 bool QuestImport_MatchesPreview(const FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current);
+/** Replace a stale export preview and require a fresh confirmation before writing. */
+bool QuestExport_ConfirmReview(FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current);
 void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& Bundle,
 	const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestImportOutcome& Out);
 
