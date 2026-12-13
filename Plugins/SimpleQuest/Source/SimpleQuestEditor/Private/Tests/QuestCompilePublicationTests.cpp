@@ -3,6 +3,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Resolver/QuestGraphStaging.h"
 #include "Misc/EngineVersionComparison.h"
 #include "UObject/UObjectHash.h"
 #include "Debug/QuestPIEDebugChannel.h"
@@ -72,6 +73,7 @@
 #include "Subsystems/SignalSubsystem.h"
 #include "Events/QuestTriggerDeactivatedEvent.h"
 #include "Components/SimpleCoreObserverComponent.h"
+#include "Resolver/QuestImportOperations.h"
 #include "Events/QuestTriggerFiredEvent.h"
 #include "Events/QuestTriggerResponseEvent.h"
 #include "Events/QuestProgressRefusedEvent.h"
@@ -2221,6 +2223,28 @@ bool FQuestLegacyRewardEdits::RunTest(const FString& Format)
 	ISimpleQuestDataFormat& Provider = Format == TEXT("JSON") ? static_cast<ISimpleQuestDataFormat&>(Json) : Tsv;
 	FQuestDataBundle Legacy;
 	if (!Provider.ReadBundle(Files, Legacy)) return false;
+	// HQ-PLAN. Reject invalid values in an owned child before publishing a fresh asset.
+	{
+		auto Invalid = Legacy;
+		bool Changed = false;
+		for (auto& Pair : Invalid.TablesByType)
+			for (auto& Row : Pair.Value.Rows)
+				if (auto* Cell = Row.Cells.Find(TEXT("Amount")))
+				{
+					*Cell = FQuestDataValue::MakeEmpty();
+					Cell->Kind = EQuestDataValueKind::Bool;
+					Cell->bBool = true;
+					Changed = true;
+				}
+		TMap<FString, const FQuestDataRow*> Nodes;
+		TSet<FString> Keys;
+		FString Failure;
+		FQuestCreateOutcome Created;
+		if (!TestTrue(TEXT("Reward amount present"), Changed)) return false;
+		const bool Accepted = QuestImport_ValidateBundle(nullptr, Invalid, Nodes, Keys, Warnings, Failure)
+			&& QuestImport_CreateFromBundle(Invalid, Nodes, TEXT("/Temp"), UniqueName(), Created, Warnings, Failure, Fixture.Graph);
+		TestTrue(TEXT("A bad nested amount refuses the whole import"), !Accepted && Failure.Contains(TEXT("Amount")));
+	}
 	const FString SelfKey = Legacy.TablesByType.FindChecked(TEXT("questline_graph")).Rows[0].Key;
 	Legacy.TablesByType.Remove(TEXT("quest_reward_set"));
 	FString OriginalRewardKey, EntryKey, FlatKey;
@@ -2257,7 +2281,10 @@ bool FQuestLegacyRewardEdits::RunTest(const FString& Format)
 		FQuestInPlacePlan Reviewed, Applied;
 		if (!Provider.WriteBundle(Legacy, Files) || !Module.PlanInPlaceImport(Files, Format, Fixture.Graph, nullptr, false, Reviewed, Error)) return false;
 		const FScopedTransaction Transaction(INVTEXT("Apply legacy position-keyed quest rewards"));
-		return Module.ApplyInPlaceImport(Files, Format, Fixture.Graph, nullptr, false, false, Reviewed, Applied, Error) && Applied.Refusals.IsEmpty();
+		const bool AppliedCleanly = Module.ApplyInPlaceImport(Files, Format, Fixture.Graph, nullptr, false, false, Reviewed, Applied, Error)
+			&& Applied.Refusals.IsEmpty();
+		if (!AppliedCleanly) AddError(Error + FString::Join(Applied.Refusals, TEXT(" | ")));
+		return AppliedCleanly;
 	};
 	const auto Pays = [&](const TCHAR* Message, int32 Expected)
 	{
@@ -3242,6 +3269,50 @@ bool FQuestTriggerSessionTest::RunTest(const FString& Scenario)
 	return TestEqual(TEXT("The callback actually replaced the session"), bReset, !bControl)
 		&& TestEqual(TEXT("Only the original session may receive follow-up feedback"), Observer->TriggerFeedback, bControl ? 1 : 0)
 		&& TestEqual(TEXT("Only the original session may receive deactivation"), Deactivations->TriggerFeedback, bControl ? 1 : 0);
+}
+
+// HQ-TX. A temporary copy of A must never repair an authored B -> C edge.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestLinkedVerification, "SimpleQuest.Resolver.Verification.Transitive", QuestCompilePublicationTests::Flags)
+bool FQuestLinkedVerification::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture A(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture B(*(TEXT("/Temp/") + UniqueName()));
+	QuestTestFixtures::FCompileFixture C(*(TEXT("/Temp/") + UniqueName()));
+	for (auto* Source : {&A, &B, &C}) Source->Graph->SetQuestlineID(UniqueName());
+	auto Link = [](UQuestlineGraph& Owner, UQuestlineGraph& Child)
+	{
+		auto* Placement = AddNode<UQuestlineNode_LinkedQuestline>(*Owner.QuestlineEdGraph);
+		Placement->NodeLabel = INVTEXT("Placement");
+		Placement->LinkedGraph = &Child;
+		Placement->RebuildOutcomePinsFromLinkedGraph();
+		return Wire(EntryOf(*Owner.QuestlineEdGraph), TEXT("Entered"), Placement, TEXT("Activate")) ? Placement : nullptr;
+	};
+	auto* Exit = AddNode<UQuestlineNode_Exit>(*C.Graph->QuestlineEdGraph);
+	Exit->OutcomeTag = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	if (!Wire(StartFirst(*C.Graph), TEXT("Any Outcome"), Exit, TEXT("Outcome"))) return false;
+	auto* BC = Link(*B.Graph, *C.Graph);
+	if (!BC || !Link(*A.Graph, *B.Graph)) return false;
+	// Warm the real chain before removing a pin. Verification must reuse the registered
+	// tags, without publishing tags for the transient copy or repairing the source.
+	FQuestlineGraphCompiler Published;
+	for (auto* Source : {&C, &B, &A})
+	{
+		AssignMissingPlacementIds(*Source->Graph);
+		if (!Published.Compile(Source->Graph)) return false;
+	}
+	// Simulate an older view of C. No wires are attached to this output.
+	auto* Pin = BC->FindPin(Exit->OutcomeTag.GetTagName(), EGPD_Output);
+	if (!TestNotNull(TEXT("Fixture exposes the exit"), Pin)) return false;
+	const auto Output = Pin->PinName;
+	BC->RemovePin(Pin);
+	const auto Before = BC->Pins;
+	const bool WasDirty = B.Package->IsDirty();
+	auto* Copy = QuestGraphStaging::Copy(*A.Graph);
+	if (!TestNotNull(TEXT("Staged authoring graph"), Copy)) return false;
+	FQuestlineGraphCompiler Compiler;
+	TestTrue(TEXT("Can inspect the temporary graph"), Compiler.CompileForVerification(*Copy, *A.Graph));
+	return TestTrue(TEXT("Verification leaves nested source pins untouched"), BC->Pins == Before && !BC->FindPin(Output, EGPD_Output) && B.Package->IsDirty() == WasDirty);
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestTriggerPlacementTest, "SimpleQuest.Runtime.Trigger.PlacementIdentity",

@@ -67,7 +67,12 @@ Add `--format=<name>` to select a registered format - otherwise the project's **
 
 RoundTrip logs its evidence directory. Each invocation has its own source and copy under `Verification`. Compare both author data and the compiled model for that run. A failed stage invalidates the comparison.
 
-Folder exports only replace files listed by the same source and format. A pending publication is recovered before a reader or writer can use the folder. If recovery cannot verify every backup, keep the journal and its companion folder together. The diagnostic reports their location.
+Folder exports only replace files listed by the same source and format. After an interrupted export a reader checks both staged images and reads the previous committed files without changing disk state. Only a writer can roll back the pending publication. A missing backup or a live file that matches neither image blocks recovery before any file is restored. Keep the journal and its companion folder together. Preserve any manual edits separately and resolve the reported conflict before retrying.
+
+The review fingerprint includes case-sensitive file names and contents. A case-only edit requires a fresh preview. Import checks values against reflected types, including nested object and struct rows. A missing cell uses the mapping policy. An explicit null soft reference clears the value. Data table creation starts with struct defaults and updates start with the existing row. Both use the typed changes in the reviewed plan. All affected rows are prepared before the table is modified.
+
+An in-place graph preview includes the root, its owned rewards and the editable graph. The preview must satisfy the requested edits when planned again. Verification treats external linked assets as read-only.
+
 
 ## Gating it in CI
 

@@ -92,7 +92,7 @@ static UObject* BuildChildObject(UObject* Owner, const FObjectProperty& Property
 // Resolve a script struct named by a bundle cell. Short names, same as classes - see ResolveQuestBundleClass for why
 // the format carries them and what that costs. Kept separate from the class resolver rather than unified: a row naming
 // a type that exists as BOTH would otherwise resolve to whichever lookup ran first.
-static UScriptStruct* ResolveQuestBundleStruct(const FString& StructName)
+UScriptStruct* ResolveQuestBundleStruct(const FString& StructName)
 {
 	if (StructName.IsEmpty()) return nullptr;
 	return FindFirstObject<UScriptStruct>(*StructName, EFindFirstObjectOptions::NativeFirst);

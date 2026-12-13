@@ -5,6 +5,7 @@
 // comparators against artifacts already on disk. All three are read-only with respect to the questlines they judge -
 // RoundTrip writes a reconstructed copy, but only ever under the destination package the caller names.
 
+#include "Resolver/QuestGraphStaging.h"
 #include "CoreMinimal.h"
 #include "ISimpleQuestEditorModule.h"
 #include "Resolver/QuestImportOperations.h"
@@ -70,15 +71,9 @@ namespace
 		const FString AssetPath = Args[0];
 		const TUniquePtr<ISimpleQuestDataFormat> Format = MakeQuestDataFormat(Args, TEXT("RoundTrip"));
 	if (!Format) return;
-	const auto* Author = LoadObject<UQuestlineGraph>(nullptr, *AssetPath);
+	auto* Author = LoadObject<UQuestlineGraph>(nullptr, *AssetPath);
 	if (!Author) { UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip: asset not found %s"), *AssetPath); return; }
-	UPackage* Stage = CreatePackage(*(TEXT("/Temp/QuestSource_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
-	Stage->SetFlags(RF_Transient);
-	// Preserve identity and the list of owned compiled subobjects, exactly as for an instance.
-	// Normal content duplication forgets this list to create a new author, leaving old names occupied.
-	auto* Src = Cast<UQuestlineGraph>(StaticDuplicateObject(Author, Stage, Author->GetFName(),
-		RF_AllFlags & ~(RF_Public | RF_Standalone), nullptr, EDuplicateMode::PIE));
-	if (Src) Src->ClearFlags(RF_Public | RF_Standalone);
+	auto* Src = QuestGraphStaging::Copy(*Author);
 	if (!Src || !ISimpleQuestEditorModule::Get().CreateCompiler()->CompileForVerification(*Src, *Author))
 	{
 		UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip: cannot compile '%s'."), *AssetPath);

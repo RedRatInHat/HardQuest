@@ -4528,11 +4528,8 @@ bool FQuestResolver_RowApplyWritesOnlyWhatThePlanNames::RunTest(const FString& P
 	FQuestInPlacePlan Plan;
 	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
 
-	TMap<FString, const FQuestDataRow*> RowsByKey;
-	for (const FQuestDataRow& R : Bundle.TablesByType[TEXT("content")].Rows) { RowsByKey.Add(R.Key, &R); }
-
 	FQuestApplyResult Result;
-	ApplyQuestRowPlan(*Table, Plan, RowsByKey, Result);
+	ApplyQuestRowPlan(*Table, Plan, Result);
 
 	TestFalse(TEXT("A clean plan is not refused"), Result.bRefused);
 	TestEqual(TEXT("One row was created"), Result.EntitiesCreated, 1);
@@ -4589,14 +4586,11 @@ bool FQuestResolver_RowApplyUndoRestoresTheTable::RunTest(const FString& Paramet
 	FQuestInPlacePlan Plan;
 	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
 
-	TMap<FString, const FQuestDataRow*> RowsByKey;
-	for (const FQuestDataRow& R : Bundle.TablesByType[TEXT("content")].Rows) { RowsByKey.Add(R.Key, &R); }
-
 	{
 		// The CALLER owns the transaction - the applier deliberately opens none, so this mirrors what the toolkit does.
 		FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestTests", "RowApplyUndo", "Write rows"));
 		FQuestApplyResult Result;
-		ApplyQuestRowPlan(*Table, Plan, RowsByKey, Result);
+		ApplyQuestRowPlan(*Table, Plan, Result);
 		TestTrue(TEXT("The apply wrote something"), Result.ChangedAnything());
 	}
 
@@ -4649,11 +4643,8 @@ bool FQuestResolver_RowApplyRefusesWholesale::RunTest(const FString& Parameters)
 	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
 	TestFalse(TEXT("The planner did refuse"), Plan.Refusals.IsEmpty());
 
-	TMap<FString, const FQuestDataRow*> RowsByKey;
-	for (const FQuestDataRow& R : Bundle.TablesByType[TEXT("content")].Rows) { RowsByKey.Add(R.Key, &R); }
-
 	FQuestApplyResult Result;
-	ApplyQuestRowPlan(*Table, Plan, RowsByKey, Result);
+	ApplyQuestRowPlan(*Table, Plan, Result);
 
 	TestTrue(TEXT("The apply refuses"), Result.bRefused);
 	TestFalse(TEXT("...having written nothing"), Result.ChangedAnything());
@@ -4757,11 +4748,8 @@ bool FQuestResolver_ColumnsResolveByAuthoredNameOnBlueprintStructs::RunTest(cons
 	}
 
 	// And the applier resolves the same way - it had the identical bug in both of its loops.
-	TMap<FString, const FQuestDataRow*> RowsByKey;
-	for (const FQuestDataRow& R : Bundle.TablesByType[TEXT("content")].Rows) { RowsByKey.Add(R.Key, &R); }
-
 	FQuestApplyResult Result;
-	ApplyQuestRowPlan(*Table, Plan, RowsByKey, Result);
+	ApplyQuestRowPlan(*Table, Plan, Result);
 	TestEqual(TEXT("The write lands"), Result.PropertiesWritten, 1);
 
 	if (uint8* const* Written = Table->GetRowMap().Find(TEXT("r_one")))
@@ -5277,6 +5265,47 @@ bool FQuestResolver_EnumeratedColumnsUseAuthoredNames::RunTest(const FString& Pa
 }
 
 
+// HQ-PLAN. Applying a typed reset must satisfy the same comparison that planned it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResetReference, "SimpleQuest.Resolver.Plan.ResetReference", TestFlags)
+bool FQuestResetReference::RunTest(const FString&)
+{
+	QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/ResetReference_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+	TArray<UQuestlineNode_Step*> Nodes;
+	Fixture.Graph->QuestlineEdGraph->GetNodesOfClass(Nodes);
+	if (Nodes.IsEmpty()) return false;
+	auto* Step = Nodes[0];
+	Step->SetFlags(RF_Transactional);
+	const auto* Property = FindFProperty<FSoftObjectProperty>(Step->GetClass(), TEXT("ConfigAsset"));
+	if (!Property) return false;
+	auto* Slot = Property->ContainerPtrToValuePtr<FSoftObjectPtr>(Step);
+	*Slot = FSoftObjectPath(TEXT("/Game/Sample.Sample"));
+	FQuestDataRow Row;
+	Row.Key = TEXT("Step");
+	Row.Cells.Add(TEXT("ConfigAsset"), FQuestDataValue::MakeEmpty());
+	FQuestAbsentPolicyResolver Policies;
+	Policies.Default = EQuestAbsentFieldPolicy::Reset;
+	auto Diff = [&]
+	{
+		FQuestNodePlanEntry Entry;
+		FQuestInPlacePlan Plan;
+		DiffQuestObjectAgainstRow(Step, Row, {}, Entry, Plan, Policies);
+		TestTrue(TEXT("Reset is permitted"), Plan.Refusals.IsEmpty());
+		return Entry.Changes;
+	};
+	const auto Changes = Diff();
+	if (!TestEqual(TEXT("One reset requested"), Changes.Num(), 1)) return false;
+	const auto Previous = Slot->ToSoftObjectPath();
+	{
+		FScopedTransaction Transaction(INVTEXT("Reset staged config reference"));
+		TArray<FString> Skipped;
+		if (!TestTrue(TEXT("The planned clear can be applied"),
+			ApplyQuestChangesToObject(Step, Row.Key, Changes, Skipped) == 1 && Skipped.IsEmpty())) return false;
+	}
+	if (!TestTrue(TEXT("Reference cleared and repeated plan empty"), Slot->IsNull() && Diff().IsEmpty())) return false;
+	return TestTrue(TEXT("Undo restores the original reference"), GEditor->UndoTransaction() && Slot->ToSoftObjectPath() == Previous)
+		&& TestTrue(TEXT("Redo restores the cleared value"), GEditor->RedoTransaction() && Slot->IsNull() && Diff().IsEmpty());
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestTypedPreviewContract, "SimpleQuest.Resolver.Plan.InvalidCell",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FQuestTypedPreviewContract::RunTest(const FString&)
@@ -5296,6 +5325,26 @@ bool FQuestTypedPreviewContract::RunTest(const FString&)
 	{
 		return Why.Contains(TEXT("ExampleRow")) && Why.Contains(TEXT("QuestlineID"));
 	}));
+	// HQ-PLAN. Compare a creation and an update against the same schema.
+	UDataTable* Table = NewObject<UDataTable>();
+	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	FQuestDataBundle Bundle;
+	auto& DataRow = Bundle.TablesByType.Add(TEXT("content")).Rows.AddDefaulted_GetRef();
+	DataRow.Key = TEXT("ExampleRow");
+	DataRow.Cells.Add(TEXT("amount")).Kind = EQuestDataValueKind::Bool;
+	auto* Mapping = MakeMapping();
+	for (bool Existing : {false, true})
+	{
+		if (Existing) Table->AddRow(TEXT("ExampleRow"), FQuestResolverTestRow{});
+		FQuestInPlacePlan Rows;
+		PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Rows);
+		TestTrue(Existing ? TEXT("Reject incompatible update") : TEXT("Reject incompatible creation"),
+			Rows.Refusals.ContainsByPredicate([](const FString& Reason) { return Reason.Contains(TEXT("amount")); }));
+		FQuestApplyResult Applied;
+		ApplyQuestRowPlan(*Table, Rows, Applied);
+		TestTrue(TEXT("No partial row is published"), Applied.bRefused && !Applied.ChangedAnything()
+			&& Table->GetRowMap().Num() == (Existing ? 1 : 0));
+	}
 	TestTrue(TEXT("No property changes proposed"), Entry.Changes.IsEmpty());
 	return !HasAnyErrors();
 }

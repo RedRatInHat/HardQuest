@@ -599,6 +599,7 @@ bool FQuestlineGraphCompiler::CompileForVerification(UQuestlineGraph& Copy, cons
 {
 	if (!Copy.GetOutermost()->HasAnyFlags(RF_Transient) || &Copy == &Author ||
 		Copy.GetEffectiveID() != Author.GetEffectiveID()) return false;
+	TGuardValue<ITransaction*> SuppressTransactions(GUndo, nullptr);
 	TGuardValue<const UQuestlineGraph*> ScopedCopy(VerificationCopy, &Copy);
 	TGuardValue<const UQuestlineGraph*> ScopedAuthor(VerificationAuthor, &Author);
 	return Compile(&Copy);
@@ -1556,7 +1557,9 @@ void FQuestlineGraphCompiler::CompileNodeRegistration(
 				// Refresh outcome pins before reading them - the linked graph's Exit tags may have changed since this node
 				// was last edited or loaded, without triggering PostLoad/PostEditChangeProperty on the parent. Runs once
 				// per compile, per placement, which is cheap.
-				LinkedNode->RebuildOutcomePinsFromLinkedGraph();
+				// HQ-TX. Verification owns only its transient copy. Nested linked assets are read-only.
+				if (!VerificationCopy || LinkedNode->GetTypedOuter<UQuestlineGraph>() == VerificationCopy)
+					LinkedNode->RebuildOutcomePinsFromLinkedGraph();
 
 				const FString LinkedPath = LinkedGraph->GetPathName();
 				if (VisitedAssetPaths.Contains(LinkedPath))

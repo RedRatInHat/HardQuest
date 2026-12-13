@@ -264,6 +264,7 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	// Validate with the same typed conversion as an in-place preview before creating a package.
 	FQuestInPlacePlan Validation;
 	FQuestNodePlanEntry Scratch;
+	ValidateQuestChildRows(Bundle, NodeRowsByKey, Validation);
 	DiffQuestObjectAgainstRow(GetDefault<UQuestlineGraph>(), SelfRow, FString(), Scratch, Validation);
 	for (const auto& Pair : NodeRowsByKey)
 	{

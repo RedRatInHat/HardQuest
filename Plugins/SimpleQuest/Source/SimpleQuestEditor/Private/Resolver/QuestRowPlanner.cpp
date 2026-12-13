@@ -4,6 +4,7 @@
 #include "Resolver/QuestRowPlanner.h"
 
 #include "SimpleQuestLog.h"
+#include "UObject/StructOnScope.h"
 #include "Engine/DataTable.h"
 #include "Resolver/QuestBundleDiff.h"
 #include "Resolver/QuestMappingSource.h"
@@ -139,20 +140,15 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 				continue;
 			}
 
-			// A row this graph claims that the table does not have yet. Nothing to diff against, so like an inbound
-			// Create it carries no changes - the apply writes the whole row.
+			// A create is a typed update of a fresh row, including its key.
 			Entry.Action = EQuestNodePlanAction::Create;
+			FStructOnScope Defaults(RowStruct);
+			DiffQuestContainerAgainstRow(RowStruct, Defaults.GetStructMemory(), Row, FString(), Entry, OutPlan);
 			OutPlan.Entries.Add(MoveTemp(Entry));
 			continue;
 		}
 
-		// The SAME comparison rule the inbound direction runs, pointed the other way: the destination row's memory is
-		// the live container, and the graph's row is what would be written into it.
-		// THE KEY IS NOT PART OF THAT COMPARISON. It is how these two were matched, so it cannot legitimately differ -
-		// and left in, it reports once per row as an unmatched column whenever the destination has no such field, which
-		// is the refusal above repeated once per row. Stripped HERE rather than taught to the diff-er: that function is
-		// the single definition of "a change" for both directions and should not learn a recipe's vocabulary to serve
-		// one caller. A Create is unaffected - it does not diff, and apply writes from the source row, not this copy.
+		// On an existing row the identity is the match criterion, never an edit.
 		Entry.Action = EQuestNodePlanAction::Update;
 		FQuestDataRow ForDiff = Row;
 		if (!Mapping.KeyColumn.IsNone()) { ForDiff.Cells.Remove(Mapping.KeyColumn.ToString()); }

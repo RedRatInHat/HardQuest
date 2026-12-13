@@ -58,6 +58,8 @@ namespace
 void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bundle, const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, const TArray<FString>& ReadWarnings, FQuestInPlacePlan& OutPlan, const FQuestAbsentPolicyResolver& Policies)
 {
 	OutPlan.Warnings = ReadWarnings;
+	ValidateQuestChildRows(Bundle, NodeRowsByKey, OutPlan, Policies);
+	if (!OutPlan.Refusals.IsEmpty()) return;
 	FString LevelError;
 	if (!ValidateQuestGraphLevels(NodeRowsByKey, LevelError))
 	{

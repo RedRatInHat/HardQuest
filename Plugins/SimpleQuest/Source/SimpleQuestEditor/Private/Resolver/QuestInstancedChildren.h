@@ -10,6 +10,8 @@
 struct FQuestDataBundle;
 struct FQuestDataRow;
 
+UScriptStruct* ResolveQuestBundleStruct(const FString& StructName);
+
 enum class EQuestChildImportMode { Construct, Reconcile };
 
 /**

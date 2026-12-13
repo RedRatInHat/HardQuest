@@ -277,6 +277,7 @@ SimpleQuest.Resolver.Plan.EdgeQualifierResolvesToPin
 SimpleQuest.Resolver.Plan.InstancedChildren
 SimpleQuest.Resolver.Plan.InvalidCell
 SimpleQuest.Resolver.Plan.RefusesUndeliverable
+SimpleQuest.Resolver.Plan.ResetReference
 SimpleQuest.Resolver.Plan.SelfRow
 SimpleQuest.Resolver.Plan.SilentChildren
 SimpleQuest.Resolver.Plan.SynthesizedSelfRow
@@ -304,6 +305,7 @@ SimpleQuest.Resolver.StructChildPlansAndApplies
 SimpleQuest.Resolver.UnsetPayloadImportsSilently
 SimpleQuest.Resolver.Validate.RefusesDuplicateChildKey
 SimpleQuest.Resolver.Verification.JSON
+SimpleQuest.Resolver.Verification.Transitive
 SimpleQuest.Resolver.Verification.TSV
 SimpleQuest.Resolver.Write.KeyHeaderSurvives
 SimpleQuest.Reward.ModifierRefusesForeignPayload

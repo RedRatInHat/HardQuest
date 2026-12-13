@@ -110,7 +110,13 @@ bool RestoreQuestCell(const FProperty* Prop, void* ValuePtr, const FQuestDataVal
 			// special-case is PRESERVED here because TSV delivers FText cells as Kind=Scalar (a Scalar holding NSLOCTEXT);
 			// routing them to ImportText instead of ReadFromBuffer would regress TSV. JSON never lands here for FText (it
 			// uses Kind=Text above), so this branch only ever sees TSV's FText-as-Scalar - exactly the old behavior.
-			if (Value.StringForm.IsEmpty()) return false;
+			if (Value.StringForm.IsEmpty())
+			{
+				// An explicit null (including a normalized class default) is distinct from an absent cell.
+				if (Value.Kind != EQuestDataValueKind::Reference || !CastField<FSoftObjectProperty>(Prop)) return false;
+				Prop->ClearValue(ValuePtr);
+				return true;
+			}
 			if (const FTextProperty* TextProp = CastField<FTextProperty>(Prop))
 			{
 				FText Parsed;

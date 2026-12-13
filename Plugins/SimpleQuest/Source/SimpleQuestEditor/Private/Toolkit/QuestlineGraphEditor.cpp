@@ -1491,12 +1491,6 @@ void FQuestlineGraphEditor::ApplyRowPlan(const FQuestPlanEndpoint& Source)
         return;
     }
 
-    TMap<FString, const FQuestDataRow*> RowsByKey;
-    if (const FQuestDataTable* Content = Out.PlannedBundle.TablesByType.Find(TEXT("content")))
-    {
-        for (const FQuestDataRow& R : Content->Rows) { RowsByKey.Add(R.Key, &R); }
-    }
-
     // Asked AFTER the re-plan, so the numbers are the ones about to happen rather than the ones last reviewed. A no-op
     // needs no permission - and asking for it would train the answer.
     if (Out.RowPlan.CountOf(EQuestNodePlanAction::Create) > 0 || Out.RowPlan.ChangedNodeCount() > 0)
@@ -1524,7 +1518,7 @@ void FQuestlineGraphEditor::ApplyRowPlan(const FQuestPlanEndpoint& Source)
     // The CALLER owns the transaction, so the write and everything around it undo as one unit.
     FScopedTransaction Transaction(NSLOCTEXT("SimpleQuest", "ApplyRowPlan", "Write questline rows into a data table"));
     FQuestApplyResult Result;
-    ApplyQuestRowPlan(*Destination, Out.RowPlan, RowsByKey, Result);
+    ApplyQuestRowPlan(*Destination, Out.RowPlan, Result);
 
     for (const FString& S : Result.Skipped)
     {
