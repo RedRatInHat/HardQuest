@@ -29,16 +29,6 @@ struct FQuestRewardContext;
 
 enum class EQuestSnapshotCaptureResult : uint8;
 
-/** A reply identifies one admitted action. It contains no mutable quest data. */
-USTRUCT(BlueprintType)
-struct SIMPLEQUEST_API FQuestCommandTicket
-{
-    GENERATED_BODY()
-    bool IsValid() const { return Id.IsValid(); }
-private:
-    friend class UQuestManagerSubsystem;
-    UPROPERTY(Transient) FGuid Id;
-};
 struct FQuestGiveBlockedEvent;
 struct FQuestProgressRefusedEvent;
 struct FQuestGraphResolution;
@@ -232,6 +222,8 @@ public:
     };
     bool DeliverReward(FRewardAuthority, FQuestRewardContext& Grant);
 
+    /** Entry point for the project adapter. An observer must return its issued ticket instead. */
+    bool IsGameInput(const UObject* Source) const;
     FQuestCommandTicket PrepareRestart(TSoftObjectPtr<UQuestlineGraph> Root);
     FQuestCommandTicket PrepareCancellation(FGameplayTag Address);
     UFUNCTION(BlueprintCallable, Category="Quest|Commands")
@@ -744,6 +736,9 @@ private:
         FGameplayTag Target;
         TSoftObjectPtr<UQuestlineGraph> Restart;
     };
+    // Exact classes only. Game input entry points are an integration decision, never inherited by callbacks.
+    UPROPERTY(Config)
+    TArray<FSoftClassPath> TrustedGameInputClasses;
     TMap<FGuid, FIssuedAction> IssuedActions;
     TSet<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
     FQuestCommandTicket Issue(FIssuedAction Action);

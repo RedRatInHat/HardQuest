@@ -9,6 +9,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "TimerManager.h"
+#include "UObject/Stack.h"
 #include "Serialization/ArchiveReplaceObjectRef.h"
 #include "Quests/QuestPrereqRuleNode.h"
 #include "Quests/ActivationGroupListenerNode.h"
@@ -249,6 +250,20 @@ void UQuestManagerSubsystem::Trigger(FRoleCommand, TArray<FGameplayTag> Channels
     PublishTriggerToLiveSteps(MoveTemp(Channels), MoveTemp(Payload));
 }
 
+bool UQuestManagerSubsystem::IsGameInput(const UObject* Source) const
+{
+    if (!IsValid(Source) || !GetWorld() || Source->GetWorld() != GetWorld()) return false;
+    // Passing a World pin from a Blueprint must not impersonate a native game host.
+    const FFrame* Frame = FFrame::GetThreadLocalTopStackFrame();
+    // Reflected native delegates also push a frame. Only a script frame supplies a Blueprint self.
+    if (Frame && Frame->Node && !Frame->Node->HasAnyFunctionFlags(FUNC_Native))
+    {
+        if (Frame->Object != Source) return false;
+    }
+    else if (Source == GetWorld() || Source == GetGameInstance()) return true;
+    return TrustedGameInputClasses.Contains(FSoftClassPath(Source->GetClass()));
+}
+
 bool UQuestManagerSubsystem::AllowsGameplayCommand() const
 {
     return AllowsReplacement() && Restore.Failed.IsEmpty() && Restore.Failure.IsEmpty();
@@ -316,6 +331,12 @@ bool UQuestManagerSubsystem::SubmitReply(FQuestCommandTicket Ticket)
 void UQuestManagerSubsystem::RequestDeactivation(FGameplayTag Tag, const FQuestEventPayload& Payload)
 {
     if (!AllowsGameplayCommand()) return;
+    if (Payload.Cancellation.IsValid())
+    {
+        const auto* Permit = IssuedActions.Find(Payload.Cancellation.Id);
+        if (Permit && Permit->Target == Tag) SubmitReply(Payload.Cancellation);
+        return; // An invalidated reply can never fall back to a new command.
+    }
     if (!QuestSignalSubsystem) return;
     FQuestDeactivateRequestEvent Request(Tag, EDeactivationSource::External, Payload);
     auto* Node = LoadedNodeInstances.FindRef(Tag.GetTagName()).Get();
@@ -2948,7 +2969,8 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
                 FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, FQuestActivatedEvent(Node->GetContextualTag(), Context, FQuestPrereqStatus{}));
                 if (!Operation.IsCurrent()) return;
             }
-            FQuestStartedEvent Started(Node->GetContextualTag(), Context, Giver.Get());
+            if (Step) Context.Cancellation = PrepareCancellation(Node->GetContextualTag());
+			FQuestStartedEvent Started(Node->GetContextualTag(), Context, Giver.Get());
             Started.GiveRequestId = RequestId;
             FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, Started);
             if (!Operation.IsCurrent()) return;

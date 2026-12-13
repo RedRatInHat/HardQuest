@@ -11,6 +11,17 @@ class UQuestlineGraph;
 class UQuestManagerSubsystem;
 class UQuestNodeBase;
 
+/** A reply identifies one admitted action. It contains no mutable quest data. */
+USTRUCT(BlueprintType)
+struct SIMPLEQUEST_API FQuestCommandTicket
+{
+    GENERATED_BODY()
+    bool IsValid() const { return Id.IsValid(); }
+private:
+    friend class UQuestManagerSubsystem;
+    UPROPERTY(Transient) FGuid Id;
+};
+
 /** The entire synchronous operation, including listeners and nested actions, blocks a partial snapshot. */
 class SIMPLEQUEST_API FQuestStateChange
 {
