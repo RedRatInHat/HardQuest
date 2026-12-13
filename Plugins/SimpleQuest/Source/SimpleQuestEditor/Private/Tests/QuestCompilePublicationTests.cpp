@@ -3,6 +3,8 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Misc/EngineVersionComparison.h"
+#include "UObject/UObjectHash.h"
 #include "Debug/QuestPIEDebugChannel.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Utilities/QuestPublicationFiles.h"
@@ -2593,7 +2595,11 @@ bool FQuestGroupFirstSignalReachesColdListener::RunTest(const FString& Scenario)
 			ForEachObjectWithOuter(Manager.Get(), [&Nodes](UObject* Object)
 			{
 				if (auto* Node = Cast<UQuestNodeBase>(Object)) Nodes.Add(Node);
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
 			}, false);
+#else
+			}, EGetObjectsFlags::None);
+#endif
 		return Nodes;
 	};
 	const auto Previous = Instances();

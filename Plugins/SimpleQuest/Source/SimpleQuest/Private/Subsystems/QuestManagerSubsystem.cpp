@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 #include "Subsystems/QuestManagerSubsystem.h"
+#include "Components/QuestGiverComponent.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "TimerManager.h"
 #include "Serialization/ArchiveReplaceObjectRef.h"
 #include "Quests/QuestPrereqRuleNode.h"
 #include "Quests/ActivationGroupListenerNode.h"
@@ -66,9 +70,6 @@
 #include "Rewards/QuestRewardBase.h"
 #include "Algo/AnyOf.h"
 #include "Algo/Reverse.h"
-#if WITH_EDITOR
-#include "Components/QuestGiverComponent.h"
-#endif
 
 namespace
 {
