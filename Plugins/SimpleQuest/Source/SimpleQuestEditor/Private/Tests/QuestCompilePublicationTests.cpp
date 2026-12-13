@@ -5264,4 +5264,42 @@ bool FQuestReplyModelTest::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestCommandOriginTest, "SimpleQuest.Ownership.GameAdapter", QuestCompilePublicationTests::Flags)
+bool FQuestCommandOriginTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph A, B;
+	if (!A.Build() || !B.Build()) return false;
+	const FQuestWorld Game;
+	auto* Caller = Game.World->SpawnActor<AActor>();
+	const TStrongObjectPtr<UQuestEditingStartObserver> Listener(NewObject<UQuestEditingStartObserver>());
+	Game.Instance->GetSubsystem<USignalSubsystem>()->SubscribeMessage(A.Tag, Listener.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+	if (!A.Start(Game) || !Caller || !Listener->Starts) return false;
+	const auto OldReply = Listener->LastStarted;
+	bool Replied = false;
+	Game.World->GetTimerManager().SetTimerForNextTick([&]
+	{
+		API::DeactivateQuest(Game.World, A.Tag, OldReply);
+		API::DeactivateQuest(Caller, A.Tag);
+		API::StartQuestline(Caller, B.Source.Graph);
+		Replied = true;
+	});
+	API::ResetQuestState(Game.World);
+	auto* NewObjective = A.Start(Game);
+	if (!NewObjective) return false;
+	NewObjective->SetCurrentElements(2);
+	Game.World->GetTimerManager().Tick(0.01f);
+	TestTrue(TEXT("The delayed callback ran"), Replied);
+	TestTrue(TEXT("An ordinary actor cannot reissue a fresh command after reset"),
+		A.Get(Game) == NewObjective && NewObjective->GetCurrentElements() == 2);
+	TestNull(TEXT("Untrusted input cannot start a different graph"), B.Get(Game));
+	API::DeactivateQuest(Caller, A.Tag, Listener->LastStarted);
+	TestNull(TEXT("A listener can return the current request"), A.Get(Game));
+	if (!B.Start(Game)) return false;
+	API::DeactivateQuest(Game.World, B.Tag);
+	TestNull(TEXT("Fresh game input still works"), B.Get(Game));
+	return !HasAnyErrors();
+}
+
 #endif

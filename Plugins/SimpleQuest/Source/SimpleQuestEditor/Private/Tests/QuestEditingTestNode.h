@@ -88,8 +88,10 @@ public:
 	UFUNCTION()
 	void OnFactRemoved(FGameplayTag Fact) { RemovedFacts.Add(Fact); }
 
-	void Observe(FGameplayTag, const FQuestStartedEvent&)
+	FQuestEventPayload LastStarted;
+	void Observe(FGameplayTag, const FQuestStartedEvent& Event)
 	{
+		LastStarted = Event.Payload;
 		++Starts;
 		RunOnce();
 	}

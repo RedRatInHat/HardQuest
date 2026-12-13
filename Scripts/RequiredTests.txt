@@ -161,6 +161,7 @@ SimpleQuest.Ownership.Access
 SimpleQuest.Ownership.Contributions
 SimpleQuest.Ownership.DirectCommandsInCleanup
 SimpleQuest.Ownership.EffectIsolation
+SimpleQuest.Ownership.GameAdapter
 SimpleQuest.Ownership.HoldAuthority
 SimpleQuest.Ownership.IndependentProjection
 SimpleQuest.Ownership.LateObserver
