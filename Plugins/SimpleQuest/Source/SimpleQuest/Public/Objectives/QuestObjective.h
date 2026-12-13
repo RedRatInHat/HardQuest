@@ -14,6 +14,14 @@
 #include "Quests/Types/QuestRunToken.h"
 #include "QuestObjective.generated.h"
 
+UENUM(BlueprintType)
+enum class EQuestProgressPolicy : uint8
+{
+	Stateless,
+	Required,
+	BlockCapture
+};
+
 
 /**
  * Base class with functions intended to be overridden to provide logic for the completion of a given quest step.
@@ -207,6 +215,12 @@ public:
 	/** Capture this objective's durable progress into a save-state struct. Base returns empty (nothing to persist). */
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Quest|Objectives")
 	FSimpleQuestObjectiveSaveState CaptureObjectiveState() const;
+
+	/** Set on the objective class. A required payload must be present on both sides of a save. */
+	UPROPERTY(EditDefaultsOnly, Category = "Quest|Objectives")
+	EQuestProgressPolicy ProgressPolicy = EQuestProgressPolicy::Stateless;
+
+	virtual bool AcceptsProgress(const FSimpleQuestObjectiveSaveState& State) const { return State.bHasState; }
 
 	/** Re-apply progress from a save-state struct after the objective has been rebuilt on load. Base is a no-op. */
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Quest|Objectives")

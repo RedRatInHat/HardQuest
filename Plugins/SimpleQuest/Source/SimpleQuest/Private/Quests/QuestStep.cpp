@@ -111,9 +111,7 @@ void UQuestStep::ResetTransientState()
 	Super::ResetTransientState();
 	
 	// LiveObjective was a weak tie to the prior PIE's world - don't touch it (GC cleaned up the UObject), just
-	// drop the reference. CompletionContext + params are pure value types; reset to empty. QSS unregister:
-	// ActiveObjectivesByTag uses TWeakObjectPtr - stale entries become invalid on dereference and queries skip them.
-	// Explicit cleanup belongs in the manager's PIE-reset path if/when needed.
+	// Drop the reference. Lookups read the current step directly.
 	LiveObjective = nullptr;
 	CompletionContext = FQuestObjectiveTriggerContext{};
 	ReceivedRuntimeContext = FQuestObjectiveRuntimeContext{};

@@ -168,14 +168,7 @@ double USimpleQuestBlueprintLibrary::GetQuestTime(const UObject* WorldContext)
 
 void USimpleQuestBlueprintLibrary::DeactivateQuest(const UObject* WorldContext, FGameplayTag QuestTag, const FQuestEventPayload& Payload)
 {
-    if (USignalSubsystem* SS = GetSignalSubsystem(WorldContext))
-    {
-        auto* Manager = GetQuestManagerSubsystem(WorldContext);
-        if (!Manager) return;
-        FQuestDeactivateRequestEvent Request(QuestTag, EDeactivationSource::External, Payload);
-        Request.Run = Manager->CaptureRun(nullptr);
-        SS->PublishMessage(Tag_Channel_QuestDeactivateRequest, Request);
-    }
+    if (auto* Manager = GetQuestManagerSubsystem(WorldContext)) Manager->RequestDeactivation(QuestTag, Payload);
 }
 
 void USimpleQuestBlueprintLibrary::GiveQuest(const UObject* WorldContext, FGameplayTag QuestTag, const FQuestObjectiveActivationParams& Params)
@@ -214,7 +207,7 @@ void USimpleQuestBlueprintLibrary::ResetQuestRunState(const UObject* WorldContex
 {
     if (UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext))
     {
-        Manager->ResetQuestRunState(QuestTag);
+        Manager->RequestReplayReset(QuestTag);
     }
 }
 
@@ -236,30 +229,7 @@ void USimpleQuestBlueprintLibrary::StartQuestline(const UObject* WorldContext, T
 
 void USimpleQuestBlueprintLibrary::EndQuestlineRun(const UObject* WorldContext, TSoftObjectPtr<UQuestlineGraph> QuestlineGraph)
 {
-    if (QuestlineGraph.IsNull())
-    {
-        UE_LOG(LogSimpleQuest, Warning, TEXT("EndQuestlineRun: no questline given; nothing ended."));
-        return;
-    }
-
-    UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext);
-    if (!Manager)
-    {
-        UE_LOG(LogSimpleQuest, Warning, TEXT("EndQuestlineRun: no QuestManagerSubsystem for the given world context; nothing ended."));
-        return;
-    }
-    Manager->PendingQuestlineStarts.Remove(QuestlineGraph.ToSoftObjectPath());
-
-    // Ending a run never loads the asset. Cancel a queued start even if streaming has not finished.
-    UQuestlineGraph* Graph = QuestlineGraph.Get();
-    if (!Graph)
-    {
-        UE_LOG(LogSimpleQuest, Verbose, TEXT("EndQuestlineRun: '%s' is not loaded - nothing is running, nothing to end."),
-            *QuestlineGraph.ToString());
-        return;
-    }
-
-    Manager->EndQuestlineRun(Graph);
+    if (auto* Manager = GetQuestManagerSubsystem(WorldContext)) Manager->StopQuestline(QuestlineGraph);
 }
 
 void USimpleQuestBlueprintLibrary::RestoreQuestline(const UObject* WorldContext, TSoftObjectPtr<UQuestlineGraph> QuestlineGraph)
@@ -277,28 +247,8 @@ void USimpleQuestBlueprintLibrary::ApplyQuestSnapshot(const UObject* WorldContex
 
 bool USimpleQuestBlueprintLibrary::TryApplyQuestSnapshot(const UObject* WorldContext, const FSimpleQuestSaveSnapshot& Snapshot, bool bRestoreOnNextLevelLoad)
 {
-    UQuestStateSubsystem* QSS = GetQuestStateSubsystem(WorldContext);
-    if (!QSS)
-    {
-        UE_LOG(LogSimpleQuest, Warning, TEXT("ApplyQuestSnapshot: no QuestStateSubsystem for the given world context; nothing applied."));
-        return false;
-    }
-
-    if (!QSS->ApplySnapshot(Snapshot))
-    {
-        UE_LOG(LogSimpleQuest, Verbose, TEXT("ApplyQuestSnapshot: invalid snapshot or a snapshot operation is in progress."));
-        return false;
-    }
-
-    if (UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext))
-    {
-        Manager->StashPendingRestore(Snapshot);
-        if (bRestoreOnNextLevelLoad)
-        {
-            Manager->ArmRestoreOnNextLevelLoad();
-        }
-    }
-    return true;
+    auto* Manager = GetQuestManagerSubsystem(WorldContext);
+    return Manager && Manager->ApplySession(Snapshot, bRestoreOnNextLevelLoad);
 }
 
 void USimpleQuestBlueprintLibrary::RestoreQuestGraphs(const UObject* WorldContext)
@@ -364,7 +314,7 @@ EQuestSnapshotCaptureResult USimpleQuestBlueprintLibrary::TryCaptureWithoutAdvan
 bool USimpleQuestBlueprintLibrary::HasActiveNarrativeHold(const UObject* WorldContext)
 {
     const auto* Manager = GetQuestManagerSubsystem(WorldContext);
-    return Manager && (!Manager->ActiveHolds.IsEmpty() || !Manager->ParkedActivations.IsEmpty());
+    return Manager && Manager->HasOutstandingAdvancement();
 }
 
 bool USimpleQuestBlueprintLibrary::IsQuestRestoreComplete(const UObject* WorldContext, FString& Failure)
@@ -383,12 +333,7 @@ EQuestSnapshotCaptureResult USimpleQuestBlueprintLibrary::TryCaptureQuestState(c
         return Manager->TryCaptureState(OutSnapshot);
 
     // A state-only game instance has no graph transitions to settle.
-    UQuestStateSubsystem* State = GetQuestStateSubsystem(WorldContext);
-    if (!State) return EQuestSnapshotCaptureResult::Unavailable;
-    if (State->bApplyingSnapshot || State->bCapturingSnapshot) return EQuestSnapshotCaptureResult::Busy;
-    const TGuardValue<bool> Capturing(State->bCapturingSnapshot, true);
-    OutSnapshot = State->CaptureSnapshot();
-    return EQuestSnapshotCaptureResult::Captured;
+    return EQuestSnapshotCaptureResult::Unavailable;
 }
 
 void USimpleQuestBlueprintLibrary::RestoreQuestState(const UObject* WorldContext, const FSimpleQuestSaveSnapshot& Snapshot)

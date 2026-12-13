@@ -8,7 +8,7 @@
 
 void UWorldStateSubsystem::AddFact(const FGameplayTag Tag, const EFactBroadcastMode BroadcastMode)
 {
-	if (!Tag.IsValid()) return;
+	if (!Tag.IsValid() || WriterFor(Tag).IsValid()) return;
 
 	const int32 NewCount = ++WorldFacts.FindOrAdd(Tag);
 	const bool bShouldBroadcast = BroadcastMode == EFactBroadcastMode::Always || (BroadcastMode == EFactBroadcastMode::BoundaryOnly && NewCount == 1);
@@ -37,6 +37,7 @@ void UWorldStateSubsystem::RemoveFact(const FGameplayTag Tag, const EFactBroadca
 
 void UWorldStateSubsystem::RemoveFactContributions(FGameplayTag Tag, int32 Amount, EFactBroadcastMode BroadcastMode)
 {
+	if (WriterFor(Tag).IsValid()) return;
 	int32* Count = WorldFacts.Find(Tag);
 	if (!Count || *Count <= 0 || Amount <= 0) return;
 
@@ -63,7 +64,7 @@ void UWorldStateSubsystem::RemoveFactContributions(FGameplayTag Tag, int32 Amoun
 
 void UWorldStateSubsystem::ClearFact(const FGameplayTag Tag, const bool bSuppressBroadcast)
 {
-	if (!WorldFacts.Contains(Tag)) return;
+	if (WriterFor(Tag).IsValid() || !WorldFacts.Contains(Tag)) return;
 
 	WorldFacts.Remove(Tag);
 	UE_LOG(LogSimpleCore, Verbose, TEXT("WorldState::ClearFact: '%s' broadcast=%s"),
@@ -102,9 +103,10 @@ void UWorldStateSubsystem::ReplayFacts(FGameplayTag Channel, ESignalRoutingMode 
 	GetFactsMatching(Channel, Routing, Snapshot);
 	if (Snapshot.IsEmpty()) return;
 	PublishedDuringReplay.AddDefaulted();
+	const uint64 Generation = LoadGeneration;
 	for (FGameplayTag Tag : Snapshot)
 	{
-		if (!Signals->IsSubscribed(Channel, Handle)) break;
+		if (Generation != LoadGeneration || !Signals->IsSubscribed(Channel, Handle)) break;
 		if (HasFact(Tag) && !PublishedDuringReplay.Last().Contains(Tag)) Deliver(Tag);
 	}
 	PublishedDuringReplay.Pop(EAllowShrinking::No);
@@ -141,6 +143,75 @@ void UWorldStateSubsystem::GetFactsMatching(const FGameplayTag Channel, const ES
 
 void UWorldStateSubsystem::RestoreFacts(const TMap<FGameplayTag, int32>& InFacts)
 {
-	WorldFacts = InFacts;
+	RestoreProjection({}, InFacts);
+}
+
+FGuid UWorldStateSubsystem::WriterFor(FGameplayTag Key) const
+{
+	if (!Key.IsValid()) return {};
+	const auto Name = Key.ToString();
+	for (const auto& Pair : Projections)
+		if (Name.StartsWith(Pair.Key)) return Pair.Value;
+	return {};
+}
+
+FGuid UWorldStateSubsystem::ReserveProjection(const FString& Prefix)
+{
+	if (Prefix.IsEmpty()) return {};
+	for (const auto& Pair : Projections)
+		if (Prefix.StartsWith(Pair.Key) || Pair.Key.StartsWith(Prefix)) return {};
+	return Projections.Add(Prefix, FGuid::NewGuid());
+}
+
+void UWorldStateSubsystem::RestoreProjection(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot)
+{
+	if (Writer.IsValid() && !Projections.FindKey(Writer)) return;
+	auto Candidate = WorldFacts;
+	auto CanReplace = [&](FGameplayTag Tag)
+	{
+		const auto Owner = WriterFor(Tag);
+		return !Owner.IsValid() || Owner == Writer;
+	};
+	for (auto It = Candidate.CreateIterator(); It; ++It)
+		if (CanReplace(It.Key())) It.RemoveCurrent();
+	for (const auto& Pair : Snapshot)
+		if (CanReplace(Pair.Key)) Candidate.Add(Pair.Key, Pair.Value);
+	++LoadGeneration;
+	WorldFacts = MoveTemp(Candidate);
 	OnAnyFactChanged.Broadcast();
+}
+
+void UWorldStateSubsystem::CommitProjection(FGuid Writer, const TArray<FGameplayTag>& Tags, int32 Delta)
+{
+	if (!Writer.IsValid() || !Delta) return;
+	for (const auto Tag : Tags)
+		if (WriterFor(Tag) != Writer) return;
+
+	// Commit all perspectives before the first callback. A nested change can
+	// supersede a notification, but cannot leave a partially installed alias.
+	const auto Generation = LoadGeneration;
+	TArray<FGameplayTag, TInlineAllocator<4>> Changed;
+	for (const auto Tag : Tags)
+	{
+		const int32 Before = WorldFacts.FindRef(Tag);
+		const int32 After = FMath::Max(0, Before + Delta);
+		if (After) WorldFacts.Add(Tag, After);
+		else WorldFacts.Remove(Tag);
+		if ((Before == 0) != (After == 0)) Changed.Add(Tag);
+	}
+	if (auto* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
+	{
+		for (const auto Tag : Changed)
+		{
+			if (Generation != LoadGeneration) return;
+			if (HasFact(Tag) != (Delta > 0)) continue;
+			if (Delta > 0)
+			{
+				for (auto& Active : PublishedDuringReplay) Active.Add(Tag);
+				Signals->PublishMessage(Tag, FWorldStateFactAddedEvent(Tag));
+			}
+			else Signals->PublishMessage(Tag, FWorldStateFactRemovedEvent(Tag));
+		}
+	}
+	if (Generation == LoadGeneration) OnAnyFactChanged.Broadcast();
 }

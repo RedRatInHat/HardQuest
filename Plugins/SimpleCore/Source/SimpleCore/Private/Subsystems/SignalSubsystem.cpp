@@ -213,8 +213,19 @@ void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, 
 {
     // Freeze eligible registrations, including ancestor channels, before any user code.
     // A nested publication builds an independent snapshot. Removal is visible immediately.
-    struct FDelivery
-    {
+    TSharedPtr<FSignalDeliveryDomain> Lifetime;
+	for (auto* Type = Payload.GetScriptStruct(); Type; Type = Cast<UScriptStruct>(Type->GetSuperStruct()))
+	{
+		if (const auto* Bound = Lifetimes.Find(Type))
+		{
+			Lifetime = Bound->Pin();
+			if (!Lifetime || Lifetime->bCleanupOnly) return;
+			break;
+		}
+	}
+	const uint64 Generation = Lifetime ? Lifetime->Generation : 0;
+	struct FDelivery
+	{
         FGameplayTag Bound;
         FGameplayTag Actual;
         FSignalSubscriberRecord Record;
@@ -244,7 +255,7 @@ void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, 
     for (const FDelivery& Item : Pending)
     {
         const auto& Entry = Item.Record;
-        if (bIsShuttingDown) break;
+        if (bIsShuttingDown || (Lifetime && Lifetime->Generation != Generation)) break;
         if (!IsSubscribed(Item.Bound, Entry.Handle)) continue;
         const auto* Prior = Delivered.FindByPredicate([&](const FDelivery* Other)
         {

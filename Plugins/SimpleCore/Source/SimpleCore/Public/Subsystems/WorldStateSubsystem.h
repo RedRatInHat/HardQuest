@@ -121,6 +121,12 @@ public:
      */
     const TMap<FGameplayTag, int32>& GetAllFacts() const { return WorldFacts; }
 
+	// A derived namespace has one writer. Registration is exclusive even for
+	// nested prefixes; only the registering subsystem retains its key.
+	FGuid ReserveProjection(const FString& Prefix);
+	void CommitProjection(FGuid Writer, const TArray<FGameplayTag>& Tags, int32 Delta);
+	void RestoreProjection(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot);
+
     /**
      * Every fact currently true at or under Channel, honoring the same routing rule the bus uses on delivery, sorted
      * so the order is stable from run to run. This is the enumeration behind SubscribeToFactAdded's catch-up; it is
@@ -206,6 +212,9 @@ private:
      */
     UPROPERTY()
     TMap<FGameplayTag, int32> WorldFacts;
+	TMap<FString, FGuid> Projections;
+	FGuid WriterFor(FGameplayTag Key) const;
+	uint64 LoadGeneration = 0;
     // Only populated while catch-up callbacks are running. Nested subscriptions have independent snapshots.
     TArray<TSet<FGameplayTag>> PublishedDuringReplay;
 };

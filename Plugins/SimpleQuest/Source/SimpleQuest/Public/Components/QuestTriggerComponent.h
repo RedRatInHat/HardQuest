@@ -204,6 +204,11 @@ public:
 	 * Raw authored StepTagsToTrigger. May contain stale tags - feed into tag-library calls via GetRegisteredStepTagsToTrigger()
 	 * instead to avoid UE's stale-tag ensure.
 	 */
+	bool IsWatchingActivePlacement(FGameplayTag Tag) const
+	{
+		return ActiveStepEndHandles.Contains(Tag) && ActiveStepDeactivatedHandles.Contains(Tag);
+	}
+
 	const FGameplayTagContainer& GetStepTagsToTrigger() const { return StepTagsToTrigger; }
 
 	/**

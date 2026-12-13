@@ -25,6 +25,17 @@
 
 
 enum class EQuestSnapshotCaptureResult : uint8;
+
+/** A reply identifies one admitted action. It contains no mutable quest data. */
+USTRUCT(BlueprintType)
+struct SIMPLEQUEST_API FQuestCommandTicket
+{
+    GENERATED_BODY()
+    bool IsValid() const { return Id.IsValid(); }
+private:
+    friend class UQuestManagerSubsystem;
+    UPROPERTY(Transient) FGuid Id;
+};
 struct FQuestGiveBlockedEvent;
 struct FQuestProgressRefusedEvent;
 struct FQuestGraphResolution;
@@ -82,6 +93,7 @@ struct FQuestActivationRequest
 	FName SourceTagName;
 	bool bBypassGiverGate = false;
 	bool bBypassPrerequisites = false;
+	FQuestRunToken Destination{};
 };
 
 /** Reward definitions from one registered root graph, including its embedded questlines. */
@@ -190,10 +202,22 @@ class SIMPLEQUEST_API UQuestManagerSubsystem : public UGameInstanceSubsystem
 
 public:
     /** True if the address exists, including an inactive placement. */
+    // Native input adapters issue tickets. BP can only return an existing one.
+    FQuestCommandTicket PrepareRestart(TSoftObjectPtr<UQuestlineGraph> Root);
+    FQuestCommandTicket PrepareCancellation(FGameplayTag Address);
+    UFUNCTION(BlueprintCallable, Category="Quest|Commands")
+    bool SubmitReply(FQuestCommandTicket Ticket);
+    void ForgetReply(FQuestCommandTicket Ticket);
+    uint64 ReadActivationVersion(FGameplayTag Address) const;
+    void RequestDeactivation(FGameplayTag Tag, const FQuestEventPayload& Payload);
+    void RequestReplayReset(FGameplayTag Tag);
+    void StopQuestline(TSoftObjectPtr<UQuestlineGraph> Asset);
+    bool ApplySession(const FSimpleQuestSaveSnapshot& Snapshot, bool OnTravel);
+    bool HasOutstandingAdvancement() const;
     bool QueryObjectiveAt(FGameplayTag Address, class UQuestObjective*& Out) const;
 private:
 
-	friend class USimpleQuestBlueprintLibrary;
+
 	
 	/**
 	 * PIE debug overlay. Maps a resolved runtime tag back to its registered instance to evaluate live prerequisite state.
@@ -216,7 +240,7 @@ private:
 	friend class UActivationGroupSetterNode;
 	friend class UActivationGroupListenerNode;
 	
-protected:
+private:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
 	virtual bool ShouldCreateSubsystem(UObject* Outer) const override;
@@ -230,10 +254,10 @@ protected:
 	 * listener-bearing graphs picked up via HasActivationGroupListener asset registry scan. Not idempotent on
 	 * the same graph - re-binding delegates and double-subscribing deactivation handlers; callers must deduplicate.
 	 */
-	virtual void RegisterQuestlineGraph(UQuestlineGraph* Graph);
+	void RegisterQuestlineGraph(UQuestlineGraph* Graph);
 	
 	/** Registers all compiled node instances from the graph into LoadedNodeInstances and activates its entry nodes. */
-	virtual void ActivateQuestlineGraph(UQuestlineGraph* Graph, const FQuestObjectiveActivationParams& Params = FQuestObjectiveActivationParams());
+	void ActivateQuestlineGraph(UQuestlineGraph* Graph, const FQuestObjectiveActivationParams& Params = FQuestObjectiveActivationParams());
 
 	/**
 	 * Load-time counterpart to ActivateQuestlineGraph. Registers the graph's compiled instances, then - instead of
@@ -244,20 +268,23 @@ protected:
 	 * every questline graph - graphs the save left dormant simply register and instantiate nothing. Designer-facing
 	 * counterpart: USimpleQuestBlueprintLibrary::RestoreQuestline.
 	 */
-	virtual void RestoreQuestlineGraph(UQuestlineGraph* Graph);
+	void RestoreQuestlineGraph(UQuestlineGraph* Graph);
 
 	/**
 	 * Restores every graph in the pending-restore stash (set by ApplyQuestSnapshot): async-loads each and rebuilds its
 	 * live / deferred / accumulator state. Drives both the manual RestoreQuestGraphs BP node and the auto-consume flush.
 	 */
-	virtual void RestorePendingGraphs();
+
+public:
+	void RestorePendingGraphs();
+private:
 
 	/**
 	 * Arms a one-shot auto-restore: the pending stash flushes automatically when the next game world initializes (i.e.
 	 * after the consumer's OpenLevel), so the load path is just ApplyQuestSnapshot -> OpenLevel with no per-level node.
 	 * Set by ApplyQuestSnapshot's bRestoreOnNextLevelLoad. Idempotent; cleared on flush or Deinitialize.
 	 */
-	virtual void ArmRestoreOnNextLevelLoad();
+	void ArmRestoreOnNextLevelLoad();
 
 	/**
 	 * Looks up the instance for NodeTagName in LoadedNodeInstances and activates it. Stamps Provenance onto the
@@ -294,7 +321,7 @@ protected:
 	 * @see UQuestManagerSubsystem::HandleOnNodeStarted
 	 * @see FQuestObjectiveRuntimeContext::Provenance
 	 */
-	virtual void ActivateNodeByTag(
+	void ActivateNodeByTag(
 		FName NodeTagName,
 		EQuestActivationProvenance Provenance,
 		FGameplayTag IncomingOutcomeTag = FGameplayTag(),
@@ -328,19 +355,31 @@ protected:
 	 *                           cleanup that should proceed while forward progress waits.
 	 * @return                   Handle to pass to ReleaseQuestAdvancement. Invalid if QuestTag was invalid.
 	 */
-	virtual FQuestAdvancementHold HoldQuestAdvancement(FGameplayTag QuestTag, FName Reason, bool bHoldDeactivation = true);
+
+public:
+	FQuestAdvancementHold HoldQuestAdvancement(FGameplayTag QuestTag, FName Reason, bool bHoldDeactivation = true);
+private:
 
 	/**
 	 * Releases one hold. Advancement resumes only when the LAST hold on a tag clears, so an audio hold and a cutscene
 	 * hold compose without either knowing the other exists. Releasing an already-released handle is a no-op.
 	 */
-	virtual void ReleaseQuestAdvancement(const FQuestAdvancementHold& Hold);
+
+public:
+	void ReleaseQuestAdvancement(const FQuestAdvancementHold& Hold);
+private:
 
 	/** True when any hold currently reaches QuestTag, whether placed on it or on a container above it. */
+
+public:
 	virtual bool IsQuestAdvancementHeld(FGameplayTag QuestTag) const;
+private:
 
 	/** Reasons for every hold currently reaching QuestTag. For debug surfaces and for diagnosing a pause that will not end. */
+
+public:
 	virtual TArray<FName> GetActiveHoldReasons(FGameplayTag QuestTag) const;
+private:
 
 	/**
 	 * Releases every hold and replays everything parked. Returns how many holds were dropped.
@@ -350,10 +389,10 @@ protected:
 	 * the rest of that pause, which is the intended trade: pacing does not survive a save/load boundary, and a save
 	 * that restored a pause would restore a game that looks stuck.
 	 */
-	virtual int32 ReleaseAllQuestAdvancementHolds();
+	int32 ReleaseAllQuestAdvancementHolds();
 		
 	/** Chains to next nodes after a node completes, using tag-based routing from NextNodesByPath / NextNodesOnAnyOutcome. */
-	virtual void ChainToNextNodes(
+	void ChainToNextNodes(
 		UQuestNodeBase* CompletedNode,
 		FGameplayTag OutcomeTag,
 		FName PathIdentity,
@@ -396,7 +435,10 @@ protected:
 	 * PURE: computes previews for the Viewer, grants nothing, publishes nothing. An outcome with no rewards has no key
 	 * rather than an empty list; a tag with no loaded node yields an empty map, and the Verbose log says which.
 	 */
+
+public:
 	TMap<FGameplayTag, FQuestRewardPreviewList> ResolveAllRewards(FGameplayTag Tag, AActor* Viewer) const;
+private:
 
 	/**
 	 * Whole-node advertised rewards, grouped by outcome - every static-outcome path of a completing node and what each
@@ -415,7 +457,10 @@ protected:
 	// black box exposes no public API; only the friend library and subclasses reach them.
 
 	/** Completion tally for a quest. Backs USimpleQuestBlueprintLibrary::GetQuestCompletionCount. */
+
+public:
 	virtual int32 GetQuestCompletionCount(FGameplayTag QuestTag) const;
+private:
 
 	/**
 	 * The questline graphs the manager has registered or reachability-warmed this session, by soft path. Captured into
@@ -425,7 +470,7 @@ protected:
 	virtual const TSet<FSoftObjectPath>& GetKnownLoadedGraphPaths() const { return KnownLoadedGraphPaths; }
 
 	/** Stashes the snapshot's active-graph list + deferred-activation set + objective states for a level-transition restore. */
-	virtual void StashPendingRestore(const TArray<FSoftObjectPath>& Graphs, const TMap<FGuid, FQuestObjectiveRuntimeContext>& Deferred,
+	void StashPendingRestore(const TArray<FSoftObjectPath>& Graphs, const TMap<FGuid, FQuestObjectiveRuntimeContext>& Deferred,
 		const TMap<FGuid, FSimpleQuestObjectiveSaveState>& ObjectiveStates)
 	{
 		DisarmRestoreOnNextLevelLoad();
@@ -440,10 +485,10 @@ protected:
 	void CaptureDeferredQuestState(FSimpleQuestSaveSnapshot& Snapshot) const;
 
 	/** The prereq-deferred activations currently armed on loaded nodes, keyed by contextual tag. Read by snapshot capture. */
-	virtual TMap<FGuid, FQuestObjectiveRuntimeContext> CaptureDeferredActivations() const;
+	TMap<FGuid, FQuestObjectiveRuntimeContext> CaptureDeferredActivations() const;
 
 	/** Per-instance objective progress on live objectives, keyed by owning-Step QuestContentGuid. Read by snapshot capture. */
-	virtual TMap<FGuid, FSimpleQuestObjectiveSaveState> CaptureObjectiveStates() const;
+	TMap<FGuid, FSimpleQuestObjectiveSaveState> CaptureObjectiveStates() const;
 
 	/**
 	 * The live node instance registered under Tag, or null when nothing is registered for it. Accepts any perspective the
@@ -476,7 +521,7 @@ protected:
 	virtual TArray<FGameplayTag> FindPlacementsOfAsset(FGameplayTag AssetIdentityTag) const;
 
 	/** Clears the clearable state mirror for every path a quest has resolved through (append-only registry untouched). Backs ResetQuestRunState. */
-	virtual void ResetQuestRunState(FGameplayTag QuestTag);
+	void ResetQuestRunState(FGameplayTag QuestTag);
 	
 	/**
 	 * Ends a questline's current run and keeps its history. Backs USimpleQuestBlueprintLibrary::EndQuestlineRun. Every Live
@@ -486,27 +531,39 @@ protected:
 	 * path mirrors are cleared. Started, Completed, and the resolution registry are untouched, so the questline still reads
 	 * as having run. Yields to a pending save restore, as ActivateQuestlineGraph does.
 	 */
-	virtual void EndQuestlineRun(UQuestlineGraph* Graph);
+	void EndQuestlineRun(UQuestlineGraph* Graph);
 
 	/** Ends every registered run without publishing, ahead of a snapshot replacing the state they were built from. */
-	virtual void EndAllQuestlineRuns();
+	void EndAllQuestlineRuns();
 
 	/**
 	 * Returns SimpleQuest to a new game: ends every run, applies an empty snapshot (no facts, no history, quest time zero),
 	 * and drops any staged restore. Backs USimpleQuestBlueprintLibrary::ResetQuestState.
 	 */
-	virtual void ResetQuestState();
+
+public:
+	void ResetQuestState();
+private:
 
 private:
 	friend class UQuestGiverComponent;
 	friend class UQuestTriggerComponent;
 	friend class FQuestStateChange;
 	EQuestSnapshotCaptureResult SnapshotReadiness() const;
+
+public:
 	EQuestSnapshotCaptureResult TryCaptureState(FSimpleQuestSaveSnapshot& OutSnapshot, bool bAdvanceHeld = true);
+private:
 	bool CaptureObligations(FSimpleQuestSaveSnapshot& Out) const;
 	bool ValidateObligations(const UQuestlineGraph& Definition, const FSoftObjectPath& Path);
+
+public:
 	FString GetRestoreFailure() const;
+private:
+
+public:
 	bool IsRestoreComplete() const;
+private:
 
 	void LoadCompiledDisplayIni() const;
 	
@@ -658,6 +715,14 @@ private:
         void Reset() { Pending.Reset(); }
     };
     FStepAdmission Admission;
+    struct FIssuedAction
+    {
+        FQuestRunToken Lifetime;
+        FGameplayTag Target;
+        TSoftObjectPtr<UQuestlineGraph> Restart;
+    };
+    TMap<FGuid, FIssuedAction> IssuedActions;
+    FQuestCommandTicket Issue(FIssuedAction Action);
 
 	struct FRegisteredNodeOwner
 	{
@@ -740,15 +805,6 @@ private:
 	void RemoveStateFactAcrossPerspectives(FGameplayTag InputTag, EQuestStateLeaf Leaf);
 	TArray<FGameplayTag> GetStateFactsAcrossPerspectives(FGameplayTag CanonicalTag, EQuestStateLeaf Leaf) const;
 
-	// Only synchronous publications need an ownership receipt. A settled lifecycle owns all of its perspectives.
-	struct FStateFactPublication
-	{
-		TArray<FGameplayTag> Facts;
-		uint64 Session = 0;
-		int32 NumWritten = 0;
-		bool bCancelled = false;
-	};
-	TMap<TPair<FGameplayTag, EQuestStateLeaf>, FStateFactPublication*> PublishingStateFacts;
 	
 	/**
 	 * Sets the append-only Started anchor for a node the first time it goes Live. Unlike the transient Live fact
@@ -970,8 +1026,6 @@ private:
 
 	TMap<FGameplayTag, FDelegateHandle> LiveStepTriggerHandles;
 
-	/** Per-node FQuestDeactivatedEvent subscription handles; populated in ActivateQuestlineGraph, cleaned up in Deinitialize. */
-	TMap<FGameplayTag, FDelegateHandle> DeactivationSubscriptionHandles;
 
 	void SetQuestLive(FGameplayTag QuestTag);
 
@@ -1139,10 +1193,13 @@ private:
 	 * OutcomeTag (event payload axis) and the PathIdentity (structural routing axis) so the resumed chain calls
 	 * ChainToNextNodes with the same arguments the immediate path would have used.
 	 */
+	uint64 NextWait = 0;
 	struct FQuestDeferredCompletion
 	{
 		FGameplayTag OutcomeTag;
 		FName PathIdentity = NAME_None;
+		uint64 Wait = 0;
+		FQuestRunToken Owner{};
 	};
 
 	// Key: Step tag; Value: Pending completion data (OutcomeTag + PathIdentity)

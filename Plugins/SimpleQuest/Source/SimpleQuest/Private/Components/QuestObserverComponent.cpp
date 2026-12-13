@@ -20,6 +20,7 @@
 #include "Events/QuestUnblockedEvent.h"
 #include "Subsystems/SignalSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "Utilities/QuestCatchUpFanout.h"
 #include "Utilities/QuestTagComposer.h"
 #include "Subsystems/WorldStateSubsystem.h"
@@ -430,17 +431,22 @@ void UQuestObserverComponent::ReplayTag(FGameplayTag QuestTag, const FObservedQu
 
 		// Another entry in this same registration pass already reported this tag - see RegisterQuestObserver. Marked
 		// before the reconstruction rather than after, so a tag with nothing to replay is still only considered once.
-		if (CaughtUpThisPass)
-		{
-			if (CaughtUpThisPass->Contains(EachTag)) { continue; }
-			CaughtUpThisPass->Add(EachTag);
-		}
 
+		if (CaughtUpThisPass && CaughtUpThisPass->Contains(EachTag)) continue;
+
+		const auto* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+		const auto* Owner = GI ? GI->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+		const auto Activation = Owner ? Owner->ReadActivationVersion(EachTag) : 0;
+		const auto Outdated = [&] {
+			return (Owner && Owner->ReadActivationVersion(EachTag) != Activation) ||
+				(CaughtUpThisPass && CaughtUpThisPass->Contains(EachTag));
+		};
 		const FQuestCatchUpFanout::FTagReconstruction R = FQuestCatchUpFanout::ReconstructTag(EachTag, QuestTag, WorldState, QuestState);
 
 		for (const FQuestCatchUpFanout::FReconstructedEvent& Event : R.Events)
 		{
 			if (!StillBound()) return;
+			if (Outdated()) break;
 
 			switch (Event.EventType)
 			{
@@ -451,6 +457,7 @@ void UQuestObserverComponent::ReplayTag(FGameplayTag QuestTag, const FObservedQu
 					if (!Publish) break;
 					if (OnQuestActivated.IsBound()) OnQuestActivated.Broadcast(EachTag, R.MatchedChannel, R.Payload, R.PrereqStatus);
 					if (!StillBound()) return;
+			if (Outdated()) break;
 					BroadcastAnyQuestEvent(EachTag, R.MatchedChannel, EQuestLifecycleEventType::Activated, R.Payload);
 				}
 				break;
@@ -462,6 +469,7 @@ void UQuestObserverComponent::ReplayTag(FGameplayTag QuestTag, const FObservedQu
 					if (!Publish) break;
 					if (OnQuestEnabled.IsBound()) OnQuestEnabled.Broadcast(EachTag, R.MatchedChannel, R.Payload);
 					if (!StillBound()) return;
+			if (Outdated()) break;
 					BroadcastAnyQuestEvent(EachTag, R.MatchedChannel, EQuestLifecycleEventType::Enabled, R.Payload);
 				}
 				break;
@@ -473,6 +481,7 @@ void UQuestObserverComponent::ReplayTag(FGameplayTag QuestTag, const FObservedQu
 					if (!Publish) break;
 					if (OnQuestStarted.IsBound()) OnQuestStarted.Broadcast(EachTag, R.MatchedChannel, R.Payload, Event.RecoveredGiver);
 					if (!StillBound()) return;
+			if (Outdated()) break;
 					BroadcastAnyQuestEvent(EachTag, R.MatchedChannel, EQuestLifecycleEventType::Started, R.Payload, FGameplayTag(), Event.RecoveredGiver);
 				}
 				break;
@@ -494,6 +503,7 @@ void UQuestObserverComponent::ReplayTag(FGameplayTag QuestTag, const FObservedQu
 						if (!Publish) break;
 						if (OnQuestCompleted.IsBound()) OnQuestCompleted.Broadcast(EachTag, R.MatchedChannel, Event.OutcomeTag, R.Payload);
 						if (!StillBound()) return;
+			if (Outdated()) break;
 						BroadcastAnyQuestEvent(EachTag, R.MatchedChannel, EQuestLifecycleEventType::Completed, R.Payload, Event.OutcomeTag);
 					}
 				}
@@ -506,6 +516,7 @@ void UQuestObserverComponent::ReplayTag(FGameplayTag QuestTag, const FObservedQu
 					if (!Publish) break;
 					if (OnQuestDeactivated.IsBound()) OnQuestDeactivated.Broadcast(EachTag, R.MatchedChannel, R.Payload);
 					if (!StillBound()) return;
+			if (Outdated()) break;
 					BroadcastAnyQuestEvent(EachTag, R.MatchedChannel, EQuestLifecycleEventType::Deactivated, R.Payload);
 				}
 				break;
@@ -516,6 +527,7 @@ void UQuestObserverComponent::ReplayTag(FGameplayTag QuestTag, const FObservedQu
 					if (!Publish) break;
 					if (OnQuestBlocked.IsBound()) OnQuestBlocked.Broadcast(EachTag, R.MatchedChannel, R.Payload);
 					if (!StillBound()) return;
+			if (Outdated()) break;
 					BroadcastAnyQuestEvent(EachTag, R.MatchedChannel, EQuestLifecycleEventType::Blocked, R.Payload);
 				}
 				break;
@@ -524,6 +536,7 @@ void UQuestObserverComponent::ReplayTag(FGameplayTag QuestTag, const FObservedQu
 				break;
 			}
 		}
+		if (CaughtUpThisPass) CaughtUpThisPass->Add(EachTag);
 	}
 }
 

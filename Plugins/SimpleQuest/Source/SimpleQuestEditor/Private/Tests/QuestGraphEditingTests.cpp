@@ -4,6 +4,7 @@
 
 #include "Tests/QuestGraphFixture.h"
 #include "Tests/QuestEditingTestNode.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "EdGraphSchema_K2.h"
 #include "Engine/Blueprint.h"
 #include "Framework/Commands/GenericCommands.h"
@@ -3114,14 +3115,19 @@ bool FQuestRunStopsDuringFanOut::RunTest(const FString& Scenario)
 	return WithEntryTestWorld(*this, [&](UGameInstance& Instance, UWorld& World)
 	{
 		TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+		// This request belongs to the game, never to the interrupted objective.
+		auto* Manager = Instance.GetSubsystem<UQuestManagerSubsystem>();
+		if (!Manager) return false;
+		const auto Restart = bRestart ? Manager->PrepareRestart(Fixture.Graph) : FQuestCommandTicket{};
+		if (bRestart && !TestTrue(TEXT("Game accepted the restart request"), Restart.IsValid())) return false;
 		bool bEnded = false;
 		const auto EndRun = [&]
 		{
 			bEnded = true;
 			if (bReset)
 			{
-				USimpleQuestBlueprintLibrary::ResetQuestState(&World);
-				if (bRestart) USimpleQuestBlueprintLibrary::StartQuestline(&World, Fixture.Graph);
+				if (bRestart) TestTrue(TEXT("The game restart was applied"), Manager->SubmitReply(Restart));
+				else USimpleQuestBlueprintLibrary::ResetQuestState(&World);
 			}
 			else USimpleQuestBlueprintLibrary::EndQuestlineRun(&World, Fixture.Graph);
 		};

@@ -86,6 +86,7 @@ struct SIMPLEQUEST_API FQuestSavedPlacement
 	UPROPERTY(SaveGame) FQuestObjectiveRuntimeContext Input;
 	UPROPERTY(SaveGame) TSoftObjectPtr<AActor> Instigator;
 	UPROPERTY(SaveGame) bool bGiverGated = false;
+	UPROPERTY(SaveGame) bool bRequiresProgress = false;
 	UPROPERTY(SaveGame) bool bLive = false;
 	UPROPERTY(SaveGame) bool bOffered = false;
 	UPROPERTY(SaveGame) bool bWaiting = false;

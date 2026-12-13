@@ -11,6 +11,13 @@
 #include "Utilities/SimpleCoreLog.h"
 #include "SignalSubsystem.generated.h"
 
+// A feature owns the lifetime. SimpleCore knows nothing about quests.
+struct FSignalDeliveryDomain
+{
+	uint64 Generation = 0;
+	bool bCleanupOnly = false;
+};
+
 /**
  * One record per Subscribe* call. Handle is the unique unsubscribe key; Listener is the GC-safe back-reference used
  * to skip stale subscribers without invoking; Dispatcher is the typed unpack closure built at subscription time.
@@ -234,7 +241,13 @@ public:
         return Key == 0 ? 1 : Key;
     }
 
+	void BindLifetime(const UScriptStruct* Family, const TSharedRef<FSignalDeliveryDomain>& Lifetime)
+	{
+		Lifetimes.Add(Family, Lifetime);
+	}
+
 private:
+	TMap<const UScriptStruct*, TWeakPtr<FSignalDeliveryDomain>> Lifetimes;
     /**
      * Internal dispatcher for multichannel publishes. Channels assumed valid and deduplicated upstream, which
      * PublishMessageOnChannelsRaw enforces. Implements the deduplication-on / sibling-publish split based on bAllChannels.

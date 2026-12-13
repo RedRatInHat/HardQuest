@@ -254,7 +254,7 @@ void UQuestGiverComponent::OnQuestStartedEventReceived(FGameplayTag Channel, con
 	// PendingGiveBlockedHandles holds an entry only between this giver's GiveQuest call and its outcome, so its
 	// presence is what distinguishes "this giver gave it" from "something else started the same quest." Either
 	// this event or FQuestGiveBlockedEvent closes the cycle. GivenQuestTags is the history GetGivenQuests reads.
-	const bool bThisGiverGaveIt = PendingGiveBlockedHandles.Contains(Channel);
+	const bool bThisGiverGaveIt = Event.GiverActor.Get() == GetOwner() && PendingGiveBlockedHandles.Contains(Channel);
 	if (bThisGiverGaveIt)
 	{
 		GivenQuestTags.AddTag(Channel);

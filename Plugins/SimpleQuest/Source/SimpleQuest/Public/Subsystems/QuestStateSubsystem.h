@@ -512,7 +512,8 @@ public:
 
 private:
 	friend class UQuestManagerSubsystem;
-	friend class USimpleQuestBlueprintLibrary;
+	FSimpleQuestSaveSnapshot ReadRegistry() const;
+	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot);
 	/** Test-only: lets a fixture populate KnownQuests without standing up a manager and a compiled graph. */
 	friend class FQuestObserverDedupeTestAccess;
 	
@@ -524,6 +525,9 @@ private:
 	FSimpleMulticastDelegate OnSnapshotApplied;
 	bool bApplyingSnapshot = false;
 	uint64 SessionGeneration = 0;
+	FGuid ProjectionKey;
+	friend class UQuestObjective;
+	TSharedPtr<struct FSignalDeliveryDomain> Delivery;
 	bool bCapturingSnapshot = false;
 	
 	/**

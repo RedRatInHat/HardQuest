@@ -9,6 +9,10 @@
 #include "GameplayTagsManager.h"
 #include "SimpleQuestLog.h"
 #include "Events/QuestEntryRecordedEvent.h"
+#include "Events/QuestlineStartRequestEvent.h"
+#include "Events/QuestActivationGroupTriggeredEvent.h"
+#include "Events/QuestTriggerFiredEvent.h"
+#include "Events/QuestRewardGrantedEvent.h"
 #include "Events/QuestResolutionRecordedEvent.h"
 #include "Quests/QuestNodeBase.h"
 #include "Quests/Types/QuestDisplayDataRecord.h"
@@ -68,6 +72,18 @@ namespace
 void UQuestStateSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+	Collection.InitializeDependency<UWorldStateSubsystem>();
+	Collection.InitializeDependency<USignalSubsystem>();
+	Delivery = MakeShared<FSignalDeliveryDomain>();
+	if (auto* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
+	{
+		for (auto* Type : {FQuestEventBase::StaticStruct(), FQuestlineStartRequestEvent::StaticStruct(),
+			FQuestActivationGroupTriggeredEvent::StaticStruct(), FQuestTriggerFiredEvent::StaticStruct(),
+			FQuestRewardGrantedEvent::StaticStruct(), FWorldStateFactAddedEvent::StaticStruct(), FWorldStateFactRemovedEvent::StaticStruct()})
+			Signals->BindLifetime(Type, Delivery.ToSharedRef());
+	}
+	if (auto* State = GetGameInstance()->GetSubsystem<UWorldStateSubsystem>())
+		ProjectionKey = State->ReserveProjection(FQuestTagComposer::StateNamespace);
 	WorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddUObject(this, &UQuestStateSubsystem::HandleWorldCleanup);
 }
 
@@ -371,11 +387,19 @@ TArray<FQuestActivationBlocker> UQuestStateSubsystem::QueryQuestActivationBlocke
 
 FQuestPrereqStatus UQuestStateSubsystem::GetQuestPrereqStatus(FGameplayTag QuestTag) const
 {
-	if (const FQuestPrereqStatus* Cached = CachedPrereqStatus.Find(QuestTag))
+	const FQuestPrereqStatus* First = nullptr;
+	for (const auto Address : ResolveCanonicalTags(QuestTag))
 	{
-		return *Cached;
+		if (const auto* Prepared = CachedPrereqStatus.Find(Address))
+		{
+			if (Prepared->bSatisfied) return *Prepared;
+			if (!First) First = Prepared;
+		}
 	}
-	return FQuestPrereqStatus();
+	if (First) return *First;
+	FQuestPrereqStatus Unknown;
+	Unknown.bSatisfied = false;
+	return Unknown;
 }
 
 bool UQuestStateSubsystem::TryClaimCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, const FOriginatingEventID& Event)
@@ -765,10 +789,7 @@ void UQuestStateSubsystem::UpdateQuestPrereqStatus(FGameplayTag QuestTag, const 
 {
 	if (!QuestTag.IsValid()) return;
 
-	ForEachPerspective(QuestTag, [&](FGameplayTag Perspective)
-	{
-		CachedPrereqStatus.Add(Perspective, Status);
-	});
+	CachedPrereqStatus.Add(QuestTag, Status);
 	UE_LOG(LogSimpleQuestState, Verbose, TEXT("UQuestStateSubsystem::UpdateQuestPrereqStatus : '%s' bSatisfied=%d (leaves=%d)"),
 		*QuestTag.ToString(),
 		Status.bSatisfied ? 1 : 0,
@@ -780,10 +801,7 @@ void UQuestStateSubsystem::ClearQuestPrereqStatus(FGameplayTag QuestTag)
 {
 	if (!QuestTag.IsValid()) return;
 
-	ForEachPerspective(QuestTag, [&](FGameplayTag Perspective)
-	{
-		CachedPrereqStatus.Remove(Perspective);
-	});
+	CachedPrereqStatus.Remove(QuestTag);
 
 	OnAnyRegistryChanged.Broadcast();
 }
@@ -944,6 +962,18 @@ UQuestDisplayData* UQuestStateSubsystem::GetDisplayData(FGameplayTag Tag) const
 
 FSimpleQuestSaveSnapshot UQuestStateSubsystem::CaptureSnapshot() const
 {
+	if (auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
+	{
+		FSimpleQuestSaveSnapshot Snapshot;
+		Snapshot.Version = FSimpleQuestSaveSnapshot::InvalidVersion;
+		Manager->TryCaptureState(Snapshot, false);
+		return Snapshot;
+	}
+	return ReadRegistry();
+}
+
+FSimpleQuestSaveSnapshot UQuestStateSubsystem::ReadRegistry() const
+{
 	FSimpleQuestSaveSnapshot Snapshot;
 	Snapshot.Version = FSimpleQuestSaveSnapshot::CurrentVersion;
 
@@ -968,30 +998,25 @@ FSimpleQuestSaveSnapshot UQuestStateSubsystem::CaptureSnapshot() const
 
 bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapshot)
 {
+	if (auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
+		return Manager->ApplySession(Snapshot, false);
+	// Detached indices (editor tooling) have no game instance services to restore.
+	return ReplaceRegistry(Snapshot);
+}
+
+bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot)
+{
 	if (!FSimpleQuestSaveSnapshot::SupportsVersion(Snapshot.Version) || bApplyingSnapshot || bCapturingSnapshot) return false;
 	const TGuardValue<bool> Applying(bApplyingSnapshot, true);
 
 	// Unsupported layouts must be rejected before replacing the current world.
+	if (Delivery && Delivery->bCleanupOnly) return false;
 	++SessionGeneration;
+	if (Delivery) Delivery->Generation = SessionGeneration;
 	OnSnapshotApplying.Broadcast();
 
-	if (UGameInstance* GI = GetGameInstance())
-	{
-		if (UWorldStateSubsystem* WorldState = GI->GetSubsystem<UWorldStateSubsystem>())
-		{
-			// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
-			TMap<FGameplayTag, int32> Facts;
-			Facts.Reserve(Snapshot.WorldFacts.Num());
-			for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
-			{
-				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
-				RestoredCount = FMath::Max(RestoredCount, Count);
-			}
-			WorldState->RestoreFacts(Facts);   // Layer 1 - fires OnAnyFactChanged
-		}
-	}
-
 	QuestRefusals.Reset();
+	PathFactWriteEventIDs.Reset();
 	CachedPrereqStatus.Reset();
 	QuestResolutions = Snapshot.Resolutions;   // Layer 2 - direct overwrite of the histories
 	QuestEntries = Snapshot.Entries;
@@ -1016,6 +1041,22 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 	
 	// The facts arrived in one bulk swap, which publishes no per-fact events. Anything keeping a standing claim about them
 	// re-checks now (the manager forwards this to its prerequisite rules).
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (UWorldStateSubsystem* WorldState = GI->GetSubsystem<UWorldStateSubsystem>())
+		{
+			// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
+			TMap<FGameplayTag, int32> Facts;
+			Facts.Reserve(Snapshot.WorldFacts.Num());
+			for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
+			{
+				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
+				RestoredCount = FMath::Max(RestoredCount, Count);
+			}
+			WorldState->RestoreProjection(ProjectionKey, Facts);   // Layer 1 - fires OnAnyFactChanged
+		}
+	}
+
 	OnSnapshotApplied.Broadcast();
 
 	OnAnyRegistryChanged.Broadcast();           // the "registry mutated, refresh" signal
