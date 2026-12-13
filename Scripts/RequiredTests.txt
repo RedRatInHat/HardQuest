@@ -420,3 +420,11 @@ SimpleQuest.TagComposer.MakeStateFact
 SimpleQuest.TagComposer.PathFacts
 SimpleQuest.TagComposer.StripOutcomePrefix
 SimpleQuest.TagComposer.SwapNamespacePrefix
+SimpleUI.Typewriter.AppendDuringSkip
+SimpleUI.Typewriter.ClearDuringSkip
+SimpleUI.Typewriter.Instant
+SimpleUI.Typewriter.InterruptChar
+SimpleUI.Typewriter.InterruptStart
+SimpleUI.Typewriter.PauseAndRelease
+SimpleUI.Typewriter.ReplaceDuringSkip
+SimpleUI.Typewriter.TimedDwell
