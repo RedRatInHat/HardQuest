@@ -20,6 +20,10 @@ struct SIMPLEQUEST_API FQuestObjectiveRuntimeContext
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, SaveGame)
 	FQuestObjectiveActivationParams IncomingParams;
 
+	// Return address for this one give attempt. Gameplay Instigator is independent.
+	UPROPERTY(Transient) TWeakObjectPtr<AActor> Giver;
+	UPROPERTY(Transient) FGuid GiveRequestId;
+
 	/** How this activation was initiated. Framework-stamped - read it, never set it. */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, SaveGame)
 	EQuestActivationProvenance Provenance = EQuestActivationProvenance::Unknown;

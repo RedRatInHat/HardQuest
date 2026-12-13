@@ -379,6 +379,7 @@ private:
 	 * OnQuestStartedEventReceived to attribute the give to this giver.
 	 */
 	TMap<FGameplayTag, FDelegateHandle> PendingGiveBlockedHandles;
+	TMap<FGameplayTag, FGuid> PendingGiveRequests;
 
 	void UnsubscribePendingGiveBlocked(FGameplayTag QuestTag);
 

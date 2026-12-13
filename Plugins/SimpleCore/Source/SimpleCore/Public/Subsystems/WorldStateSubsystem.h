@@ -230,6 +230,7 @@ private:
 	TMap<FString, FGuid> Projections;
 	FGuid WriterFor(FGameplayTag Key) const;
 	uint64 LoadGeneration = 0;
+	TMap<FGuid, uint64> ProjectionGenerations;
 	struct FPendingProjection
 	{
 		int32 Depth = 0;
@@ -237,7 +238,7 @@ private:
 		TMap<FGameplayTag, bool> Before;
 	};
 	TMap<FGuid, FPendingProjection> PendingProjections;
-	void PublishProjection(const FPendingProjection& Pending, uint64 Generation);
+	void PublishProjection(FGuid Writer, const FPendingProjection& Pending, uint64 Generation);
     // Only populated while catch-up callbacks are running. Nested subscriptions have independent snapshots.
     TArray<TSet<FGameplayTag>> PublishedDuringReplay;
 };

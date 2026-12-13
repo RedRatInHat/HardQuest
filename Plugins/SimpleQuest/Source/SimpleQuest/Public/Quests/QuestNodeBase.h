@@ -186,10 +186,12 @@ public:
      */
     DECLARE_DYNAMIC_DELEGATE_TwoParams(FOnNodeActivationRefused, UQuestNodeBase*, Node, FGameplayTag, InContextualTag);
 
+protected:
     FOnNodeStarted OnNodeStarted;
     FOnNodeCompleted OnNodeCompleted;
     FOnNodeActivationRefused OnNodeActivationRefused;
 
+public:
     virtual UWorld* GetWorld() const override;
     
     /**
@@ -221,6 +223,7 @@ public:
      * Fired by utility nodes (SetBlocked, ClearBlocked, GroupSignalSetter, GroupSignalGetter) instead of OnNodeStarted/OnNodeCompleted.
      * Manager chains NextNodesOnForward without writing any lifecycle facts.
      */
+protected:
     FOnNodeForwardActivated OnNodeForwardActivated;
 
     /**
@@ -231,6 +234,7 @@ public:
     virtual void Activate(FGameplayTag InContextualTag);
     
     /** Resolve a raw, editor-time FName tag created by the graph compiler into the registered runtime FGameplayTag */
+public:
     void ResolveContextualTag(FName TagName);
 
     /**

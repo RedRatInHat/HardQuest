@@ -251,6 +251,11 @@ void UQuestManagerSubsystem::Trigger(FRoleCommand, TArray<FGameplayTag> Channels
 
 bool UQuestManagerSubsystem::AllowsGameplayCommand() const
 {
+    return AllowsReplacement() && Restore.Failed.IsEmpty() && Restore.Failure.IsEmpty();
+}
+
+bool UQuestManagerSubsystem::AllowsReplacement() const
+{
     const auto* State = QuestStateSubsystem.Get();
     return !State || (!State->bApplyingSnapshot && !(State->Delivery && State->Delivery->bCleanupOnly));
 }
@@ -294,6 +299,7 @@ bool UQuestManagerSubsystem::SubmitReply(FQuestCommandTicket Ticket)
     auto Domain = QuestStateSubsystem->Delivery;
     if (!Domain) return false;
     const TGuardValue<bool> Permit(Domain->bCleanupOnly, false);
+    if (!AllowsGameplayCommand()) return false;
     if (Action.Target.IsValid())
     {
         if (!HasPlacementWork(Action.Target)) return false;
@@ -336,10 +342,41 @@ bool UQuestManagerSubsystem::HasOutstandingAdvancement() const
     return !ActiveHolds.IsEmpty() || !ParkedActivations.IsEmpty() || !ReplayingActivations.IsEmpty();
 }
 
+FString UQuestManagerSubsystem::CheckEnvelope(const FSimpleQuestSaveSnapshot& Candidate)
+{
+    if (!FSimpleQuestSaveSnapshot::SupportsVersion(Candidate.Version)) return TEXT("Unsupported quest snapshot version");
+    if (Candidate.Version < 3) return {};
+    for (const auto& Pair : Candidate.RequiredPlacements)
+    {
+        const auto& Work = Pair.Value;
+        const auto Missing = [&](const TCHAR* Kind)
+        {
+            return FString::Printf(TEXT("%s in %s, placement %s"), Kind, *Work.Root.ToString(), *Pair.Key.ToString());
+        };
+        if (!Work.Placement.IsValid() || !Candidate.ActiveGraphs.Contains(Work.Root) ||
+            Pair.Key != MakeNodeSaveKey(Work.Root, Work.Placement)) return Missing(TEXT("Invalid placement identity"));
+        if (Work.bLive && Work.bOffered) return Missing(TEXT("Conflicting lifecycle"));
+        if (Work.bRequiresProgress && (!Work.bLive || !Candidate.ObjectiveStates.Contains(Pair.Key) ||
+            !Candidate.ObjectiveStates.FindChecked(Pair.Key).bHasState)) return Missing(TEXT("Missing required objective progress"));
+        if (Work.bWaiting != Candidate.DeferredActivations.Contains(Pair.Key) ||
+            Work.bCompleting != Candidate.DeferredCompletions.Contains(Pair.Key)) return Missing(TEXT("Inconsistent pending work"));
+    }
+    for (const auto& Pair : Candidate.ObjectiveStates)
+        if (!Candidate.RequiredPlacements.Contains(Pair.Key)) return TEXT("Unowned objective progress");
+    return {};
+}
+
 bool UQuestManagerSubsystem::ApplySession(const FSimpleQuestSaveSnapshot& Snapshot, bool OnTravel)
 {
-    if (!AllowsGameplayCommand()) return false;
-    if (!QuestStateSubsystem || !QuestStateSubsystem->ReplaceRegistry(Snapshot)) return false;
+    if (!AllowsReplacement() || !QuestStateSubsystem || QuestStateSubsystem->bCapturingSnapshot) return false;
+    // Reject malformed work before disarming the live run. Actual bindings remain a world-dependent check.
+    if (const FString Error = CheckEnvelope(Snapshot); !Error.IsEmpty())
+    {
+        RejectedSnapshot = Error;
+        return false;
+    }
+    if (!QuestStateSubsystem->ReplaceRegistry(Snapshot)) return false;
+    RejectedSnapshot.Reset();
     const auto Generation = GetSessionGeneration();
     StashPendingRestore(Snapshot);
     if (Generation != GetSessionGeneration()) return false;
@@ -354,7 +391,7 @@ bool UQuestManagerSubsystem::IsRestoreComplete() const
 
 EQuestSnapshotCaptureResult UQuestManagerSubsystem::SnapshotReadiness() const
 {
-    if (!QuestStateSubsystem || !Restore.Failed.IsEmpty()) return EQuestSnapshotCaptureResult::Unavailable;
+    if (!QuestStateSubsystem || !RejectedSnapshot.IsEmpty() || !Restore.Failed.IsEmpty()) return EQuestSnapshotCaptureResult::Unavailable;
     if (QuestStateSubsystem->bApplyingSnapshot || OperationDepth || bReplayingParkedActivations
         || !DeactivationCascades.IsEmpty() || !ChainRecursionTags.IsEmpty() || Restore.IsBusy() || !PendingQuestlineStarts.IsEmpty())
         return EQuestSnapshotCaptureResult::Busy;
@@ -531,7 +568,6 @@ void UQuestManagerSubsystem::Deinitialize()
         }
         EnablementWatchHandles.Reset();
         EnablementWatches.Reset();
-        RecentGiverActors.Reset();
     }
     if (QuestStateSubsystem)
     {
@@ -1327,7 +1363,7 @@ void UQuestManagerSubsystem::EndAllQuestlineRuns()
 
 void UQuestManagerSubsystem::ResetQuestState()
 {
-    if (!AllowsGameplayCommand()) return;
+    if (!AllowsReplacement()) return;
     if (!QuestStateSubsystem)
     {
         UE_LOG(LogSimpleQuestActivation, Warning, TEXT("ResetQuestState: no QuestStateSubsystem - nothing reset."));
@@ -1347,6 +1383,7 @@ void UQuestManagerSubsystem::ResetQuestState()
     if (!QuestStateSubsystem->ReplaceRegistry(FSimpleQuestSaveSnapshot())) return;
 
     // And nothing is left staged to restore over it on the next level load.
+    RejectedSnapshot.Reset();
     StashPendingRestore({}, {}, {});
     FinishRestoringRoles();
     DisarmRestoreOnNextLevelLoad();
@@ -1540,7 +1577,6 @@ UQuestManagerSubsystem::FQuestRunTeardownTally UQuestManagerSubsystem::TearDownR
         if (const FGameplayTag Tag = Instance->GetContextualTag(); Tag.IsValid())
         {
             if (!RetireWaits(Tag, CaptureRun(GetRunRoot(*Instance), Instance))) return Tally;
-            RecentGiverActors.Remove(Tag);
         }
         if (QuestStateSubsystem && Instance->IsA<UPrereqGateNode>())
         {
@@ -1746,6 +1782,7 @@ struct UQuestManagerSubsystem::FContinuation
 
 void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, const FQuestObjectiveActivationParams& Params)
 {
+    if (!AllowsGameplayCommand()) return;
     if (!Graph) return;
     const FQuestStateChange Updating(this);
     const uint64 Session = GetSessionGeneration();
@@ -2141,6 +2178,7 @@ bool UQuestManagerSubsystem::ValidateObligations(const UQuestlineGraph& Definiti
 FString UQuestManagerSubsystem::GetRestoreFailure() const
 {
     if (QuestStateSubsystem && QuestStateSubsystem->bApplyingSnapshot) return {};
+    if (!RejectedSnapshot.IsEmpty()) return RejectedSnapshot;
     if (!Restore.Failure.IsEmpty()) return Restore.Failure;
     if (!Restore.Failed.IsEmpty())
         return TEXT("Could not restore questline ") + Restore.Failed.CreateConstIterator()->ToString();
@@ -2440,7 +2478,7 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
 
 void UQuestManagerSubsystem::RestorePendingGraphs()
 {
-    if (!AllowsGameplayCommand()) return;
+    if (!AllowsReplacement()) return;
     const TArray<FSoftObjectPath> Paths = ConsumePendingRestoreGraphs();
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("RestorePendingGraphs: restoring %d stashed graph(s)."), Paths.Num());
     if (Paths.IsEmpty()) return;
@@ -2878,13 +2916,9 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
     {
         const auto* AcceptedParams = QuestNode ? &DrainedCascades.Last().IncomingParams : nullptr;
         FQuestEventPayload Context = AssembleEventContext(Node, FQuestObjectiveTriggerContext(), AcceptedParams);
-        AActor* GiverActor = nullptr;
-        
-        if (TWeakObjectPtr<AActor>* Found = RecentGiverActors.Find(Node->GetContextualTag()))
-        {
-            GiverActor = Found->Get();
-            RecentGiverActors.Remove(Node->GetContextualTag());
-        }
+        const auto* Origin = Step ? &Step->GetReceivedRuntimeContext() : (QuestNode ? &DrainedCascades.Last() : nullptr);
+        const auto Giver = Origin ? Origin->Giver : TWeakObjectPtr<AActor>{};
+        const auto RequestId = Origin ? Origin->GiveRequestId : FGuid{};
 
         // Suppress lifecycle-transition events for wrappers re-entering while already Live (loop-back wires,
         // fan-in re-entry, GiverGateSkipPathAware / ContainerReentry decisions). Both QuestActivatedEvent
@@ -2914,7 +2948,9 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
                 FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, FQuestActivatedEvent(Node->GetContextualTag(), Context, FQuestPrereqStatus{}));
                 if (!Operation.IsCurrent()) return;
             }
-            FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, FQuestStartedEvent(Node->GetContextualTag(), Context, GiverActor));
+            FQuestStartedEvent Started(Node->GetContextualTag(), Context, Giver.Get());
+            Started.GiveRequestId = RequestId;
+            FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Node, Started);
             if (!Operation.IsCurrent()) return;
             
             // Durable Started anchor on scope entry. Writing the anchor here - where the Started event already fires -
@@ -2955,7 +2991,7 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
                     Snapshot.Provenance,
                     Snapshot.IncomingParams,
                     NAME_None,
-                    Snapshot.IncomingParams.OriginatingEventID);
+                    Snapshot.IncomingParams.OriginatingEventID, Snapshot.Giver.Get());
                 UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("HandleOnNodeStarted: recorded Step entry for '%s' provenance=%s giver='%s'"),
                     *Node->GetContextualTag().ToString(),
                     *UEnum::GetValueAsString(Snapshot.Provenance),
@@ -3034,7 +3070,7 @@ void UQuestManagerSubsystem::HandleOnNodeStarted(UQuestNodeBase* Node, FGameplay
                     CascadeContext.Provenance,
                     CascadeContext.IncomingParams,
                     IncomingSourceTag,
-                    CascadeContext.IncomingParams.OriginatingEventID);
+                    CascadeContext.IncomingParams.OriginatingEventID, CascadeContext.Giver.Get());
                 UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("HandleOnNodeStarted: recorded entry for '%s' source='%s' outcome='%s' provenance=%s path='%s'"),
                     *QuestNode->GetContextualTag().ToString(),
                     *CascadeContext.IncomingParams.OriginTag.ToString(),
@@ -4197,7 +4233,6 @@ void UQuestManagerSubsystem::SetQuestDeactivated(FGameplayTag QuestTag, EDeactiv
             *QuestTag.ToString());
     }
     
-    RecentGiverActors.Remove(QuestTag);
     
 	UE_LOG(LogSimpleQuestActivation, Log, TEXT("SetQuestDeactivated: '%s' source=%s"),
 		*QuestTag.ToString(),
@@ -4509,6 +4544,7 @@ void UQuestManagerSubsystem::GiveEnabledQuests(UQuestGiverComponent& Giver, cons
 
 void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQuestGivenEvent& Event)
 {
+    if (!AllowsGameplayCommand()) return;
     const FGameplayTag QuestTag = Event.GetQuestTag();
     if (!QuestTag.IsValid()) return;
     if (Event.AcceptedTargets.IsSet() && !HasCurrentActivationTarget(*Event.AcceptedTargets)) return;
@@ -4525,7 +4561,9 @@ void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQ
     }
     if (!Blockers.IsEmpty())
     {
-        FQuestPublish::OnAllTagsForRequest(QuestSignalSubsystem, QuestTag, LoadedNodeInstances, FQuestGiveBlockedEvent(QuestTag, Blockers, Event.Params.Instigator.Get()));
+        FQuestGiveBlockedEvent Blocked(QuestTag, Blockers, Event.RequestId.IsValid() ? Event.Giver.Get() : Event.Params.Instigator.Get());
+        Blocked.GiveRequestId = Event.RequestId;
+        FQuestPublish::OnAllTagsForRequest(QuestSignalSubsystem, QuestTag, LoadedNodeInstances, Blocked);
 
         // Build the debug warning message, showing each blocker in a bulleted list, with sub-bullets for specific unmet prereq leaves
         FString Message = FString::Printf(TEXT("HandleGiveQuestEvent: '%s' refused - %d blocker%s:"),
@@ -4576,41 +4614,20 @@ void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQ
         const UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(CanonicalTag.GetTagName());
         if (!Instance || !IsOfferReady(CanonicalTag)) return;
 
-        if (Event.Params.Instigator.IsValid())
-        {
-            // Multi-perspective attribution: a give issued against one perspective tag must attribute the
-            // GiverActor regardless of which perspective HandleOnNodeStarted later sees as Node->GetContextual-
-            // Tag(). The same logical Step can have a ContextualTag from one graph perspective and aliases from
-            // others; ResolveCanonicalTags returns the perspective the give was authored against, which isn't
-            // necessarily the Instance's own ContextualTag. Write the giver to every tag the Instance is known
-            // by so the lookup hits regardless of which perspective surfaces at the FQuestStartedEvent publish.
-            RecentGiverActors.Add(CanonicalTag, Event.Params.Instigator);
-
-            const FGameplayTag InstanceContextualTag = Instance->GetContextualTag();
-            if (InstanceContextualTag.IsValid() && InstanceContextualTag != CanonicalTag)
-            {
-                RecentGiverActors.Add(InstanceContextualTag, Event.Params.Instigator);
-            }
-            for (const FGameplayTag& AliasTag : Instance->GetAssetScopedAliasTags())
-            {
-                if (AliasTag.IsValid() && AliasTag != CanonicalTag && AliasTag != InstanceContextualTag)
-                {
-                    RecentGiverActors.Add(AliasTag, Event.Params.Instigator);
-                }
-            }
-        }
-
         const auto Grant = ClearQuestPendingGiver(CanonicalTag);
         if (!IsCurrentRun(Grant)) return;
 
         FQuestObjectiveRuntimeContext Context;
         Context.IncomingParams = Event.Params;
+        Context.Giver = Event.RequestId.IsValid() ? Event.Giver : Event.Params.Instigator;
+        Context.GiveRequestId = Event.RequestId;
         ActivateWithContext(CanonicalTag.GetTagName(), EQuestActivationProvenance::GiverGate, MoveTemp(Context), NAME_None, true);
     });
 }
 
 void UQuestManagerSubsystem::HandleActivationRequest(FGameplayTag Channel, const FQuestActivationRequestEvent& Event)
 {
+    if (!AllowsGameplayCommand()) return;
     const FGameplayTag QuestTag = Event.GetQuestTag();
     if (!QuestTag.IsValid()) return;
 
@@ -4655,6 +4672,7 @@ void UQuestManagerSubsystem::HandleActivationRequest(FGameplayTag Channel, const
 
 void UQuestManagerSubsystem::HandleBlockRequest(FGameplayTag Channel, const FQuestBlockRequestEvent& Event)
 {
+    if (!AllowsGameplayCommand()) return;
     // Resolve input to canonical so the Blocked fact is written at the perspective queries alias-walk to find.
     // Without this, an alias-form input writes State.<alias>.Blocked which no query touches, and the quest
     // appears unblocked everywhere despite the request succeeding.
@@ -4696,6 +4714,7 @@ void UQuestManagerSubsystem::HandleBlockRequest(FGameplayTag Channel, const FQue
 
 void UQuestManagerSubsystem::HandleClearBlockRequest(FGameplayTag Channel, const FQuestClearBlockRequestEvent& Event)
 {
+    if (!AllowsGameplayCommand()) return;
     // Resolve input to canonical so the Blocked-fact clear lands at the perspective the write went to.
     const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag());
     if (!QuestTag.IsValid() || !WorldState) return;
@@ -4728,6 +4747,7 @@ void UQuestManagerSubsystem::HandleClearBlockRequest(FGameplayTag Channel, const
 
 void UQuestManagerSubsystem::HandleResolveRequest(FGameplayTag Channel, const FQuestResolveRequestEvent& Event)
 {
+    if (!AllowsGameplayCommand()) return;
     // Resolve input to canonical so IsTerminal and SetQuestResolved target the perspective state facts live at.
     const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag());
     if (!QuestTag.IsValid() || !WorldState) return;
@@ -4777,6 +4797,7 @@ void UQuestManagerSubsystem::HandleResolveRequest(FGameplayTag Channel, const FQ
 
 void UQuestManagerSubsystem::HandleQuestlineStartRequest(FGameplayTag Channel, const FQuestlineStartRequestEvent& Event)
 {
+    if (!Event.bRestoreFromSave && !AllowsGameplayCommand()) return;
     if (Event.Graph.IsNull())
     {
         UE_LOG(LogSimpleQuestActivation, Warning, TEXT("HandleQuestlineStartRequest: null graph reference, skipping"));
@@ -5256,6 +5277,7 @@ void UQuestManagerSubsystem::HandleGiverRegisteredEvent(FGameplayTag Channel, co
 
 void UQuestManagerSubsystem::HandleNodeDeactivationRequest(FGameplayTag Channel, const FQuestDeactivateRequestEvent& Event)
 {
+    if (!AllowsGameplayCommand()) return;
     if (!IsCurrentRun(Event.Run)) return;
     // Resolve input to canonical so SetQuestDeactivated's IsActiveLifecycle / fact-write paths target the
     // perspective state facts were actually written under. BP callers (DeactivateQuest helper) may pass any

@@ -25,7 +25,7 @@ class SIMPLEQUEST_API UQuestStep : public UQuestNodeBase
 	friend class FQuestlineGraphCompiler; 
 	friend class UQuestManagerSubsystem;
 
-public:
+private:
 	DECLARE_DYNAMIC_DELEGATE_TwoParams(FOnNodeProgress, UQuestStep*, Step, FQuestObjectiveTriggerContext, ProgressData);
 	FOnNodeProgress OnNodeProgress;
 
@@ -56,6 +56,7 @@ public:
 	
 	virtual void Activate(FGameplayTag InContextualTag) override;
 
+public:
 	virtual bool IsStepNode() const override { return true; }
 	
 	/**
@@ -66,6 +67,7 @@ public:
 	 * restored WorldState marks Live. IncomingParams is the caller's saved runtime input (FQuestEntryArrival::
 	 * ActivationParamsSnapshot); the Step's authored config re-derives here from its own UPROPERTYs.
 	 */
+private:
 	bool RestoreObjective(const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InContextualTag);
 
 protected:
@@ -108,7 +110,7 @@ protected:
 	TArray<FGameplayTag> AncestorContainerTags;
 
 	
-public:
+private:
 	/**
 	 * The runtime half of the activation context handed to the objective - the caller's IncomingParams plus the
 	 * framework-stamped Provenance and IncomingOutcomeTag. Set in ActivateInternal before OnNodeStarted fires, so

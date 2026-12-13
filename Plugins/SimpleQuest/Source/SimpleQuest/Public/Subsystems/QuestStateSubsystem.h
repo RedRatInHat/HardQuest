@@ -635,7 +635,7 @@ private:
 	    EQuestActivationProvenance Provenance,
 	    const FQuestObjectiveActivationParams& ActivationParamsSnapshot,
 	    FName PathIdentity,
-	    const FOriginatingEventID& OriginatingEventID = {});
+	    const FOriginatingEventID& OriginatingEventID = {}, AActor* Giver = nullptr);
 
 	void RecordActivationRefusal(FGameplayTag QuestTag, EQuestActivationBlocker Reason, double RefusalTime);
 

@@ -40,6 +40,8 @@ void UQuestObjective::OnObjectiveActivated_Implementation(const FQuestObjectiveA
 
 void UQuestObjective::DispatchOnObjectiveActivated(const FQuestObjectiveAuthoredConfig& Authored, const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InOwningStepTag)
 {
+	// Detached objects are also used for authoring previews. A live step initializes its instance once.
+	if (bIsReleased || bHasCompleted || OwningStepTag.IsValid()) return;
 	OwningStepTag = InOwningStepTag;
 	OnObjectiveActivated(Authored, Runtime);
 }

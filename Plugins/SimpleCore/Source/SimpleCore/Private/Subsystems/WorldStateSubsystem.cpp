@@ -177,7 +177,11 @@ void UWorldStateSubsystem::RestoreProjection(FGuid Writer, const TMap<FGameplayT
 	for (const auto& Pair : Snapshot)
 		if (CanReplace(Pair.Key)) Candidate.Add(Pair.Key, Pair.Value);
 	++LoadGeneration;
-	PendingProjections.Reset();
+	if (Writer.IsValid())
+	{
+		++ProjectionGenerations.FindOrAdd(Writer);
+		PendingProjections.Remove(Writer);
+	}
 	WorldFacts = MoveTemp(Candidate);
 	OnAnyFactChanged.Broadcast();
 }
@@ -190,7 +194,7 @@ void UWorldStateSubsystem::CommitProjection(FGuid Writer, const TArray<FGameplay
 
 	// Commit all perspectives before the first callback. A nested change can
 	// supersede a notification, but cannot leave a partially installed alias.
-	const auto Generation = LoadGeneration;
+	const auto Generation = ProjectionGenerations.FindRef(Writer);
 	FPendingProjection Immediate;
 	auto* Batch = PendingProjections.Find(Writer);
 	auto& Changes = Batch ? *Batch : Immediate;
@@ -206,7 +210,7 @@ void UWorldStateSubsystem::CommitProjection(FGuid Writer, const TArray<FGameplay
 			Changes.Order.Add(Tag);
 		}
 	}
-	if (!Batch) PublishProjection(Changes, Generation);
+	if (!Batch) PublishProjection(Writer, Changes, Generation);
 }
 
 UWorldStateSubsystem::FProjectionBatch::FProjectionBatch(UWorldStateSubsystem* Owner, FGuid Key)
@@ -214,7 +218,7 @@ UWorldStateSubsystem::FProjectionBatch::FProjectionBatch(UWorldStateSubsystem* O
 	if (!Owner || !Key.IsValid() || !Owner->Projections.FindKey(Key)) return;
 	State = Owner;
 	Writer = Key;
-	Generation = State->LoadGeneration;
+	Generation = State->ProjectionGenerations.FindRef(Writer);
 	++State->PendingProjections.FindOrAdd(Writer).Depth;
 }
 
@@ -227,21 +231,21 @@ void UWorldStateSubsystem::FProjectionBatch::Finish()
 {
 	auto* Owner = State;
 	State = nullptr;
-	if (!Owner || Generation != Owner->LoadGeneration) return;
+	if (!Owner || Generation != Owner->ProjectionGenerations.FindRef(Writer)) return;
 	auto* Batch = Owner->PendingProjections.Find(Writer);
 	if (!Batch || --Batch->Depth != 0) return;
 	auto Changes = MoveTemp(*Batch);
 	Owner->PendingProjections.Remove(Writer);
-	if (!Changes.Order.IsEmpty()) Owner->PublishProjection(Changes, Generation);
+	if (!Changes.Order.IsEmpty()) Owner->PublishProjection(Writer, Changes, Generation);
 }
 
-void UWorldStateSubsystem::PublishProjection(const FPendingProjection& Pending, uint64 Generation)
+void UWorldStateSubsystem::PublishProjection(FGuid Writer, const FPendingProjection& Pending, uint64 Generation)
 {
 	if (auto* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
 	{
 		for (const auto Tag : Pending.Order)
 		{
-			if (Generation != LoadGeneration) return;
+			if (Generation != ProjectionGenerations.FindRef(Writer)) return;
 			if (HasFact(Tag) == Pending.Before.FindChecked(Tag)) continue;
 			if (HasFact(Tag))
 			{
@@ -251,5 +255,5 @@ void UWorldStateSubsystem::PublishProjection(const FPendingProjection& Pending, 
 			else Signals->PublishMessage(Tag, FWorldStateFactRemovedEvent(Tag));
 		}
 	}
-	if (Generation == LoadGeneration) OnAnyFactChanged.Broadcast();
+	if (Generation == ProjectionGenerations.FindRef(Writer)) OnAnyFactChanged.Broadcast();
 }

@@ -505,7 +505,7 @@ void UQuestStateSubsystem::RecordEntry(
 	EQuestActivationProvenance Provenance,
 	const FQuestObjectiveActivationParams& ActivationParamsSnapshot,
 	FName PathIdentity,
-	const FOriginatingEventID& OriginatingEventID)
+	const FOriginatingEventID& OriginatingEventID, AActor* Giver)
 {
 	if (!QuestTag.IsValid()) return;
 
@@ -525,6 +525,7 @@ void UQuestStateSubsystem::RecordEntry(
 		Entry.EntrySequence = Sequence;
 		Entry.Provenance = Provenance;
 		Entry.ActivationParamsSnapshot = ActivationParamsSnapshot;
+		Entry.GiverRef = Giver;
 		Entry.InstigatorRef = ActivationParamsSnapshot.Instigator.Get();   // save-stable soft form of the live giver/instigator
 		Entry.PathIdentity = PathIdentity;
 
@@ -534,7 +535,7 @@ void UQuestStateSubsystem::RecordEntry(
 		}
 	});
 
-	const AActor* GiverActor = ActivationParamsSnapshot.Instigator.Get();
+	const AActor* GiverActor = Giver;
 	UE_LOG(LogSimpleQuestState, Log,
 	// t is printed to microseconds rather than hundredths because EntryTime is an ORDERING KEY, not just a
 	// readout: two entries in the same tick carry the bitwise-identical GetQuestTime stamp, and at two decimals
@@ -691,7 +692,7 @@ AActor* UQuestStateSubsystem::GetLastGiverActor(FGameplayTag QuestTag) const
 		{
 			if (Latest->Provenance == EQuestActivationProvenance::GiverGate)
 			{
-				return Latest->InstigatorRef.Get();
+				return Latest->GiverRef.IsNull() ? Latest->InstigatorRef.Get() : Latest->GiverRef.Get();
 			}
 			UE_LOG(LogSimpleQuestState, VeryVerbose, TEXT("GetLastGiverActor: '%s' - last start was %s, not a give; no giver"),
 				*QuestTag.ToString(), *UEnum::GetValueAsString(Latest->Provenance));

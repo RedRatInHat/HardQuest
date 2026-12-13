@@ -748,6 +748,9 @@ private:
     TSet<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
     FQuestCommandTicket Issue(FIssuedAction Action);
     bool AllowsGameplayCommand() const;
+    bool AllowsReplacement() const;
+    FString RejectedSnapshot;
+    static FString CheckEnvelope(const FSimpleQuestSaveSnapshot& Candidate);
     UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
     FQuestRunToken CaptureRun(UQuestlineGraph* Root, UQuestNodeBase* ActiveNode = nullptr) const;
 
@@ -1268,14 +1271,6 @@ private:
 	uint64 NextWatchRevision = 0;
 	TMap<FGameplayTag, FEnablementWatch> EnablementWatches;
 	TMap<FGameplayTag, TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles>> EnablementWatchHandles;
-
-	/**
-	 * Per-quest map of "the giver actor that initiated the most-recent successful give". Populated in
-	 * HandleGiveQuestEvent right before ActivateNodeByTag, consumed in HandleOnNodeStarted to populate the
-	 * GiverActor field on FQuestStartedEvent. Cleared on consumption so a subsequent non-giver activation
-	 * doesn't inherit a stale entry.
-	 */
-	TMap<FGameplayTag, TWeakObjectPtr<AActor>> RecentGiverActors;
 
 	/**
 	 * Tag-cycle guard for ChainToNextNodes recursion. Tracks tags currently mid-processing so the
