@@ -121,7 +121,14 @@ void DiffQuestContainerAgainstRow(const UStruct* Layout, const void* Container, 
 		void* Scratch = FMemory::Malloc(Prop->GetSize(), Prop->GetMinAlignment());
 		Prop->InitializeValue(Scratch);
 		Prop->CopyCompleteValue(Scratch, SeedPtr);
-		RestoreQuestCell(Prop, Scratch, Cell.Value);
+		if (!bAbsent && !RestoreQuestCell(Prop, Scratch, Cell.Value))
+		{
+			Prop->DestroyValue(Scratch);
+			FMemory::Free(Scratch);
+			OutPlan.Refusals.Add(FString::Printf(TEXT("row '%s' column '%s' cannot be read as %s (value '%s')"),
+				*Row.Key, *Column, *Prop->GetCPPType(), *DescribeValue(Cell.Value)));
+			continue;
+		}
 		const bool bIdentical = Prop->Identical(Scratch, LivePtr, PPF_None);
 		const FQuestDataValue Incoming = BuildQuestDataValue(Prop, Scratch, nullptr);
 		Prop->DestroyValue(Scratch);

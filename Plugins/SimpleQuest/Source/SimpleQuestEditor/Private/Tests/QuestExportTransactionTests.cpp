@@ -3,6 +3,7 @@
 #include "Graph/QuestlineGraphSchema.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
+#include "Misc/StringOutputDevice.h"
 #include "Misc/ScopeExit.h"
 #include "Resolver/QuestExportTransaction.h"
 #include "Resolver/QuestDataFormatIO.h"
@@ -115,6 +116,31 @@ bool FQuestExportTransactionContract::RunTest(const FString& Format)
     TestEqual(TEXT("Round trip must see changed author text"), CompareQuestExportFolders(
         Root / TEXT("A"), Root / TEXT("B"), TEXT("Fixture"), Extension), 1);
     return true;
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestVerificationRoundTrip, "SimpleQuest.Resolver.Verification",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+void FQuestVerificationRoundTrip::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+    Names = { TEXT("TSV"), TEXT("JSON") };
+    Commands = Names;
+}
+
+bool FQuestVerificationRoundTrip::RunTest(const FString& Format)
+{
+    const TCHAR* Path = TEXT("/SimpleQuest/QuickStart/Chapters/01_BasicTrigger/QL_Ch1_BasicTrigger.QL_Ch1_BasicTrigger");
+    const auto* Author = LoadObject<UQuestlineGraph>(nullptr, Path);
+    if (!TestNotNull(TEXT("Demo graph is installed"), Author)) return false;
+    const bool WasDirty = Author->GetOutermost()->IsDirty();
+    const auto Before = Author->GetCompiledNodes();
+    const FString Command = FString::Printf(TEXT("SimpleQuest.RoundTrip %s /Temp/Verification --format=%s"), Path, *Format);
+    FStringOutputDevice Report;
+    TestTrue(TEXT("Registered command executed"), IConsoleManager::Get().ProcessUserConsoleInput(*Command, Report, nullptr));
+    TestTrue(TEXT("Both comparisons succeeded during this invocation"), Report.Contains(TEXT("authored PASS (0), compiled PASS (0)")));
+    TestEqual(TEXT("Authored package did not change"), Author->GetOutermost()->IsDirty(), WasDirty);
+    TestTrue(TEXT("Compiled instances were not replaced"), Before.OrderIndependentCompareEqual(Author->GetCompiledNodes()));
+    return !HasAnyErrors();
 }
 
 #endif

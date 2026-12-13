@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestInPlacePlanner.h"
+#include "ISimpleQuestEditorModule.h"
 #include "Resolver/QuestBundleTransforms.h"
 
 #include "Quests/QuestlineGraph.h"
@@ -171,6 +172,8 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 				continue;
 			}
 
+			FQuestNodePlanEntry Validation;
+			DiffQuestObjectAgainstRow(ResolveQuestBundleClass(Entry.ClassName)->GetDefaultObject(), Row, FString(), Validation, OutPlan, Policies);
 			Entry.Action = EQuestNodePlanAction::Create;
 			// A create has nothing to ask, so this is whatever the source volunteered - often nothing, which is honest.
 			Entry.Label = Row.Get(TEXT("NodeLabel"));
@@ -251,7 +254,7 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 	// rather than looking rewired. Without this a source that only re-points a "next" column reports no change at all,
 	// and a synthesized gate appears as a CREATE while the edges that make it function stay invisible.
 	{
-		const TUniquePtr<FQuestlineGraphTraversalPolicy> Policy = MakeUnique<FQuestlineGraphTraversalPolicy>();
+		const auto* Policy = &ISimpleQuestEditorModule::Get().GetTraversalPolicy();
 		TArray<FQuestDataEdge> LiveEdges;
 		TArray<FQuestDataEdge> ProtectedEdges;
 		for (const TPair<FString, const UQuestlineNodeBase*>& Pair : NodeByGuid)

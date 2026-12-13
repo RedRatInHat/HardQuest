@@ -78,6 +78,9 @@ public:
      */
 	virtual bool Compile(UQuestlineGraph* InGraph);
 
+	/** Run normal diagnostics on a transient reconstruction without claiming the author's identity. */
+	bool CompileForVerification(UQuestlineGraph& Copy, const UQuestlineGraph& Author);
+
 protected:
 	/**
 	 * Compiles one graph level. Assigns QuestContentGuid and ContextualTag to all content node CDOs, then resolves output pin
@@ -158,7 +161,7 @@ protected:
 	 * 
 	 * For creating new node types, prefer to subclass UQuestlineNodeBase and override internal classification methods such as IsExitNode, etc.
 	 */
-	TUniquePtr<FQuestlineGraphTraversalPolicy> TraversalPolicy;
+	// Resolved through ISimpleQuestEditorModule, also for already open graphs.
 	
 	virtual void RegisterCompiledTags(UQuestlineGraph* InGraph);
 
@@ -222,6 +225,8 @@ private:
 	TMap<FName, FGraphExitRoutes> GraphExitRoutes;
 	TMap<FString, TArray<FName>> EntryDeactivationsByScope;
 	TMap<UQuest*, FName> LinkedAssetIdentities;
+	const UQuestlineGraph* VerificationCopy = nullptr;
+	const UQuestlineGraph* VerificationAuthor = nullptr;
 	TMap<FName, FSoftObjectPath> CompileIdentityOwners;
 	bool ValidateIdentityOwner(const UQuestlineGraph& Source, const FString& Prefix, const UEdGraphNode* Placement = nullptr);
 

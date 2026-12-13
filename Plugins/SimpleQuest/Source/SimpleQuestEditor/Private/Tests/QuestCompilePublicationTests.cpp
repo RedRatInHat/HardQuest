@@ -3986,6 +3986,68 @@ bool FQuestRestoreVersionContract::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestMultiPrereqTest, "SimpleQuest.Compile.Topology.SingleCondition", QuestCompilePublicationTests::Flags)
+bool FQuestMultiPrereqTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Temp/") + UniqueName()));
+	Source.Graph->SetQuestlineID(UniqueName());
+	auto& Root = *Source.Graph->QuestlineEdGraph;
+	auto* First = StartFirst(*Source.Graph);
+	if (!First) return false;
+	auto* A = AddNode<UQuestlineNode_PrerequisiteFactTag>(Root);
+	auto* B = AddNode<UQuestlineNode_PrerequisiteFactTag>(Root);
+	A->FactTag = B->FactTag = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	if (!Wire(A, TEXT("Exit"), First, TEXT("Prerequisites"))) return false;
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Source.Graph)) return false;
+	const auto Published = Source.Graph->GetCompiledNodes();
+	TestFalse(TEXT("Interactive schema refuses a second wire"), Wire(B, TEXT("Exit"), First, TEXT("Prerequisites")));
+	B->FindPinChecked(TEXT("Exit"))->MakeLinkTo(First->FindPinChecked(TEXT("Prerequisites")));
+	AddExpectedMessagePlain(TEXT("Multiple prerequisite sources"), EAutomationExpectedMessageFlags::Contains, 1);
+	TestFalse(TEXT("Serialized assets have the same constraints"), Compiler.Compile(Source.Graph));
+	TestTrue(TEXT("Reject before publication"), Published.OrderIndependentCompareEqual(Source.Graph->GetCompiledNodes()));
+	return !HasAnyErrors();
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestPolicyLifetimeTest, "SimpleQuest.Compile.Topology.Extension", QuestCompilePublicationTests::Flags)
+bool FQuestPolicyLifetimeTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	struct FProbePolicy final : FQuestlineGraphTraversalPolicy
+	{
+		explicit FProbePolicy(int32& Visits) : Count(Visits) {}
+		virtual bool IsContentNode(const UEdGraphNode* Node) const override
+		{
+			++Count;
+			return FQuestlineGraphTraversalPolicy::IsContentNode(Node);
+		}
+		int32& Count;
+	};
+	auto& Module = ISimpleQuestEditorModule::Get();
+	FQuestlineGraphCompiler OpenCompiler;
+	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Temp/") + UniqueName()));
+	Source.Graph->SetQuestlineID(UniqueName());
+	int32 Visits = 0;
+	{
+		Module.RegisterTraversalPolicyFactory(FQuestTraversalFactory::CreateLambda(
+			[&Visits]() -> TUniquePtr<FQuestlineGraphTraversalPolicy> { return MakeUnique<FProbePolicy>(Visits); }));
+		ON_SCOPE_EXIT { Module.UnregisterTraversalPolicyFactory(); };
+		if (!StartFirst(*Source.Graph)) return false;
+		auto* Policy = &Module.GetTraversalPolicy();
+		TestTrue(TEXT("Compile using already open compiler"), OpenCompiler.Compile(Source.Graph));
+		TestTrue(TEXT("Classification reached registered implementation"), Visits > 0);
+		TestTrue(TEXT("One policy per configuration"), Policy == &Module.GetTraversalPolicy());
+	}
+	const int32 End = Visits;
+	TestTrue(TEXT("Open compiler returns to stock rules"), OpenCompiler.Compile(Source.Graph));
+	TestEqual(TEXT("Removed factory has no further callbacks"), Visits, End);
+	return !HasAnyErrors();
+}
+
+
 // -QuestProbe=Write:<guid> and Read:<guid> exercise the very same contract across editor processes.
 // A normal run keeps the bytes in memory and still uses two independent game instances.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResumeAfterExit, "SimpleQuest.Save.Schema.Continuation", QuestCompilePublicationTests::Flags)

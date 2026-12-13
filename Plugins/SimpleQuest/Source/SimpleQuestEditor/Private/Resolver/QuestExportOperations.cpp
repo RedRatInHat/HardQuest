@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestExportOperations.h"
+#include "ISimpleQuestEditorModule.h"
 
 #include "Engine/DataTable.h"
 #include "HAL/FileManager.h"
@@ -143,7 +144,7 @@ bool QuestExport_BuildBundle(const FQuestExportRequest& Request, FQuestDataBundl
 		return false;
 	}
 
-	const TUniquePtr<FQuestlineGraphTraversalPolicy> Policy = MakeUnique<FQuestlineGraphTraversalPolicy>();
+	const auto* Policy = &ISimpleQuestEditorModule::Get().GetTraversalPolicy();
 
 	// Questline-self row: the asset's own authored fields (QuestlineID / DisplayName / Description / DisplayData /
 	// ResettableReplay as columns; QuestlineRewards explodes through the instanced recursion into one reward-set row per

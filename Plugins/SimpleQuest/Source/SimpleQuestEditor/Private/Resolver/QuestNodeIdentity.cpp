@@ -3,6 +3,7 @@
 
 #include "Resolver/QuestNodeIdentity.h"
 #include "QuestGraphBuilder.h"
+#include "Graph/QuestTopology.h"
 #include "SimpleQuestLog.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
@@ -284,6 +285,7 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 {
 	TMap<FString, FQuestDataEdge> LiveById;
 
+	TMap<const UEdGraphPin*, TSet<FString>> ProjectedSources;
 	auto Canonical = [&](const FQuestDataEdge& Edge, bool bIncoming)
 	{
 		const FString* From = GuidByKey.Find(Edge.From);
@@ -308,6 +310,15 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 			if (!Destination) Destination = NodeByGuid.FindRef(Result.To);
 			const UEdGraphPin* Input = Destination ? ResolveQuestInput(*Destination, Pin->PinType.PinCategory, Edge.Type,
 				EQuestInputUse::Preview) : nullptr;
+			// A combinator's inputs form a bank. The resolver assigns its next vacant slot on connect.
+			if (bIncoming && Input && OutRefusals && !QuestTopology::IsConditionSlot(*Input))
+			{
+				auto& Sources = ProjectedSources.FindOrAdd(Input);
+				Sources.Add(Result.From + TEXT(".") + Pin->PinName.ToString());
+				if (QuestTopology::OverCapacity(*Input, Sources.Num()))
+					OutRefusals->AddUnique(FString::Printf(TEXT("Multiple prerequisite sources on %s.%s"),
+						*Edge.To, *Input->PinName.ToString()));
+			}
 			if (bIncoming && Selector.ExplicitTarget.IsNone())
 			{
 				if (Input) TargetCategory = Input->PinType.PinCategory;

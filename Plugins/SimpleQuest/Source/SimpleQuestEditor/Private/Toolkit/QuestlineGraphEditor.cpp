@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Toolkit/QuestlineGraphEditor.h"
+#include "Utilities/QuestCompilation.h"
 #include "Misc/ScopeExit.h"
 
 #include "DesktopPlatformModule.h"
@@ -586,16 +587,10 @@ void FQuestlineGraphEditor::CompileQuestlineGraphForEdit(bool bDeferTagRenamesUn
     {
         if (!Graph) return;
 
-        TUniquePtr<FQuestlineGraphCompiler> Compiler = ISimpleQuestEditorModule::Get().CreateCompiler();
-        const bool bSuccess = Compiler->Compile(Graph);
-
-        if (bSuccess)
-        {
-            auto& Module = ISimpleQuestEditorModule::Get();
-            Module.RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames());
-            if (!bDeferTagRenamesUntilSave) Module.AccumulateCompiledDisplay(Graph);
-            if (!bIsPrimary) ++NeighborSuccessCount;
-        }
+        FQuestCompilation Compilation(*Graph, bDeferTagRenamesUntilSave ? EQuestCompilationMode::Save : EQuestCompilationMode::Edit);
+        const auto& Compiler = Compilation.Compiler;
+        const bool bSuccess = Compilation.bPublished;
+        if (bSuccess && !bIsPrimary) ++NeighborSuccessCount;
         TotalErrors += Compiler->GetNumErrors();
         TotalWarnings += Compiler->GetNumWarnings();
 
@@ -605,7 +600,7 @@ void FQuestlineGraphEditor::CompileQuestlineGraphForEdit(bool bDeferTagRenamesUn
             CompilerLog.AddMessages(Compiler->GetMessages());
         }
 
-        ISimpleQuestEditorModule::Get().OnQuestlineCompiled().Broadcast(Graph->GetOutermost()->GetName(), bSuccess);
+        Compilation.Finish();
     };
 
     // Compile linked graphs in the same batch. A Save publishes only the packages Unreal writes successfully.

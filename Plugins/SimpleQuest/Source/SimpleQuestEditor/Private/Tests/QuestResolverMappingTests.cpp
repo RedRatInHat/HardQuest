@@ -4677,39 +4677,45 @@ bool FQuestResolver_RowApplyRefusesWholesale::RunTest(const FString& Parameters)
 // carries the AUTHORED name. The failure mode is silent: a miss reads as "this column matches no property", which is a
 // legitimate thing to say about a column that genuinely has none - so the differ compared NOTHING and reported no
 // changes, which looks exactly like agreement.
+namespace
+{
+	struct FResolverStringField
+	{
+		TStrongObjectPtr<UUserDefinedStruct> Struct;
+		FStrProperty* Field = nullptr;
+		FString Authored;
+	};
+
+	FResolverStringField MakeResolverStringField(FAutomationTestBase& Verify, FName Name)
+	{
+		FResolverStringField Result;
+		Result.Struct.Reset(FStructureEditorUtils::CreateUserDefinedStruct(GetTransientPackage(), Name, RF_Transient));
+		auto* Struct = Result.Struct.Get();
+		if (!Verify.TestNotNull(TEXT("A Blueprint struct can be created"), Struct)) return {};
+		FEdGraphPinType StringType;
+		StringType.PinCategory = UEdGraphSchema_K2::PC_String;
+		if (!Verify.TestTrue(TEXT("A string member can be added"), FStructureEditorUtils::AddVariable(Struct, StringType))) return {};
+		for (TFieldIterator<FProperty> It(Struct); It; ++It)
+		{
+			if (auto* Field = CastField<FStrProperty>(*It)) { Result.Field = Field; break; }
+		}
+		if (!Verify.TestNotNull(TEXT("The string member is reflected"), Result.Field)) return {};
+		Result.Authored = Struct->GetAuthoredNameForField(Result.Field);
+		if (!Verify.TestNotEqual(TEXT("A Blueprint struct's property name differs from its authored name"),
+			Result.Field->GetName(), Result.Authored)) return {};
+		return Result;
+	}
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ColumnsResolveByAuthoredNameOnBlueprintStructs,
 	"SimpleQuest.Resolver.ColumnsResolveByAuthoredNameOnBlueprintStructs", TestFlags)
 bool FQuestResolver_ColumnsResolveByAuthoredNameOnBlueprintStructs::RunTest(const FString& Parameters)
 {
-	UUserDefinedStruct* Struct = FStructureEditorUtils::CreateUserDefinedStruct(
-		GetTransientPackage(), TEXT("S_ResolverAuthoredNameProbe"), RF_Transient);
-	if (!TestNotNull(TEXT("A Blueprint struct can be created"), Struct)) { return false; }
-	Struct->AddToRoot();
-
-	FEdGraphPinType StringType;
-	StringType.PinCategory = UEdGraphSchema_K2::PC_String;
-	TestTrue(TEXT("A string member can be added"), FStructureEditorUtils::AddVariable(Struct, StringType));
-
-	// Found by TYPE rather than by name, so this depends on nothing about how UE names a fresh member.
-	FStrProperty* StringProp = nullptr;
-	for (TFieldIterator<FProperty> It(Struct); It; ++It)
-	{
-		if (FStrProperty* S = CastField<FStrProperty>(*It)) { StringProp = S; break; }
-	}
-	if (!TestNotNull(TEXT("The string member is reflected"), StringProp)) { Struct->RemoveFromRoot(); return false; }
-
-	const FString Authored = Struct->GetAuthoredNameForField(StringProp);
-
-	// THE FIXTURE'S OWN PRECONDITION, asserted rather than assumed. If UE ever stops mangling, every assertion below
-	// would still pass while testing nothing at all - which is precisely the failure this test exists to prevent.
-	if (!TestNotEqual(TEXT("A Blueprint struct's property name differs from its authored name"),
-		StringProp->GetName(), Authored))
-	{
-		AddError(TEXT("This fixture no longer exhibits the divergence it was built to cover - the test is inert, not passing."));
-		Struct->RemoveFromRoot();
-		return false;
-	}
-
+	const auto Fixture = MakeResolverStringField(*this, TEXT("S_ResolverAuthoredNameProbe"));
+	if (!Fixture.Field) return false;
+	auto* Struct = Fixture.Struct.Get();
+	auto* StringProp = Fixture.Field;
+	const FString Authored = Fixture.Authored;
 	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_AuthoredNameProbe"), RF_Transactional);
 	Table->RowStruct = Struct;
 	Table->AddToRoot();
@@ -4765,7 +4771,6 @@ bool FQuestResolver_ColumnsResolveByAuthoredNameOnBlueprintStructs::RunTest(cons
 	}
 
 	Table->RemoveFromRoot();
-	Struct->RemoveFromRoot();
 	return true;
 }
 
@@ -5250,34 +5255,11 @@ bool FQuestResolver_EnumeratedColumnsUseAuthoredNames::RunTest(const FString& Pa
 	// The PLANNER matching authored names is covered next door. This covers the other end of the same fact: what the
 	// column ENUMERATOR offers a designer to pick from. The two must agree, because a picker that offers a name the
 	// planner cannot resolve produces a recipe that refuses every row of the struct it was built against.
-	UUserDefinedStruct* Struct = FStructureEditorUtils::CreateUserDefinedStruct(
-		GetTransientPackage(), TEXT("S_ResolverEnumeratedNameProbe"), RF_Transient);
-	if (!TestNotNull(TEXT("A Blueprint struct can be created"), Struct)) { return false; }
-	Struct->AddToRoot();
-
-	FEdGraphPinType StringType;
-	StringType.PinCategory = UEdGraphSchema_K2::PC_String;
-	TestTrue(TEXT("A string member can be added"), FStructureEditorUtils::AddVariable(Struct, StringType));
-
-	FStrProperty* StringProp = nullptr;
-	for (TFieldIterator<FProperty> It(Struct); It; ++It)
-	{
-		if (FStrProperty* S = CastField<FStrProperty>(*It)) { StringProp = S; break; }
-	}
-	if (!TestNotNull(TEXT("The string member is reflected"), StringProp)) { Struct->RemoveFromRoot(); return false; }
-
-	const FString Authored = Struct->GetAuthoredNameForField(StringProp);
-	const FString Internal = StringProp->GetName();
-
-	// THE FIXTURE'S OWN PRECONDITION, asserted rather than assumed - the same guard the planner-side test carries. If UE
-	// ever stops mangling, the assertions below would all pass while distinguishing nothing.
-	if (!TestNotEqual(TEXT("A Blueprint struct's property name differs from its authored name"), Internal, Authored))
-	{
-		AddError(TEXT("This fixture no longer exhibits the divergence it was built to cover - the test is inert, not passing."));
-		Struct->RemoveFromRoot();
-		return false;
-	}
-
+	const auto Fixture = MakeResolverStringField(*this, TEXT("S_ResolverEnumeratedNameProbe"));
+	if (!Fixture.Field) return false;
+	auto* Struct = Fixture.Struct.Get();
+	const FString Internal = Fixture.Field->GetName();
+	const FString Authored = Fixture.Authored;
 	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_EnumeratedNameProbe"), RF_Transactional);
 	Table->RowStruct = Struct;
 	Table->AddToRoot();
@@ -5291,8 +5273,31 @@ bool FQuestResolver_EnumeratedColumnsUseAuthoredNames::RunTest(const FString& Pa
 	TestFalse(TEXT("...and not the internal one"), Columns.Columns.Contains(FName(*Internal)));
 
 	Table->RemoveFromRoot();
-	Struct->RemoveFromRoot();
 	return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestTypedPreviewContract, "SimpleQuest.Resolver.Plan.InvalidCell",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FQuestTypedPreviewContract::RunTest(const FString&)
+{
+	auto* Graph = NewObject<UQuestlineGraph>();
+	Graph->SetQuestlineID(TEXT("Unchanged"));
+	FQuestDataRow Row;
+	Row.Key = TEXT("ExampleRow");
+	FQuestDataValue Invalid;
+	Invalid.Kind = EQuestDataValueKind::Text;
+	Invalid.Text = FText::FromString(TEXT("localized"));
+	Row.Cells.Add(TEXT("QuestlineID"), Invalid);
+	FQuestNodePlanEntry Entry;
+	FQuestInPlacePlan Plan;
+	DiffQuestObjectAgainstRow(Graph, Row, TEXT(""), Entry, Plan);
+	TestTrue(TEXT("Refusal names row and column"), Plan.Refusals.ContainsByPredicate([](const FString& Why)
+	{
+		return Why.Contains(TEXT("ExampleRow")) && Why.Contains(TEXT("QuestlineID"));
+	}));
+	TestTrue(TEXT("No property changes proposed"), Entry.Changes.IsEmpty());
+	return !HasAnyErrors();
 }
 
 #endif // WITH_DEV_AUTOMATION_TESTS

@@ -53,6 +53,6 @@ UEdGraphPin* ResolveQuestInput(const UEdGraphNode& Node, FName SourceCategory, c
 
 UEdGraphPin* ResolveQuestDestPin(UEdGraphNode* Node, FName SourceCategory, const FString& EdgeType);
 
-/** Connect every edge in the bundle, resolving both endpoints by key and both pins by category. Warns and skips on a miss. */
-void WireQuestEdges(const FQuestDataBundle& Bundle, const TMap<FString, UEdGraphNode*>& NodeByKey,
-					const TSet<FString>& ConsumedChildKeys, TArray<FString>& Warnings);
+/** Connect every edge in the bundle, resolving both endpoints by key and both pins by category. Refuses unresolved or invalid links. */
+bool WireQuestEdges(const FQuestDataBundle& Bundle, const TMap<FString, UEdGraphNode*>& NodeByKey,
+					const TSet<FString>& ConsumedChildKeys, TArray<FString>& Warnings, FString& Error);

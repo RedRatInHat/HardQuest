@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestInPlaceApply.h"
+#include "Graph/QuestTopology.h"
 
 #include "CoreGlobals.h"
 #include "EdGraph/EdGraph.h"
@@ -620,13 +621,12 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			}
 			if (SourcePin->LinkedTo.Contains(DestPin)) continue;
 
-			const UEdGraphSchema* Schema = (*FromNode)->GetSchema();
-			const FPinConnectionResponse Response = Schema->CanCreateConnection(SourcePin, DestPin);
-			if (Response.Response != CONNECT_RESPONSE_MAKE || !Schema->TryCreateConnection(SourcePin, DestPin))
+			FString Reason;
+			if (!QuestTopology::Connect(SourcePin, DestPin, Reason))
 			{
 				OutResult.bRefused = true;
 				OutResult.Skipped.Add(FString::Printf(TEXT("Cannot connect %s %s %s: %s"),
-					*Edge.From, *Edge.Type, *Edge.To, *Response.Message.ToString()));
+					*Edge.From, *Edge.Type, *Edge.To, *Reason));
 				return;
 			}
 			++OutResult.EdgesChanged;

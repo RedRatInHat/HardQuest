@@ -60,7 +60,7 @@ namespace
 		}
 	}
 
-	void RoundTripCmd(const TArray<FString>& Args)
+	void RoundTripCmd(const TArray<FString>& Args, FOutputDevice& Output)
 	{
 		if (Args.Num() < 2)
 		{
@@ -70,8 +70,16 @@ namespace
 		const FString AssetPath = Args[0];
 		const TUniquePtr<ISimpleQuestDataFormat> Format = MakeQuestDataFormat(Args, TEXT("RoundTrip"));
 	if (!Format) return;
-	UQuestlineGraph* Src = LoadObject<UQuestlineGraph>(nullptr, *AssetPath);
-	if (!Src || !ISimpleQuestEditorModule::Get().CreateCompiler()->Compile(Src))
+	const auto* Author = LoadObject<UQuestlineGraph>(nullptr, *AssetPath);
+	if (!Author) { UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip: asset not found %s"), *AssetPath); return; }
+	UPackage* Stage = CreatePackage(*(TEXT("/Temp/QuestSource_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+	Stage->SetFlags(RF_Transient);
+	// Preserve identity and the list of owned compiled subobjects, exactly as for an instance.
+	// Normal content duplication forgets this list to create a new author, leaving old names occupied.
+	auto* Src = Cast<UQuestlineGraph>(StaticDuplicateObject(Author, Stage, Author->GetFName(),
+		RF_AllFlags & ~(RF_Public | RF_Standalone), nullptr, EDuplicateMode::PIE));
+	if (Src) Src->ClearFlags(RF_Public | RF_Standalone);
+	if (!Src || !ISimpleQuestEditorModule::Get().CreateCompiler()->CompileForVerification(*Src, *Author))
 	{
 		UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip: cannot compile '%s'."), *AssetPath);
 		return;
@@ -109,7 +117,7 @@ namespace
 	FQuestCreateOutcome Copy;
 	if (!Export(Src, SrcFolder, SrcDump) ||
 		!QuestImport_ReadAndValidate(Input, nullptr, Bundle, Rows, Keys, Warnings, Error) ||
-		!QuestImport_CreateFromBundle(Bundle, Rows, TEXT("/Temp/Verification_") + Run, TEXT(""), Copy, Warnings, Error, true) ||
+		!QuestImport_CreateFromBundle(Bundle, Rows, TEXT("/Temp/Verification_") + Run, TEXT(""), Copy, Warnings, Error, Author) ||
 		!Copy.bCompiled || !Copy.Graph || !Export(Copy.Graph, RtFolder, RtDump))
 	{
 		UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip %s ABORTED: %s"), *Run, *Error);
@@ -118,7 +126,7 @@ namespace
 	UE_LOG(LogSimpleQuestResolver, Log, TEXT("RoundTrip evidence: %s"), *Root);
 	const int32 AuthoredMiss = CompareQuestExportFolders(SrcFolder, RtFolder, FString(), Format->FileExtension());
 	const int32 CompiledMiss = CompareQuestCompiledDumps(SrcDump, RtDump, FString());
-	UE_LOG(LogSimpleQuestResolver, Log, TEXT("==== RoundTrip '%s': authored %s (%d), compiled %s (%d) ===="),
+	Output.Logf(TEXT("==== RoundTrip '%s': authored %s (%d), compiled %s (%d) ===="),
 			*OriginalID,
 			AuthoredMiss == 0 ? TEXT("PASS") : TEXT("FAIL"), AuthoredMiss,
 			CompiledMiss == 0 ? TEXT("PASS") : TEXT("FAIL"), CompiledMiss);
@@ -235,7 +243,7 @@ static FAutoConsoleCommand GRoundTripCmd(
 	TEXT("Full round-trip check on a questline — export, import (_RT), dump both, then report two diffs: AUTHORED "
 		"(the export folders) and COMPILED (the compiled-model dumps), each _RT-normalized. A questline that survives "
 		"the cycle intact reports 0 for both. Args: <QuestlineAssetPath> <DestPackagePath> [--format=<name>]."),
-	FConsoleCommandWithArgsDelegate::CreateStatic(&RoundTripCmd));
+	FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateStatic(&RoundTripCmd));
 
 static FAutoConsoleCommand GRoundTripCompareCmd(
 	TEXT("SimpleQuest.RoundTripCompare"),

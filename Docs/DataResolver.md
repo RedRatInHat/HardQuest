@@ -61,9 +61,13 @@ The pipeline is complete and exercised end to end, driven by console commands - 
 | `SimpleQuest.ImportQuestline <folder> --in-place=<asset>`       | Plan against an existing asset; add `--apply` to perform it |
 | `SimpleQuest.ImportQuestline <destpackage> --datatable=<asset>` | Use an in-engine DataTable as the source                    |
 | `SimpleQuest.EnumerateSourceColumns <folder>`                   | List the columns a source exposes                           |
-| `SimpleQuest.RoundTrip <asset> <destpackage>`                   | Export, import, re-export and diff - proves a format's symmetry |
+| `SimpleQuest.RoundTrip <asset> <destpackage>`                   | Compare a fresh export and a transient reconstruction in the requested format. The legacy destination argument remains accepted. No content package is written. |
 
 Add `--format=<name>` to select a registered format - otherwise the project's **Default Import Format** applies (Project Settings > Plugins > SimpleQuest; TSV out of the box) - and `--mapping=<asset>` to apply a mapping. Everything above is also reachable from the editor: Export and Import on the questline graph editor toolbar, and a dockable **Source Data** panel showing the same plan the console prints - hover a row to highlight the node it describes, double-click to navigate to it.
+
+RoundTrip logs its evidence directory. Each invocation has its own source and copy under `Verification`. Compare both author data and the compiled model for that run. A failed stage invalidates the comparison.
+
+Folder exports only replace files listed by the same source and format. A pending publication is recovered before a reader or writer can use the folder. If recovery cannot verify every backup, keep the journal and its companion folder together. The diagnostic reports their location.
 
 ## Gating it in CI
 
