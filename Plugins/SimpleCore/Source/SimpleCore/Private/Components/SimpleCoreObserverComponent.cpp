@@ -91,6 +91,8 @@ void USimpleCoreObserverComponent::RegisterSingleObservedFact(const FGameplayTag
 {
 	UWorldStateSubsystem* WorldState = GetWorldState();
 	if (!WorldState) return;
+	// Explicit registration is also legal before BeginPlay (restored or newly spawned components).
+	if (!SignalSubsystem) SignalSubsystem = WorldState->GetGameInstance()->GetSubsystem<USignalSubsystem>();
 	if (!FactTag.IsValid())
 	{
 		UE_LOG(LogSimpleCore, Warning, TEXT("FactObserver::Subscribe: '%s' skipped an invalid fact tag"), *GetPathName());
@@ -100,31 +102,20 @@ void USimpleCoreObserverComponent::RegisterSingleObservedFact(const FGameplayTag
 	// Drop anything already wired for this tag first. Re-registering without it would leave two live subscriptions
 	// on one entry and deliver every change twice.
 	UnregisterSingleObservedFact(FactTag);
-
-	// Handles are collected locally rather than into the map. Subscribing fires catch-up BEFORE it returns, an owner
-	// handler may add or remove entries from inside that replay, and a reference into the map would not survive it.
-	TArray<FDelegateHandle> NewHandles;
-	if (Settings.bObserveAdded)
-	{
-		// This call replays every already-true matching fact to THIS component and then wires the live subscription.
-		// The replay reaches nobody else, and both halves happen inside the one call, so no publish can land between
-		// them and be seen twice.
-		NewHandles.Add(WorldState->SubscribeToFactAdded(FactTag, this, &USimpleCoreObserverComponent::HandleFactAdded, Settings.Routing));
-	}
+	if (!SignalSubsystem || (!Settings.bObserveAdded && !Settings.bObserveRemoved)) return;
+	const auto Routing = Settings.Routing;
+	auto& Handles = SubscriptionHandlesByFact.Add(FactTag);
 	if (Settings.bObserveRemoved)
+		Handles.Add(WorldState->SubscribeToFactRemoved(FactTag, this, &USimpleCoreObserverComponent::HandleFactRemoved, Routing));
+	if (!Settings.bObserveAdded) return;
+	const auto Added = SignalSubsystem->SubscribeMessage<FWorldStateFactAddedEvent>(
+		FactTag, this, &USimpleCoreObserverComponent::HandleFactAdded, Routing);
+	Handles.Add(Added);
+	// Both handles are owned before replay. A handler may remove or replace this registration.
+	WorldState->ReplayFacts(FactTag, Routing, Added, [this](FGameplayTag Tag)
 	{
-		NewHandles.Add(WorldState->SubscribeToFactRemoved(FactTag, this, &USimpleCoreObserverComponent::HandleFactRemoved, Settings.Routing));
-	}
-
-	if (!NewHandles.IsEmpty())
-	{
-		SubscriptionHandlesByFact.Add(FactTag, MoveTemp(NewHandles));
-	}
-	UE_LOG(LogSimpleCore, Verbose, TEXT("FactObserver::Subscribe: '%s' tag='%s' added=%s removed=%s routing=%d"),
-		*GetPathName(), *FactTag.ToString(),
-		Settings.bObserveAdded ? TEXT("yes") : TEXT("no"),
-		Settings.bObserveRemoved ? TEXT("yes") : TEXT("no"),
-		static_cast<int32>(Settings.Routing));
+		HandleFactAdded(Tag, FWorldStateFactAddedEvent(Tag, true));
+	});
 }
 
 void USimpleCoreObserverComponent::UnregisterSingleObservedFact(const FGameplayTag& FactTag)

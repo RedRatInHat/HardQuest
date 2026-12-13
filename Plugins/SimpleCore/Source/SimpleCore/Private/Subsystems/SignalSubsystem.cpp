@@ -17,59 +17,14 @@ void USignalSubsystem::PublishRawMessage(const FGameplayTag Channel, const FInst
 {
     if (bIsShuttingDown) return;
 
-    TRACE_CPUPROFILER_EVENT_SCOPE(USignalSubsystem_PublishRawMessage);
+    if (Channel.IsValid()) DispatchOnChannels({Channel}, Payload, false);
+}
 
-    TSet<FGameplayTag> VisitedTags;
-    FGameplayTag CurrentTag = Channel;
-    int32 LevelsFired = 0;
-
-    // (listener, handler) keys already delivered on this publish. VisitedTags stops us revisiting a TAG; this stops us
-    // calling one SUBSCRIBER twice, which is a different thing: a component watching a questline with Descendants and
-    // a Step inside it is matched at two levels of this one walk.
-    //
-    // Inline and only touched above the first level. A duplicate needs a subscriber matched at two different levels, so
-    // nothing is recorded while the walk is still on the published channel - the common publish does no extra work.
-    // Linear scan over a handful of keys beats a TSet's hashing at these counts.
-    TArray<uint64, TInlineAllocator<8>> DeliveredKeys;
-    bool bAboveExactChannel = false;
-
-    while (CurrentTag.IsValid())
-    {
-        if (VisitedTags.Contains(CurrentTag)) break;
-        VisitedTags.Add(CurrentTag);
-
-        if (TArray<FSignalSubscriberRecord>* Records = ChannelSubscribers.Find(CurrentTag))
-        {
-            // Subscribers always receive events on their exact channel. Past the exact channel (walking up the
-            // ancestor chain), only subscribers who opted into Descendants want delivery - from their perspective,
-            // the published channel is a descendant of their subscribed tag.
-            const bool bAtExactChannel = (CurrentTag == Channel);
-
-            TArray<FSignalSubscriberRecord> RecordsSnapshot = *Records;
-            for (const FSignalSubscriberRecord& Record : RecordsSnapshot)
-            {
-                if (!Record.Listener.IsValid()) continue;
-                if (!bAtExactChannel && !FSignalRoutingDefaults::IncludesDescendants(Record.Routing)) continue;
-
-                const uint64 Key = Record.HandlerKey;
-                if (Key != 0)
-                {
-                    if (bAboveExactChannel && DeliveredKeys.Contains(Key)) continue;
-                    DeliveredKeys.Add(Key);
-                }
-
-                Record.Dispatcher(Channel, Payload);
-            }
-            ++LevelsFired;
-        }
-        bAboveExactChannel = true;
-        CurrentTag = CurrentTag.RequestDirectParent();
-    }
-
-    UE_LOG(LogSimpleCore, VeryVerbose, TEXT("Signal::Publish: channel='%s' payload='%s' levelsFired=%d"),
-        *Channel.ToString(),
-        Payload.GetScriptStruct() ? *Payload.GetScriptStruct()->GetName() : TEXT("<empty>"),
-        LevelsFired);
+bool USignalSubsystem::IsSubscribed(FGameplayTag Channel, FDelegateHandle Handle) const
+{
+    const auto* Records = ChannelSubscribers.Find(Channel);
+    return Records && Records->ContainsByPredicate([Handle](const FSignalSubscriberRecord& Record)
+        { return Record.Handle == Handle && Record.Listener.IsValid(); });
 }
 
 void USignalSubsystem::UnsubscribeMessage(const FGameplayTag Channel, const FDelegateHandle Handle)
@@ -153,6 +108,11 @@ FDelegateHandle USignalSubsystem::SubscribeMessageOfType(FGameplayTag Channel, U
     // Same (listener, handler) identity the templated paths use - see FSignalSubscriberRecord::HandlerKey. A dynamic
     // delegate names its function, so the pair is available directly and needs no byte-hashing.
     Record.HandlerKey = USignalSubsystem::MakeDynamicHandlerKey(Listener, Delegate.GetFunctionName());
+    Record.Accepts = [Type = TWeakObjectPtr<UScriptStruct>(PayloadType)](const FInstancedStruct& Value)
+    {
+        const auto* Actual = Value.GetScriptStruct();
+        return Type.IsValid() && Actual && Actual->IsChildOf(Type.Get());
+    };
     Record.Dispatcher = [WeakListener = TWeakObjectPtr<UObject>(Listener), PayloadType, Delegate]
         (const FGameplayTag ActualChannel, const FInstancedStruct& Struct)
     {
@@ -251,97 +211,55 @@ void USignalSubsystem::PublishMessageOnChannelsRaw(TArray<FGameplayTag> Channels
 
 void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, const FInstancedStruct& Payload, bool bAllChannels)
 {
-    int32 LevelsFired = 0;
-    int32 DedupedSkipped = 0;
-
-    if (bAllChannels)
+    // Freeze eligible registrations, including ancestor channels, before any user code.
+    // A nested publication builds an independent snapshot. Removal is visible immediately.
+    struct FDelivery
     {
-        // Sibling-publish - each channel walks its own hierarchy independently. Subscribers at common ancestors across
-        // channels fire once per channel hit. Visited-set still prevents re-walking the same ancestor TAG within a
-        // single channel's walk, but does NOT deduplicate the same SUBSCRIBER across channels.
-        for (const FGameplayTag& Channel : Channels)
+        FGameplayTag Bound;
+        FGameplayTag Actual;
+        FSignalSubscriberRecord Record;
+        int32 Depth;
+    };
+    TArray<FDelivery, TInlineAllocator<8>> Pending;
+    for (const FGameplayTag Actual : Channels)
+    {
+        int32 Depth = 0;
+        for (auto Tag = Actual; Tag.IsValid(); Tag = Tag.RequestDirectParent()) ++Depth;
+        for (auto Bound = Actual; Bound.IsValid(); Bound = Bound.RequestDirectParent())
         {
-            TSet<FGameplayTag> VisitedTags;
-            FGameplayTag CurrentTag = Channel;
-            while (CurrentTag.IsValid())
+            const auto* Records = ChannelSubscribers.Find(Bound);
+            if (!Records) continue;
+            for (const auto& Entry : *Records)
             {
-                if (VisitedTags.Contains(CurrentTag)) break;
-                VisitedTags.Add(CurrentTag);
-
-                if (TArray<FSignalSubscriberRecord>* Records = ChannelSubscribers.Find(CurrentTag))
-                {
-                    // bAtExactChannel = "is CurrentTag one of the explicitly published channels?" Subscribers receive
-                    // exact-channel deliveries regardless of routing; ancestor-walk deliveries require the Descendants flag.
-                    const bool bAtExactChannel = Channels.Contains(CurrentTag);
-
-                    TArray<FSignalSubscriberRecord> RecordsSnapshot = *Records;
-                    for (const FSignalSubscriberRecord& Record : RecordsSnapshot)
-                    {
-                        if (!Record.Listener.IsValid()) continue;
-                        if (!bAtExactChannel && !FSignalRoutingDefaults::IncludesDescendants(Record.Routing)) continue;
-                        Record.Dispatcher(Channel, Payload);
-                    }
-                    ++LevelsFired;
-                }
-                CurrentTag = CurrentTag.RequestDirectParent();
+                if (!Entry.Listener.IsValid() || (Bound != Actual && !FSignalRoutingDefaults::IncludesDescendants(Entry.Routing))
+                    || (Entry.Accepts && !Entry.Accepts(Payload))) continue;
+                Pending.Add({Bound, Actual, Entry, Depth});
             }
         }
     }
-    else
+    if (!bAllChannels)
+        Pending.StableSort([](const FDelivery& A, const FDelivery& B){ return A.Depth > B.Depth; });
+
+    TArray<const FDelivery*, TInlineAllocator<8>> Delivered;
+    for (const FDelivery& Item : Pending)
     {
-        // Default deduplication on. Walk every channel's hierarchy; deduplicate by (listener, handler) rather than by
-        // handle, so an object holding several overlapping subscriptions is still called once - see
-        // FSignalSubscriberRecord::HandlerKey. Each subscriber fires once with the best-match channel from the
-        // publishing set as the callback's first arg.
-        TSet<uint64> Delivered;
-        TSet<FDelegateHandle> DeliveredUnkeyed;                // subscriptions predating HandlerKey, or built without one
-
-        for (const FGameplayTag& Channel : Channels)
+        const auto& Entry = Item.Record;
+        if (bIsShuttingDown) break;
+        if (!IsSubscribed(Item.Bound, Entry.Handle)) continue;
+        const auto* Prior = Delivered.FindByPredicate([&](const FDelivery* Other)
         {
-            TSet<FGameplayTag> VisitedTags;
-            FGameplayTag CurrentTag = Channel;
-            while (CurrentTag.IsValid())
-            {
-                if (VisitedTags.Contains(CurrentTag)) break;
-                VisitedTags.Add(CurrentTag);
-
-                if (TArray<FSignalSubscriberRecord>* Records = ChannelSubscribers.Find(CurrentTag))
-                {
-                    // Same routing filter as single-channel + bAllChannels paths: subscribers receive exact-channel
-                    // deliveries unconditionally; ancestor-walk deliveries require the Descendants flag. "Exact channel"
-                    // here means CurrentTag is one of the explicitly published channels, not just any walk position.
-                    const bool bAtExactChannel = Channels.Contains(CurrentTag);
-
-                    TArray<FSignalSubscriberRecord> RecordsSnapshot = *Records;
-                    bool bAnyFiredAtThisLevel = false;
-                    for (const FSignalSubscriberRecord& Record : RecordsSnapshot)
-                    {
-                        const bool bSeen = Record.HandlerKey != 0
-                            ? Delivered.Contains(Record.HandlerKey)
-                            : DeliveredUnkeyed.Contains(Record.Handle);
-                        if (bSeen) { ++DedupedSkipped; continue; }
-                        if (!Record.Listener.IsValid()) continue;
-                        if (!bAtExactChannel && !FSignalRoutingDefaults::IncludesDescendants(Record.Routing)) continue;
-
-                        const FGameplayTag MatchedChannel = FSignalChannelUtils::PickBestMatchChannel(Channels, CurrentTag);
-                        Record.Dispatcher(MatchedChannel, Payload);
-                        if (Record.HandlerKey != 0) { Delivered.Add(Record.HandlerKey); }
-                        else                        { DeliveredUnkeyed.Add(Record.Handle); }
-                        bAnyFiredAtThisLevel = true;
-                    }
-                    if (bAnyFiredAtThisLevel) ++LevelsFired;
-                }
-                CurrentTag = CurrentTag.RequestDirectParent();
-            }
+            const auto& Seen = Other->Record;
+            if (bAllChannels && Item.Actual != Other->Actual) return false;
+            return Entry.HandlerKey ? Seen.Listener == Entry.Listener && Seen.HandlerKey == Entry.HandlerKey && Seen.Role == Entry.Role
+                : Seen.Handle == Entry.Handle;
+        });
+        if (Prior)
+        {
+            if ((*Prior)->Record.Handle != Entry.Handle && (Entry.bHasArguments || (*Prior)->Record.bHasArguments))
+                UE_LOG(LogSimpleCore, Verbose, TEXT("Overlapping bound subscriptions for %s. Give independent deliveries different roles."), *Entry.Listener->GetName());
+            continue;
         }
+        Delivered.Add(&Item);
+        Entry.Dispatcher(Item.Actual, Payload);
     }
-
-    UE_LOG(LogSimpleCore, VeryVerbose,
-        TEXT("Signal::PublishOnChannels: channels=%d payload='%s' bAllChannels=%s levelsFired=%d dedupedSkipped=%d"),
-        Channels.Num(),
-        Payload.GetScriptStruct() ? *Payload.GetScriptStruct()->GetName() : TEXT("<empty>"),
-        bAllChannels ? TEXT("true") : TEXT("false"),
-        LevelsFired,
-        DedupedSkipped);
 }
-

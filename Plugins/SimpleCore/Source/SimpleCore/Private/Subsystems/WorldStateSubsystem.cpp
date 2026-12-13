@@ -16,6 +16,7 @@ void UWorldStateSubsystem::AddFact(const FGameplayTag Tag, const EFactBroadcastM
 	{
 		if (USignalSubsystem* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
 		{
+			for (auto& Active : PublishedDuringReplay) Active.Add(Tag);
 			Signals->PublishMessage(Tag, FWorldStateFactAddedEvent(Tag));
 		}
 	}
@@ -83,6 +84,23 @@ int32 UWorldStateSubsystem::GetFactValue(const FGameplayTag Tag) const
 {
 	const int32* Count = WorldFacts.Find(Tag);
 	return Count ? *Count : 0;
+}
+
+void UWorldStateSubsystem::ReplayFacts(FGameplayTag Channel, ESignalRoutingMode Routing,
+	FDelegateHandle Handle, TFunctionRef<void(FGameplayTag)> Deliver)
+{
+	auto* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>();
+	if (!Signals || !Signals->IsSubscribed(Channel, Handle)) return;
+	TArray<FGameplayTag> Snapshot;
+	GetFactsMatching(Channel, Routing, Snapshot);
+	if (Snapshot.IsEmpty()) return;
+	PublishedDuringReplay.AddDefaulted();
+	for (FGameplayTag Tag : Snapshot)
+	{
+		if (!Signals->IsSubscribed(Channel, Handle)) break;
+		if (HasFact(Tag) && !PublishedDuringReplay.Last().Contains(Tag)) Deliver(Tag);
+	}
+	PublishedDuringReplay.Pop(EAllowShrinking::No);
 }
 
 void UWorldStateSubsystem::GetFactsMatching(const FGameplayTag Channel, const ESignalRoutingMode Routing, TArray<FGameplayTag>& OutFacts) const

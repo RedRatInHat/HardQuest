@@ -6,6 +6,8 @@ SimpleCore.Signal.Dedupe.KeyIsStableAcrossFrames
 SimpleCore.Signal.Dedupe.MultiChannelPublishDeliversOnce
 SimpleCore.Signal.Dedupe.OverlappingSubscriptionsDeliverOnce
 SimpleCore.Signal.Dedupe.SubscriptionsSeparatedInTimeDeliverOnce
+SimpleCore.Signal.Delivery.EligibilityAndLifetime
+SimpleCore.Signal.Delivery.FactArrival
 SimpleCore.TestSupport.FixtureTags.LiveOnlyInsideTheScope
 SimpleCore.WorldState.CatchUp.CountDoesNotDuplicate
 SimpleCore.WorldState.CatchUp.DescendantsReachAnyDepth
