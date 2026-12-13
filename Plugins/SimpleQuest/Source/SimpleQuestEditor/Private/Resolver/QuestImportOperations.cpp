@@ -178,7 +178,8 @@ bool QuestImport_MatchesPreview(const FQuestInPlacePlan& Reviewed, const FQuestI
 	FQuestPlanRunItem CurrentItem;
 	CurrentItem.bPlanned = true;
 	CurrentItem.Plan = Current;
-	return BuildQuestPlanRunJson({MoveTemp(ReviewedItem)}, {}, {}) == BuildQuestPlanRunJson({MoveTemp(CurrentItem)}, {}, {});
+	return BuildQuestPlanRunJson({MoveTemp(ReviewedItem)}, {}, {}).Equals(
+		BuildQuestPlanRunJson({MoveTemp(CurrentItem)}, {}, {}), ESearchCase::CaseSensitive);
 }
 
 void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& Bundle,

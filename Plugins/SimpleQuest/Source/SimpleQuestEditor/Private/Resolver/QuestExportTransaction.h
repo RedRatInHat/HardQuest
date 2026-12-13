@@ -5,13 +5,13 @@
 
 struct FQuestExportMarker;
 
-// Readers take the same lease as writers. A journal always means undo,
-// including a crash after the marker copy but before commit.
+// A reader sees the last committed version under a lease. Only writers repair disk state.
 class FQuestExportTransaction final
 {
 public:
     explicit FQuestExportTransaction(FString Folder);
     ~FQuestExportTransaction();
+    bool OpenForRead(FString& Source, FString& Error);
     bool Open(FString& Error);
     bool Publish(const TMap<FString, FString>& Files, const FQuestExportMarker& Old,
         FQuestExportMarker& Next, int32& Removed, FString& Error);
@@ -22,5 +22,8 @@ private:
     FString Dir, Journal, Key;
     TUniquePtr<FSystemWideCriticalSection> Lease;
     bool bHeld = false;
+    bool bWritable = false;
+    bool Acquire(FString& Error);
+    bool Inspect(FString& Work, TArray<FString>& Names, FString& Error) const;
     bool RollBack(FString& Error);
 };
