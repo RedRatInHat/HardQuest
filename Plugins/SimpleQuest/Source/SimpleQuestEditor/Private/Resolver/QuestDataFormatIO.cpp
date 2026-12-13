@@ -4,6 +4,7 @@
 #include "Resolver/QuestDataFormatIO.h"
 
 #include "HAL/FileManager.h"
+#include "Resolver/QuestExportTransaction.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 
@@ -45,6 +46,8 @@ namespace QuestDataFormatIO
 	{
 		OutError.Reset();
 		OutFiles.Reset();
+		FQuestExportTransaction Publication(SrcFolder);
+		if (!Publication.Open(OutError)) return false;
 
 		if (SrcFolder.IsEmpty() || !IFileManager::Get().DirectoryExists(*SrcFolder))
 		{

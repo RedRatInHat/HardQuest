@@ -275,6 +275,8 @@ SimpleQuest.Resolver.Plan.SelfRow
 SimpleQuest.Resolver.Plan.SilentChildren
 SimpleQuest.Resolver.Plan.SynthesizedSelfRow
 SimpleQuest.Resolver.PublicExportMatchesFolderExport
+SimpleQuest.Resolver.Publication.JSON
+SimpleQuest.Resolver.Publication.TSV
 SimpleQuest.Resolver.Read.BlankColumnIsDeclared
 SimpleQuest.Resolver.Read.BlankGateColumnsAreSilent
 SimpleQuest.Resolver.Reattach.ChildIndicesSortNumerically

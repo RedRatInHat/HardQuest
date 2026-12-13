@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Graph/QuestlineGraphSchema.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
+#include "Misc/ScopeExit.h"
+#include "Resolver/QuestExportTransaction.h"
+#include "Resolver/QuestDataFormatIO.h"
+#include "Quests/QuestlineGraph.h"
+#include "Resolver/QuestExportOperations.h"
+#include "Resolver/QuestExportOutput.h"
+#include "Resolver/Verification/QuestRoundTripOracle.h"
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestExportTransactionContract, "SimpleQuest.Resolver.Publication",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+void FQuestExportTransactionContract::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+    Names = { TEXT("TSV"), TEXT("JSON") };
+    Commands = Names;
+}
+
+bool FQuestExportTransactionContract::RunTest(const FString& Format)
+{
+    const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Automation") / FGuid::NewGuid().ToString());
+    IFileManager& Files = IFileManager::Get();
+    if (!Files.MakeDirectory(*Root, true)) return false;
+    ON_SCOPE_EXIT { Files.DeleteDirectory(*Root, false, true); };
+    UQuestlineGraph* Graph = NewObject<UQuestlineGraph>();
+    Graph->SetQuestlineID(TEXT("Fixture"));
+    Graph->QuestlineEdGraph = NewObject<UEdGraph>(Graph);
+    Graph->QuestlineEdGraph->Schema = UQuestlineGraphSchema::StaticClass();
+    Graph->QuestlineEdGraph->GetSchema()->CreateDefaultNodesForGraph(*Graph->QuestlineEdGraph);
+    FQuestExportRequest Request;
+    Request.Graph = Graph;
+    Request.Endpoint.FormatName = Format;
+    const FString Dir = Root / TEXT("Bundle");
+    Request.Endpoint.Folder = Dir;
+    auto Write = [&](const FString& File, const FString& Value)
+    {
+        return Files.MakeDirectory(*FPaths::GetPath(File), true) && FFileHelper::SaveStringToFile(Value, *File);
+    };
+    auto Export = [&]() { FQuestExportOutcome Out; return QuestExport_Run(Request, Out) && Out.bExported; };
+    const FString Foreign = Dir + TEXT(".incoming/Author.txt");
+    if (!Write(Foreign, TEXT("mine")) || !TestTrue(TEXT("Fresh export"), Export())) return false;
+    TestTrue(TEXT("Sibling folder does not belong to this operation"), Files.FileExists(*Foreign));
+    FQuestExportMarker Previous;
+    if (!ReadQuestExportMarker(Dir, Previous) || !Previous.Files.Num()) return false;
+    TestTrue(TEXT("Repeated export"), Export());
+    for (int32 Scenario = 0; Scenario < 3; ++Scenario)
+    {
+        FQuestExportMarker ForeignOwner = Previous;
+        if (Scenario == 0) ForeignOwner.bOwned = false;
+        if (Scenario == 1) ForeignOwner.SourceAsset = TEXT("/Game/Foreign.Foreign");
+        if (Scenario == 2) ForeignOwner.Format = TEXT("Other");
+        if (!WriteQuestExportMarker(Dir, ForeignOwner)) return false;
+        TestFalse(TEXT("Refuse different owner or format"), Export());
+    }
+    if (!WriteQuestExportMarker(Dir, Previous)) return false;
+    TMap<FString,FString> Original;
+    FString Error;
+    if (!QuestDataFormatIO::ReadFilesFromFolder(Dir, Format.ToLower(), Original, Error)) return false;
+    TMap<FString,FString> Changed = Original;
+    Changed.Add(TEXT("added.") + Format.ToLower(), TEXT("added"));
+    for (auto& Pair : Changed) Pair.Value += TEXT(" modified");
+    for (int32 Stop : {0, 1, Changed.Num()})
+    {
+        {
+            FQuestExportTransaction Transaction(Dir), Contender(Dir);
+            if (!TestTrue(TEXT("Writable destination"), Transaction.Open(Error))) return false;
+            TestFalse(TEXT("Concurrent publication refused"), Contender.Open(Error));
+            Transaction.Interrupt = [Stop](int32 Index){ return Index == Stop; };
+            int32 Removed = 0;
+            FQuestExportMarker Marker = Previous;
+            TestFalse(TEXT("Interrupted operation cannot succeed"), Transaction.Publish(Changed, Previous, Marker, Removed, Error));
+        }
+        TMap<FString,FString> Restored;
+        TestTrue(TEXT("Reopen recovers complete previous set"), QuestDataFormatIO::ReadFilesFromFolder(
+            Dir, Format.ToLower(), Restored, Error) && Original.OrderIndependentCompareEqual(Restored));
+    }
+    // Even if a recovery copy is lost, recovery must not infer that the original never existed.
+    {
+        FQuestExportTransaction Interrupted(Dir);
+        if (!Interrupted.Open(Error)) return false;
+        Interrupted.Interrupt = [](int32){ return true; };
+        FQuestExportMarker Marker = Previous;
+        int32 Removed = 0;
+        if (Interrupted.Publish(Changed, Previous, Marker, Removed, Error)) return false;
+    }
+    FString Token;
+    const FString Journal = Dir + TEXT(".quest-pending");
+    if (!FFileHelper::LoadFileToString(Token, *Journal)) return false;
+    const FString Backup = (Dir + TEXT(".quest-") + Token) / TEXT("before") / Previous.Files[0];
+    const FString PutAside = Root / TEXT("Held");
+    if (!Files.Move(*PutAside, *Backup)) return false;
+    {
+        FQuestExportTransaction Reopen(Dir);
+        TestFalse(TEXT("Incomplete recovery set must never be applied"), Reopen.Open(Error));
+        TestTrue(TEXT("Source and journal remain intact"), Files.FileExists(*(Dir / Previous.Files[0])) &&
+            Files.FileExists(*Journal) && !Error.IsEmpty());
+    }
+    if (!Files.FileExists(*Journal) || !Files.Move(*Backup, *PutAside)) return false;
+    TMap<FString, FString> Complete;
+    if (!TestTrue(TEXT("Once restored the full backup is usable"), QuestDataFormatIO::ReadFilesFromFolder(
+        Dir, Format.ToLower(), Complete, Error) && Original.OrderIndependentCompareEqual(Complete))) return false;
+    const FString Collision = Dir / Previous.Files.Pop();
+    if (!WriteQuestExportMarker(Dir, Previous) || !Write(Collision, TEXT("keep"))) return false;
+    TestFalse(TEXT("Refuse to replace a file outside the owned list"), Export());
+    FString Content;
+    TestTrue(TEXT("Author file intact"), FFileHelper::LoadFileToString(Content, *Collision) && Content == TEXT("keep"));
+    const FString Extension = Format.ToLower();
+    const FString DataFile = TEXT("text.") + Extension;
+    if (!Write(Root / TEXT("A") / DataFile, TEXT("Box_RT")) ||
+        !Write(Root / TEXT("B") / DataFile, TEXT("Box"))) return false;
+    TestEqual(TEXT("Round trip must see changed author text"), CompareQuestExportFolders(
+        Root / TEXT("A"), Root / TEXT("B"), TEXT("Fixture"), Extension), 1);
+    return true;
+}
+
+#endif

@@ -132,7 +132,7 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	const FString& AssetNameSuffix,
 	FQuestCreateOutcome& Out,
 	TArray<FString>& OutWarnings,
-	FString& OutError);
+	FString& OutError, bool bVerifyOnly = false);
 
 /** The in-place operation from an already-read bundle. QuestImport_RunInPlace is this plus the endpoint read. */
 bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,

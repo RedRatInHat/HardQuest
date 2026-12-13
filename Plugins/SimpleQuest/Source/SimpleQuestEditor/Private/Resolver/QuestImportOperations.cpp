@@ -225,7 +225,7 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	const FString& AssetNameSuffix,
 	FQuestCreateOutcome& Out,
 	TArray<FString>& OutWarnings,
-	FString& OutError)
+	FString& OutError, bool bVerifyOnly)
 {
 	const FQuestDataTable* SelfTable = Bundle.TablesByType.Find(TEXT("questline_graph"));
 	if (!SelfTable || SelfTable->Rows.Num() == 0)
@@ -247,7 +247,7 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	// REFUSE rather than overwrite, and refuse rather than let CreateAsset quietly mint a numbered variant - silently
 	// producing 'QL_Chapter1_2' is worse than stopping, because nothing downstream would ever name the collision.
 	const FString FullPackagePath = DestPackagePath / AssetName;
-	if (FPackageName::DoesPackageExist(FullPackagePath))
+	if (!bVerifyOnly && FPackageName::DoesPackageExist(FullPackagePath))
 	{
 		OutError = FString::Printf(TEXT("'%s' already exists. This creates a NEW questline and will not overwrite one - "
 			"plan and apply are the path for updating an existing asset. Nothing was created."), *FullPackagePath);
@@ -256,7 +256,9 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 
 	IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get();
 	UQuestlineGraphFactory* Factory = NewObject<UQuestlineGraphFactory>();
-	UObject* Created = AssetTools.CreateAsset(AssetName, DestPackagePath, UQuestlineGraph::StaticClass(), Factory);
+	UObject* Created = bVerifyOnly
+		? Factory->FactoryCreateNew(UQuestlineGraph::StaticClass(), CreatePackage(*FullPackagePath), FName(*AssetName), RF_Transient, nullptr, GWarn)
+		: AssetTools.CreateAsset(AssetName, DestPackagePath, UQuestlineGraph::StaticClass(), Factory);
 	UQuestlineGraph* Graph = Cast<UQuestlineGraph>(Created);
 	if (!Graph || !Graph->QuestlineEdGraph)
 	{
@@ -309,6 +311,13 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	TUniquePtr<FQuestlineGraphCompiler> Compiler = EditorModule.CreateCompiler();
 	Compiler->Compile(Graph);
 	const bool bCompiled = Compiler->Compile(Graph);
+	if (bVerifyOnly)
+	{
+		Out.Graph = Graph;
+		Out.bCompiled = bCompiled;
+		if (!bCompiled) OutError = TEXT("Reconstructed graph failed to compile.");
+		return bCompiled;
+	}
 	if (bCompiled) EditorModule.RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames());
 
 	UPackage* Package = Graph->GetPackage();
