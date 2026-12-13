@@ -140,6 +140,7 @@ class UQuestEditingObjectiveProbe : public UCountingQuestObjective
 	GENERATED_BODY()
 public:
 	static inline int32 Activations = 0;
+	int32 ReceivedCount = INDEX_NONE;
 	virtual TArray<FGameplayTag> GetPossibleOutcomes() const override
 	{
 		return { FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")) };
@@ -168,6 +169,7 @@ public:
 		const FQuestObjectiveRuntimeContext& Runtime) override
 	{
 		++Activations;
+		ReceivedCount = Runtime.IncomingParams.Config.NumElementsRequired;
 		Super::OnObjectiveActivated_Implementation(Authored, Runtime);
 		if (Runtime.Provenance == EQuestActivationProvenance::Restored)
 		{

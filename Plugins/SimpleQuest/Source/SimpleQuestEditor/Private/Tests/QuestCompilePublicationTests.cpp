@@ -4642,4 +4642,79 @@ bool FQuestResumeAfterExit::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestStartOwnershipTest, "SimpleQuest.Ownership.StartReservation", QuestCompilePublicationTests::Flags)
+bool FQuestStartOwnershipTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph Setup;
+	if (!Setup.Build(UQuestEditingObjectiveProbe::StaticClass(), false)) return false;
+	const FQuestWorld Game;
+	API::StartQuestline(Game.World, Setup.Source.Graph);
+	const auto Tag = StepTag(*Setup.Source.Graph, TEXT("First"));
+	auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	API::DeactivateQuest(Game.World, Tag);
+	const int32 Entries = State->GetEntryCount(Tag);
+	const int32 Starts = UQuestEditingObjectiveProbe::Activations;
+	const auto Removed = FQuestTagComposer::ResolveStateFactTag(Tag, EQuestStateLeaf::Deactivated);
+	TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+	bool bReentered = false;
+	Observer->FirstStart = [&] { bReentered = true; API::ActivateQuest(Game.World, Tag); };
+	Game.Instance->GetSubsystem<USignalSubsystem>()->SubscribeMessage(Removed, Observer.Get(),
+		&UQuestEditingStartObserver::ObserveFactRemoved, FSignalRoutingDefaults::ExactOnly);
+	API::ActivateQuest(Game.World, Tag);
+	TestTrue(TEXT("The observer really tried the same start"), bReentered);
+	TestEqual(TEXT("One arrival"), State->GetEntryCount(Tag) - Entries, 1);
+	TestEqual(TEXT("One objective"), UQuestEditingObjectiveProbe::Activations - Starts, 1);
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestOwnershipRoundTripTest, "SimpleQuest.Ownership.RoundTrip", QuestCompilePublicationTests::Flags)
+bool FQuestOwnershipRoundTripTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FPlacementGraphs Layout;
+	if (!Layout.Build(true)) return false;
+	auto& [Child, Left, Right] = Layout;
+	const FQuestWorld Game;
+	const TArray<UQuestlineGraph*> Roots{Child.Graph, Left.Graph, Right.Graph};
+	const TArray<FGameplayTag> Tags{StepTag(*Child.Graph, TEXT("First")), StepTag(*Left.Graph, TEXT("Placement.First")),
+		StepTag(*Right.Graph, TEXT("Placement.First"))};
+	for (int32 Index = 0; Index < Roots.Num(); ++Index)
+	{
+		FQuestObjectiveActivationParams Input;
+		Input.Config.NumElementsRequired = 31 + Index;
+		API::StartQuestline(Game.World, Roots[Index], Input);
+	}
+	const auto Check = [&](const FQuestWorld& Session)
+	{
+		for (int32 Index = 0; Index < Roots.Num(); ++Index)
+		{
+			auto* Current = Cast<UQuestEditingObjectiveProbe>(API::GetActiveObjectiveForTag(Session.World, Tags[Index]));
+			if (TestNotNull(TEXT("Live placement"), Current))
+			{
+				TestEqual(TEXT("Exact placement"), Current->GetOwningStepTag(), Tags[Index]);
+				TestEqual(TEXT("Each placement owns its input"), Current->ReceivedCount, 31 + Index);
+			}
+		}
+	};
+	Check(Game);
+	const auto Data = API::CaptureQuestState(Game.World);
+	const FQuestWorld Next;
+	if (!RestoreChecked(*this, Next.World, Data)) return false;
+	Check(Next);
+	auto* Before = API::GetActiveObjectiveForTag(Next.World, Tags[0]);
+	API::RestoreQuestline(Next.World, Child.Graph);
+	TestTrue(TEXT("Repeated attachment keeps the same instance"), Before && Before == API::GetActiveObjectiveForTag(Next.World, Tags[0]));
+	const auto Recaptured = API::CaptureQuestState(Next.World);
+	TestEqual(TEXT("Repeated attachment preserves all obligations"), Recaptured.RequiredPlacements.Num(), 3);
+	const FQuestWorld Again;
+	if (RestoreChecked(*this, Again.World, Recaptured)) Check(Again);
+	API::EndQuestlineRun(Next.World, Child.Graph);
+	TestNull(TEXT("The stopped placement cannot borrow a linked target"), API::GetActiveObjectiveForTag(Next.World, Tags[0]));
+	TestNotNull(TEXT("Independent sibling survives"), API::GetActiveObjectiveForTag(Next.World, Tags[1]));
+	return !HasAnyErrors();
+}
+
 #endif

@@ -4515,23 +4515,21 @@ struct FRowWrite
 	FQuestInPlacePlan Plan;
 	FQuestApplyResult Result;
 
-	FRowWrite()
+	explicit FRowWrite(int32 InitialAmount = 7)
 	{
 		Table->RowStruct = FQuestResolverTestRow::StaticStruct();
 		FQuestResolverTestRow Boss;
 		Boss.type = TEXT("step");
 		Boss.label = TEXT("Slay the boss");
-		Boss.amount = 7;
+		Boss.amount = InitialAmount;
 		Table->AddRow(TEXT("kill_boss"), Boss);
 		AddRow(Content(), TEXT("kill_boss"), {{TEXT("type"), TEXT("step")}, {TEXT("label"), TEXT("Kill the boss")}});
 	}
 
 	FQuestDataTable& Content() { return Source.TablesByType.FindOrAdd(TEXT("content")); }
-	void Write()
-	{
-		PlanQuestRowsIntoTable(Source, *Table, *Mapping, Plan);
-		ApplyQuestRowPlan(*Table, Plan, Result);
-	}
+	void Prepare() { PlanQuestRowsIntoTable(Source, *Table, *Mapping, Plan); }
+	void Apply() { ApplyQuestRowPlan(*Table, Plan, Result); }
+	void Write() { Prepare(); Apply(); }
 	const FQuestResolverTestRow* Find(FName Id = TEXT("kill_boss")) const
 	{
 		return Table->FindRow<FQuestResolverTestRow>(Id, TEXT("Row check"), false);
@@ -4702,10 +4700,13 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyUndoRestoresTheTable,
 bool FQuestResolver_RowApplyUndoRestoresTheTable::RunTest(const FString&)
 {
 	if (!TestNotNull(TEXT("Editor for Undo"), GEditor)) return false;
-	QuestTestFixtures::FRowWrite Rows;
+	QuestTestFixtures::FRowWrite Rows(0);
+	Rows.Prepare();
+	if (!TestNotNull(TEXT("Preview keeps the row"), Rows.Find())) return false;
+	TestEqual(TEXT("Preview cannot mutate the table"), Rows.Find()->label, FString(TEXT("Slay the boss")));
 	{
 		FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestTests", "RowApplyUndo", "Write rows"));
-		Rows.Write();
+		Rows.Apply();
 	}
 	TestTrue(TEXT("The apply wrote something"), Rows.Result.ChangedAnything());
 	if (!TestNotNull(TEXT("Row survives apply"), Rows.Find())) return false;
@@ -4723,12 +4724,13 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyRefusesWholesale,
 	"SimpleQuest.Resolver.RowApplyRefusesWholesale", TestFlags)
 bool FQuestResolver_RowApplyRefusesWholesale::RunTest(const FString&)
 {
-	QuestTestFixtures::FRowWrite Rows;
+	QuestTestFixtures::FRowWrite Rows(0);
 	AddBinding(*Rows.Mapping, TEXT("reward_gold"), TEXT("Amount"));
 	Rows.Content().Columns.Add(TEXT("reward_gold"));
 	Rows.Content().Rows[0].Cells.Add(TEXT("reward_gold"), FQuestDataValue::MakeString(TEXT("50")));
-	Rows.Write();
+	Rows.Prepare();
 	TestFalse(TEXT("The planner did refuse"), Rows.Plan.Refusals.IsEmpty());
+	Rows.Apply();
 	TestTrue(TEXT("The apply refuses"), Rows.Result.bRefused);
 	TestFalse(TEXT("There was no write"), Rows.Result.ChangedAnything());
 	if (!TestNotNull(TEXT("The row is still there"), Rows.Find())) return false;
