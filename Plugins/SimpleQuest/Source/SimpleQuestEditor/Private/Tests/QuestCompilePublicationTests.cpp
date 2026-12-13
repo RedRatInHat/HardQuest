@@ -4853,11 +4853,30 @@ bool FQuestRevokedAuthorityTest::RunTest(const FString&)
 	TStrongObjectPtr<UQuestEditingObjectiveProbe> Retained(Step);
 	bool Cleanup = false;
 	Step->OnInterruptedDeactivation = [&] { Cleanup = true; B.Start(Game); };
+	Step->SetCurrentElements(1);
+	if (!TestEqual(TEXT("Control sets live progress before interruption"), Step->GetCurrentElements(), 1)) return false;
+	FSimpleQuestObjectiveSaveState Forged = Step->CaptureObjectiveState();
+	Forged.CurrentElements = 2;
+	Step->RestoreObjectiveState(Forged);
+	TestEqual(TEXT("A foreign restore cannot edit the running objective"), Step->GetCurrentElements(), 1);
+	Step->DispatchTryCompleteObjective({});
+	TestEqual(TEXT("No trigger from a raw objective pointer"), Step->Triggers, 0);
+	Step->SetCurrentElements(1);
 	API::DeactivateQuest(Game.World, A.Tag);
 	TestTrue(TEXT("Author cleanup was called"), Cleanup);
 	TestNull(TEXT("Cleanup cannot issue gameplay commands"), B.Get(Game));
 	Step->DispatchTryCompleteObjective({});
 	TestEqual(TEXT("Keeping a UObject alive does not keep its authority"), Step->Triggers, 0);
+	Step->SetCurrentElements(0);
+	TestEqual(TEXT("An old progress callback cannot edit retired state"), Step->GetCurrentElements(), 1);
+	Step->RestoreObjectiveState(Forged);
+	TestEqual(TEXT("Retired state cannot be rewritten by a load callback"), Step->GetCurrentElements(), 1);
+	for (FName Field : {FName(TEXT("CurrentElements")), FName(TEXT("MaxElements"))})
+	{
+		const auto* Property = FindFProperty<FIntProperty>(UCountingQuestObjective::StaticClass(), Field);
+		TestTrue(TEXT("Blueprint reads progress through a read-only property"),
+			Property && Property->HasAllPropertyFlags(CPF_BlueprintVisible | CPF_BlueprintReadOnly));
+	}
 	TestNotNull(TEXT("A fresh gameplay command works"), B.Start(Game));
 	// The old public game-adapter path remains valid outside the revoked callback.
 	API::ResetQuestState(Game.World);
