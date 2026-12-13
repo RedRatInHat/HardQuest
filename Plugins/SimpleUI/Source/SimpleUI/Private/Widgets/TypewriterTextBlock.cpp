@@ -50,6 +50,16 @@ void UTypewriterTextBlock::Stop(bool bNotify)
     if (bEnd && bNotify) OnDisplayTextEnd.Broadcast();
 }
 
+bool UTypewriterTextBlock::FinishBeforeEdit()
+{
+	if (Phase == EPhase::Idle) return true;
+	const auto Expected = Generation + 1;
+	const auto Previous = Lines[0].Id;
+	Stop(true);
+	// An End listener can replace, clear or start the queue synchronously.
+	return Current(Expected) && Lines[0].Id == Previous && Phase == EPhase::Idle;
+}
+
 void UTypewriterTextBlock::QueueText(const FText& LineText, bool bInterrupt, bool bFlush)
 {
     QueueTexts({LineText}, bInterrupt, bFlush);
@@ -61,7 +71,8 @@ void UTypewriterTextBlock::QueueTexts(const TArray<FText>& Texts, bool bInterrup
     for (const auto& LineText : Texts) if (!LineText.IsEmpty()) Added.Add({++NextId, LineText});
     if (Added.IsEmpty()) return;
     const bool Restart = bFlush || bInterrupt || Lines.IsEmpty();
-    if (bFlush) Lines.Reset();
+    if (Restart && !FinishBeforeEdit()) return;
+	if (bFlush) Lines.Reset();
     if (bInterrupt) Lines.Insert(Added, 0);
     else Lines.Append(Added);
     if (Restart) Start();
@@ -69,9 +80,8 @@ void UTypewriterTextBlock::QueueTexts(const TArray<FText>& Texts, bool bInterrup
 
 void UTypewriterTextBlock::Start(bool bInstant)
 {
-    const auto Expected = Generation + 1;
-    Stop(true);
-    if (!Current(Expected) || Phase != EPhase::Idle) return;
+    if (Phase != EPhase::Idle || !Current(Generation)) return;
+    const auto Expected = ++Generation;
     Phase = EPhase::Revealing;
     CharacterIndex = 0;
     FullString = Lines[0].Text.ToString();
@@ -208,6 +218,7 @@ void UTypewriterTextBlock::RemoveTextAt(int32 Index)
 void UTypewriterTextBlock::ReplaceTextAt(const FText& InText, int32 Index)
 {
     if (!Lines.IsValidIndex(Index) || InText.IsEmpty()) return;
+    if (!Index && !FinishBeforeEdit()) return;
     Lines[Index] = {++NextId, InText};
     if (!Index) Start();
 }

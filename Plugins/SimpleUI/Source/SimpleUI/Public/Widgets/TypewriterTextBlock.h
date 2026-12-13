@@ -202,6 +202,7 @@ private:
     void CancelTimer();
     void Schedule(float Seconds);
     void Stop(bool bNotify);
+	bool FinishBeforeEdit();
     void Start(bool bInstant = false);
     void Reveal(bool bInstant);
     void Advance(bool bInstant = false);
