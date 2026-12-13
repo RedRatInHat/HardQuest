@@ -2,7 +2,7 @@
 # =============================================================================
 # Automation Tests — *nix helper script
 #
-# Runs every SimpleQuest and SimpleCore automation test headlessly: no editor
+# Runs all SimpleQuest, SimpleCore and SimpleUI tests headlessly with no editor
 # window and no rendering. Intended for pre-release sweeps and CI gating, and
 # just as useful by hand after a change.
 #
@@ -71,7 +71,7 @@ rm -rf "$REPORT_DIR"
 
 # Prefix matches on the test name, joined with "+". "StartsWith:SimpleQuest" matches names beginning "SimpleQuest.",
 # so a test elsewhere that merely mentions SimpleQuest in its name is never swept in.
-TEST_FILTER="StartsWith:SimpleQuest+StartsWith:SimpleCore"
+TEST_FILTER="StartsWith:SimpleQuest+StartsWith:SimpleCore+StartsWith:SimpleUI"
 
 echo "Running automation tests"
 echo "  UE:      $UE_EXE"
@@ -84,7 +84,7 @@ echo
 # "|| UE_EXIT=$?" catches the editor's failure code, which set -e would otherwise turn into an immediate exit before it
 # could be translated below.
 UE_EXIT=0
-"$UE_EXE" "$PROJECT_FILE" -ExecCmds="Automation RunTests $TEST_FILTER;Quit" -ReportExportPath="$REPORT_DIR" -unattended -nopause -nosplash -NullRHI -stdout "$@" || UE_EXIT=$?
+"$UE_EXE" "$PROJECT_FILE" -ExecCmds="Quest.WriteTestInventory,Automation RunTests $TEST_FILTER;Quit" -ReportExportPath="$REPORT_DIR" -unattended -nopause -nosplash -NullRHI -stdout "$@" || UE_EXIT=$?
 
 # The editor's own codes, turned into this script's. The engine logs "EXIT CODE: -1" when a test fails, when no test
 # matches the filter, and when it finds no automation worker, but its exit call takes a single byte, so the process

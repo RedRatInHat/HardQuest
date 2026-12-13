@@ -165,11 +165,10 @@ jobs:
           & "$env:GITHUB_WORKSPACE\Scripts\RunAutomationTests.bat" $env:CI_EDITOR_ARGS
           exit $LASTEXITCODE
 
-      - name: Check the test count
+      - name: Verify automation coverage
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: |
-          # Every IMPLEMENT_SIMPLE_AUTOMATION_TEST in the checkout's Plugins/*/Source must have run. The count comes from
-          # the source, so a new test needs no change here (Scripts/CheckTestCount.ps1).
+          & "$env:GITHUB_WORKSPACE\Scripts\TestAutomationGate.ps1"
           & "$env:GITHUB_WORKSPACE\Scripts\CheckTestCount.ps1"
           exit $LASTEXITCODE
 
