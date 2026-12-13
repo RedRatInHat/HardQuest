@@ -4717,4 +4717,117 @@ bool FQuestOwnershipRoundTripTest::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestSignalOwnership, "SimpleQuest.Ownership.SignalDelivery", QuestCompilePublicationTests::Flags)
+bool FQuestSignalOwnership::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	for (bool Replace : {false,true})
+	{
+		const FQuestWorld Game;
+		auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
+		TStrongObjectPtr<UQuestEditingStartObserver> First(NewObject<UQuestEditingStartObserver>()), Second(NewObject<UQuestEditingStartObserver>());
+		if (Replace) First->FirstStart = [&] { API::ResetQuestState(Game.World); };
+		for (auto* Receiver : {First.Get(), Second.Get()})
+			Signals->SubscribeMessage(Graph.Tag, Receiver, &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+		Graph.Start(Game);
+		TestEqual(TEXT("First delivery"), First->Starts, 1);
+		TestEqual(TEXT("The next recipient must still belong to this session"), Second->Starts, Replace ? 0 : 1);
+	}
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestReplayOwnership, "SimpleQuest.Ownership.LateObserver", QuestCompilePublicationTests::Flags)
+bool FQuestReplayOwnership::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	for (bool Cancel : {false,true})
+	{
+		const FQuestWorld Game;
+		if (!Graph.Start(Game)) return false;
+		AActor* Owner = Game.World->SpawnActor<AActor>();
+		auto* Observer = NewObject<UQuestObserverComponent>(Owner);
+		FObservedQuestEventSettings Settings;
+		Settings.bObserveActivated = true;
+		Observer->AddObservedTag(Graph.Tag, Settings);
+		TStrongObjectPtr<UQuestEditingStartObserver> Events(NewObject<UQuestEditingStartObserver>());
+		bool SawActivation = false;
+		Events->FirstStart = [&]
+		{
+			SawActivation = true;
+			if (Cancel) USimpleQuestBlueprintLibrary::DeactivateQuest(Game.World, Graph.Tag);
+		};
+		Observer->OnQuestActivated.AddDynamic(Events.Get(), &UQuestEditingStartObserver::OnObservedActivation);
+		Observer->OnQuestStarted.AddDynamic(Events.Get(), &UQuestEditingStartObserver::OnObservedStart);
+		Owner->AddInstanceComponent(Observer);
+		Observer->RegisterComponent();
+		if (!Observer->HasBeenInitialized()) static_cast<UActorComponent*>(Observer)->InitializeComponent();
+		if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
+		Game.World->GetTimerManager().Tick(0.01f);
+		TestTrue(TEXT("Catch-up ran"), SawActivation);
+		TestEqual(TEXT("No stale Started after cancellation"), Events->Starts, Cancel ? 0 : 1);
+		TestTrue(TEXT("Live state agrees"), (Graph.Get(Game) != nullptr) != Cancel);
+	}
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestContributionOwnership, "SimpleQuest.Ownership.Contributions", QuestCompilePublicationTests::Flags)
+bool FQuestContributionOwnership::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	const FQuestWorld Game;
+	if (!Graph.Start(Game)) return false;
+	const auto Live = FQuestTagComposer::ResolveStateFactTag(Graph.Tag, EQuestStateLeaf::Live);
+	const auto Plain = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	auto* Facts = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+	auto Snapshot = API::CaptureQuestState(Game.World);
+	if (!TestEqual(TEXT("Single writer"), Snapshot.WorldFacts.FindRef(Live), 1)) return false;
+	Facts->AddFact(Live);
+	TestEqual(TEXT("No public write of a derived fact"), Facts->GetFactValue(Live), 1);
+	Facts->ClearFact(Live);
+	TestTrue(TEXT("The owner alone can revoke it"), Facts->HasFact(Live));
+	Facts->RestoreFacts({{Plain, 2}});
+	TestTrue(TEXT("Bulk update preserves the derived state"), Facts->HasFact(Live));
+	TestEqual(TEXT("Ordinary data is writable"), Facts->GetFactValue(Plain), 2);
+	for (int32 Count : {0, 2})
+	{
+		const FQuestWorld Fresh;
+		Snapshot.WorldFacts.Add(Live, Count);
+		API::RestoreQuestState(Fresh.World, Snapshot);
+		FString Reason;
+		TestFalse(TEXT("Missing and extra contributions both prevent readiness"), API::IsQuestRestoreComplete(Fresh.World, Reason));
+		TestFalse(TEXT("Readiness failure explains the mismatch"), Reason.IsEmpty());
+	}
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRevokedAuthorityTest, "SimpleQuest.Ownership.Revocation", QuestCompilePublicationTests::Flags)
+bool FQuestRevokedAuthorityTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph A, B;
+	if (!A.Build(UQuestEditingObjectiveProbe::StaticClass()) || !B.Build()) return false;
+	const FQuestWorld Game;
+	auto* Step = Cast<UQuestEditingObjectiveProbe>(A.Start(Game));
+	if (!Step) return false;
+	TStrongObjectPtr<UQuestEditingObjectiveProbe> Retained(Step);
+	bool Cleanup = false;
+	Step->OnInterruptedDeactivation = [&] { Cleanup = true; B.Start(Game); };
+	API::DeactivateQuest(Game.World, A.Tag);
+	TestTrue(TEXT("Author cleanup was called"), Cleanup);
+	TestNull(TEXT("Cleanup cannot issue gameplay commands"), B.Get(Game));
+	Step->DispatchTryCompleteObjective({});
+	TestEqual(TEXT("Keeping a UObject alive does not keep its authority"), Step->Triggers, 0);
+	TestNotNull(TEXT("A fresh gameplay command works"), B.Start(Game));
+	return !HasAnyErrors();
+}
+
 #endif

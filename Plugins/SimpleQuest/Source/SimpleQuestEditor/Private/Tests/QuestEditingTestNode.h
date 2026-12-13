@@ -58,6 +58,9 @@ public:
 		auto Action = MoveTemp(OnAvailability);
 		if (Action) Action();
 	}
+	UFUNCTION()
+	void OnObservedActivation(FGameplayTag Tag, FGameplayTag Channel, FQuestEventPayload Payload, FQuestPrereqStatus Status) { RunOnce(); }
+
 	int32 Starts = 0;
 	int32 OffersChanged = 0;
 	UFUNCTION()

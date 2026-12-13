@@ -71,6 +71,10 @@ jobs:
         uses: actions/checkout@v7
         with:
           lfs: true
+          fetch-depth: 0
+
+      - name: Compare approved test identities with both pinned Git revisions
+        run: ./Scripts/CheckAcceptedTests.ps1
 
       - name: Enable Electronic Nodes in this checkout
         if: matrix.en == 1

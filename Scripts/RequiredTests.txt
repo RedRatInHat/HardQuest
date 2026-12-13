@@ -157,7 +157,11 @@ SimpleQuest.Ordering.SiblingBiasBeatsLayout
 SimpleQuest.Ordering.SiblingFallsToLayoutThenName
 SimpleQuest.Ordering.SortIsIndependentOfInputOrder
 SimpleQuest.Ordering.UnstartedDoesNotCompareOnArrival
+SimpleQuest.Ownership.Contributions
+SimpleQuest.Ownership.LateObserver
+SimpleQuest.Ownership.Revocation
 SimpleQuest.Ownership.RoundTrip
+SimpleQuest.Ownership.SignalDelivery
 SimpleQuest.Ownership.StartReservation
 SimpleQuest.PrerequisiteExpression.AddEntryLeaf
 SimpleQuest.PrerequisiteExpression.AddResolutionLeaf
