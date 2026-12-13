@@ -82,6 +82,6 @@ namespace FQuestActivationGuard
         FGameplayTag NodeTag,
         FGameplayTag IncomingOutcomeTag,
         bool bBypassGiverGate,
-        bool bHasRegisteredGiver);
+        bool bHasRegisteredGiver, FName IncomingSourceTag = NAME_None);
 }
 

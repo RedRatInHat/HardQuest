@@ -6,6 +6,7 @@
 #include "SimpleQuestLog.h"
 #include "Engine/DataTable.h"
 #include "Resolver/QuestBundleDiff.h"
+#include "Resolver/QuestMappingSource.h"
 #include "Resolver/QuestDataBundle.h"
 #include "Resolver/QuestImportMapping.h"
 #include "Resolver/QuestInPlacePlan.h"
@@ -81,60 +82,36 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 			"destination does not model it"), *Column, *RowStruct->GetName()));
 	}
 
-	// Two nodes answering to one key would plan two writes to one row, the second silently winning. Refused by key, the
-	// same shape the inbound direction uses, so neither claimant is acted on rather than one being picked by iteration order.
-	TSet<FString> Seen;
-	for (const FQuestDataRow& Row : Content->Rows)
-	{
-		if (Seen.Contains(Row.Key)) { OutPlan.AmbiguousKeys.AddUnique(Row.Key); }
-		Seen.Add(Row.Key);
-	}
-	for (const FString& Key : OutPlan.AmbiguousKeys)
-	{
-		OutPlan.Warnings.Add(FString::Printf(TEXT("'%s' names more than one row - that row is not planned. Clear the "
-			"import provenance on the duplicate to resolve it."), *Key));
-	}
-
 	const TMap<FName, uint8*>& ExistingRows = Destination.GetRowMap();
 
-	// WHERE A ROW LIVES vs WHAT IT IS CALLED. A DataTable's row NAME belongs to the studio; when the recipe names a
-	// KeyColumn their semantic key is a CELL. Matching on the row name then finds nothing, every row plans as a Create,
-	// and the apply writes a duplicate beside every row they already have - silently, because a Create carries no
-	// changes for a reviewer to notice.
-	auto ReadKeyCell = [](const FProperty* Prop, const void* RowMemory) -> FString
+	FQuestTableKeys Keys;
+	FString Error, Ambiguous;
+	if (!Keys.Index(Destination, Mapping.KeyColumn, Error, Ambiguous))
 	{
-		const void* Value = Prop->ContainerPtrToValuePtr<void>(RowMemory);
-		// Read the two realistic key types directly: ExportTextItem would quote an FString, and a quoted key matches nothing.
-		if (const FStrProperty* Str = CastField<FStrProperty>(Prop))     { return Str->GetPropertyValue(Value); }
-		if (const FNameProperty* Name = CastField<FNameProperty>(Prop))  { return Name->GetPropertyValue(Value).ToString(); }
-		FString Out;
-		Prop->ExportTextItem_Direct(Out, Value, nullptr, nullptr, PPF_None);
-		return Out;
-	};
+		if (!Ambiguous.IsEmpty()) OutPlan.AmbiguousKeys.AddUnique(Ambiguous);
+		OutPlan.Refusals.Add(MoveTemp(Error));
+		return;
+	}
 
-	const FProperty* KeyProp = nullptr;
-	TMap<FString, FName> RowNameByKey;
-	if (!Mapping.KeyColumn.IsNone())
+	// Names are case-insensitive in a DataTable. Reserve the resolved write addresses
+	// before diffing so no iterator order can give one claimant ownership of a row.
+	TMap<FName, FString> Claimed;
+	auto Address = [&Keys](const FString& Key)
 	{
-		const FString KeyColumnName = Mapping.KeyColumn.ToString();
-		for (TFieldIterator<FProperty> It(RowStruct); It; ++It)
+		const auto* Existing = Keys.RowFor(Key);
+		return Existing ? *Existing : FName(*Key);
+	};
+	for (const auto& Row : Content->Rows)
+	{
+		const FName Name = Address(Row.Key);
+		if (const FString* Other = Claimed.Find(Name))
 		{
-			if (RowStruct->GetAuthoredNameForField(*It) == KeyColumnName) { KeyProp = *It; break; }
+			OutPlan.AmbiguousKeys.AddUnique(*Other);
+			OutPlan.AmbiguousKeys.AddUnique(Row.Key);
+			OutPlan.Refusals.Add(FString::Printf(TEXT("Keys '%s' and '%s' target the same table row '%s'."),
+				**Other, *Row.Key, *Name.ToString()));
 		}
-		if (!KeyProp)
-		{
-			OutPlan.Refusals.Add(FString::Printf(TEXT("the Mapping's key column '%s' is not a field on '%s' - every row "
-				"would match nothing and be planned as a duplicate"), *KeyColumnName, *RowStruct->GetName()));
-		}
-		else
-		{
-			for (const TPair<FName, uint8*>& Existing : ExistingRows)
-			{
-				if (!Existing.Value) { continue; }
-				const FString Value = ReadKeyCell(KeyProp, Existing.Value);
-				if (!Value.IsEmpty()) { RowNameByKey.Add(Value, Existing.Key); }
-			}
-		}
+		else Claimed.Add(Name, Row.Key);
 	}
 
 	for (const FQuestDataRow& Row : Content->Rows)
@@ -145,30 +122,9 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 		Entry.Key       = Row.Key;
 		Entry.ClassName = Mapping.DiscriminatorColumn.IsNone() ? FString() : Row.Get(Mapping.DiscriminatorColumn.ToString());
 
-		// Matched by KEY COLUMN when the recipe names one, by row name otherwise. Deliberately not both: a row whose
-		// NAME happens to equal our key while its key CELL says otherwise is somebody else's row, and writing into it
-		// on a coincidence is the failure this whole match exists to avoid.
-		uint8* const* Existing = nullptr;
-		FName RowName;
-		if (KeyProp)
-		{
-			if (const FName* Matched = RowNameByKey.Find(Row.Key))
-			{
-				RowName  = *Matched;
-				Existing = ExistingRows.Find(RowName);
-			}
-			else
-			{
-				// A create. Their key becomes the new row's name too - readable, stable, and it stops mattering the
-				// moment the key column exists, since nothing matches on the name any more.
-				RowName = FName(*Row.Key);
-			}
-		}
-		else
-		{
-			RowName  = FName(*Row.Key);
-			Existing = ExistingRows.Find(RowName);
-		}
+		const FName RowName = Address(Row.Key);
+		const bool bMatches = Keys.RowFor(Row.Key) != nullptr;
+		uint8* const* Existing = bMatches ? ExistingRows.Find(RowName) : nullptr;
 		Entry.DestinationRowName = RowName;
 
 		if (!Existing || !*Existing)
@@ -176,7 +132,7 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 			// Naming a new row after their key is only safe if that name is free. Taken by a row we did NOT match means
 			// it is somebody else's, and AddRow would overwrite it without a word - so this one row is refused rather
 			// than the whole plan, the same shape the ambiguity refusal above uses.
-			if (KeyProp && ExistingRows.Contains(RowName))
+			if (ExistingRows.Contains(RowName))
 			{
 				OutPlan.Refusals.Add(FString::Printf(TEXT("'%s' would be a new row, but a row of that name already "
 					"exists carrying a different key - writing it would overwrite theirs"), *Row.Key));
@@ -209,8 +165,8 @@ void PlanQuestRowsIntoTable(const FQuestDataBundle& Bundle, const UDataTable& De
 	for (const TPair<FName, uint8*>& Existing : ExistingRows)
 	{
 		// Claimed on the SAME basis the match used, or the count contradicts the plan sitting above it.
-		const FString Claimable = (KeyProp && Existing.Value) ? ReadKeyCell(KeyProp, Existing.Value) : Existing.Key.ToString();
-		if (!Seen.Contains(Claimable)) { ++OutPlan.UnclaimedRowCount; }
+		const FString* Key = Claimed.Find(Existing.Key);
+		if (!Key || !Keys.RowFor(*Key)) ++OutPlan.UnclaimedRowCount;
 	}
 
 	// A flat row struct cannot hold these, and the reverse mapping deliberately leaves them out of the content table.

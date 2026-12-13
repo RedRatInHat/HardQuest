@@ -11,6 +11,7 @@
 #include "Quests/Types/QuestObjectiveTriggerContext.h"
 #include "Quests/Types/QuestRoleSourceInfo.h"
 #include "Quests/Types/SimpleQuestObjectiveSaveState.h"
+#include "Quests/Types/QuestRunToken.h"
 #include "QuestObjective.generated.h"
 
 
@@ -174,8 +175,8 @@ public:
 	 * BlueprintNativeEvent OnObjectiveDeactivated. Same thunk-routing behavior as DispatchOnObjectiveActivated.
 	 *
 	 * Called by UQuestStep BOTH on the interruption path (DeactivateInternal: abandon, blocked, cascade-
-	 * deactivated) AND on the completion path (OnObjectiveComplete) before the step releases its reference
-	 * to the objective. Gives subclasses a symmetric hook to OnObjectiveActivated for unsubscribing from
+	 * deactivated) AND on the completion path (OnObjectiveComplete), while the objective and its targets are
+	 * still available. Gives subclasses a symmetric hook to OnObjectiveActivated for unsubscribing from
 	 * external event sources, releasing UI handles, stopping timers, etc.
 	 *
 	 * Does NOT fire on PIE-end / ResetTransientState, the objective is already GC'd at that point.
@@ -212,6 +213,9 @@ public:
 	void RestoreObjectiveState(const FSimpleQuestObjectiveSaveState& State);
 	
 protected:
+	/** Keep synchronous observers from capturing the quest midway through an objective state change. */
+	[[nodiscard]] FQuestStateChange GuardQuestStateChange() const;
+
 	/**
 	 * Set the initial conditions for the quest step. This event may be overridden to provide a convenient place
 	 * to bind additional delegates. (see: UGoToQuestObjective)

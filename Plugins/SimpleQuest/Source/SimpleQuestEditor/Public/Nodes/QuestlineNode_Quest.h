@@ -43,7 +43,7 @@ private:
 	 * source row its original was imported under - two nodes in one asset claiming one row is unresolvable on re-import.
 	 * A DUPLICATED ASSET is a copy of the whole provenance and keeps it.
 	 */
-	void AdoptCopiedInnerGraph(bool bClearImportKeys);
+	void AdoptCopiedInnerGraph(bool bFromClipboard);
 
 	UPROPERTY()
 	TObjectPtr<UEdGraph> InnerGraph;
@@ -64,5 +64,5 @@ public:
 	 * Called from PostPasteNode after paste deserializes the source's inner graph into this Quest — the deep-copied
 	 * inner nodes still carry the source's identities, which the compiler would reject as duplicate-tag collisions.
 	 */
-	static void RegenerateInnerGraphIdentitiesRecursive(UEdGraph* Graph, bool bClearImportKeys);
+	static void RegeneratePastedInnerGraphIdentities(UEdGraph* Graph);
 };

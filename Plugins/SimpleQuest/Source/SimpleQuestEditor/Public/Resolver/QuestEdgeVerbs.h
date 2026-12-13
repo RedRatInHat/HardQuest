@@ -38,6 +38,51 @@ namespace QuestEdgeVerbs
 		return Entries;
 	}
 
+	inline FName DefaultTargetCategory(FName SourceCategory)
+	{
+		if (SourceCategory == TEXT("QuestOutcome")) return TEXT("QuestActivation");
+		if (SourceCategory == TEXT("QuestDeactivated")) return TEXT("QuestDeactivate");
+		return SourceCategory;
+	}
+
+	struct FSelector
+	{
+		FString PinName;
+		FName SourceCategory;
+		FName ExplicitTarget;
+
+		FName TargetCategory() const
+		{
+			return ExplicitTarget.IsNone() ? DefaultTargetCategory(SourceCategory) : ExplicitTarget;
+		}
+	};
+
+	// The optional @input role preserves the wire's destination without adding a column to JSON or TSV.
+	// The explicit deactivation verbs used by existing exports remain valid selectors.
+	inline FSelector Parse(const FString& EdgeType)
+	{
+		FSelector Selector;
+		FString Verb = EdgeType;
+		int32 Open, Close;
+		if (EdgeType.FindChar(TEXT('('), Open) && EdgeType.FindLastChar(TEXT(')'), Close) && Close > Open)
+		{
+			Verb = EdgeType.Left(Open);
+			Selector.PinName = EdgeType.Mid(Open + 1, Close - Open - 1);
+		}
+		FString BaseVerb, Target;
+		const bool bExplicitTarget = Verb.Split(TEXT("@"), &BaseVerb, &Target);
+		if (bExplicitTarget && Target.IsEmpty()) return Selector;
+		for (const FEntry& Entry : All())
+		{
+			if ((bExplicitTarget ? BaseVerb : Verb) != Entry.Verb) continue;
+			Selector.SourceCategory = FName(Entry.PinCategory);
+			if (bExplicitTarget) Selector.ExplicitTarget = FName(*Target);
+			else if (Entry.TargetPinCategory) Selector.ExplicitTarget = FName(Entry.TargetPinCategory);
+			break;
+		}
+		return Selector;
+	}
+
 	/** Empty when the category names no known verb; the caller decides how to spell that. */
 	inline FString VerbForPinCategory(FName PinCategory, FName TargetCategory = NAME_None)
 	{
@@ -48,27 +93,14 @@ namespace QuestEdgeVerbs
 			if (!E.TargetPinCategory) DefaultVerb = E.Verb;
 			else if (TargetCategory == FName(E.TargetPinCategory)) return FString(E.Verb);
 		}
-		return DefaultVerb ? FString(DefaultVerb) : FString();
+		if (!DefaultVerb) return FString();
+		if (TargetCategory.IsNone() || TargetCategory == DefaultTargetCategory(PinCategory)) return FString(DefaultVerb);
+		return FString::Printf(TEXT("%s@%s"), DefaultVerb, *TargetCategory.ToString());
 	}
 
 	inline FName PinCategoryForVerb(const FString& Verb)
 	{
-		for (const FEntry& E : All())
-		{
-			if (Verb == E.Verb) { return FName(E.PinCategory); }
-		}
-		return NAME_None;
-	}
-
-	inline FName ExplicitTargetCategory(const FString& EdgeType)
-	{
-		const int32 Open = EdgeType.Find(TEXT("("));
-		const FString Verb = Open == INDEX_NONE ? EdgeType : EdgeType.Left(Open);
-		for (const FEntry& E : All())
-		{
-			if (E.TargetPinCategory && Verb == E.Verb) return FName(E.TargetPinCategory);
-		}
-		return NAME_None;
+		return Parse(Verb).SourceCategory;
 	}
 
 	inline TArray<FString> Options()

@@ -9,6 +9,7 @@
 #include "QuickStartSaveGame.h"
 #include "SimpleQuestLog.h"
 #include "BlueprintFunctionLibs/SimpleQuestBlueprintLibrary.h"
+#include "Subsystems/QuestStateSubsystem.h"
 
 void UQuickStartSaveSubsystem::ForEachLiveTarget(TFunctionRef<void(UObject&)> Visit)
 {
@@ -27,6 +28,32 @@ void UQuickStartSaveSubsystem::ForEachLiveTarget(TFunctionRef<void(UObject&)> Vi
 
 void UQuickStartSaveSubsystem::RequestSave(const FString& SlotName)
 {
+	if (const auto* State = GetGameInstance()->GetSubsystem<UQuestStateSubsystem>())
+	{
+		SaveForSession(SlotName, State->GetSessionGeneration());
+	}
+}
+
+void UQuickStartSaveSubsystem::SaveForSession(const FString& SlotName, uint64 Generation)
+{
+	const auto* State = GetGameInstance()->GetSubsystem<UQuestStateSubsystem>();
+	if (!State || State->GetSessionGeneration() != Generation) return;
+
+	FSimpleQuestSaveSnapshot Snapshot;
+	const auto Result = USimpleQuestBlueprintLibrary::TryCaptureQuestState(GetGameInstance(), Snapshot);
+	if (Result == EQuestSnapshotCaptureResult::Busy)
+	{
+		// The game instance timer survives a level change. A save requested during a load waits for its graph batch.
+		GetGameInstance()->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this,
+			[this, SlotName, Generation] { SaveForSession(SlotName, Generation); }));
+		return;
+	}
+	if (Result == EQuestSnapshotCaptureResult::Unavailable)
+	{
+		UE_LOG(LogSimpleQuestActivation, Warning, TEXT("RequestSave: no quest state available for slot '%s'."), *SlotName);
+		return;
+	}
+
 	UQuickStartSaveGame* Save = Cast<UQuickStartSaveGame>(
 		UGameplayStatics::CreateSaveGameObject(UQuickStartSaveGame::StaticClass()));
 	if (!Save)
@@ -35,9 +62,7 @@ void UQuickStartSaveSubsystem::RequestSave(const FString& SlotName)
 		return;
 	}
 
-	// CaptureQuestState rather than UQuestStateSubsystem::CaptureSnapshot: the library pairs the snapshot with the
-	// active-graph list and deferred-activation set that a restore needs, which the lower-level primitive does not.
-	Save->Snapshot  = USimpleQuestBlueprintLibrary::CaptureQuestState(GetGameInstance());
+	Save->Snapshot  = MoveTemp(Snapshot);
 	Save->LevelName = FName(*UGameplayStatics::GetCurrentLevelName(GetGameInstance(), true));
 
 	// Every target writes its OWN fields. Nothing here reaches into an actor to read them, which is why this function
@@ -47,8 +72,10 @@ void UQuickStartSaveSubsystem::RequestSave(const FString& SlotName)
 		IQuickStartSaveTarget::Execute_CaptureSaveData(&Target, Save);
 	});
 
-	UGameplayStatics::SaveGameToSlot(Save, SlotName, 0);
-	UE_LOG(LogSimpleQuestActivation, Log, TEXT("RequestSave: wrote slot '%s' from level '%s'."), *SlotName, *Save->LevelName.ToString());
+	if (State->GetSessionGeneration() == Generation && UGameplayStatics::SaveGameToSlot(Save, SlotName, 0))
+	{
+		UE_LOG(LogSimpleQuestActivation, Log, TEXT("RequestSave: wrote slot '%s' from level '%s'."), *SlotName, *Save->LevelName.ToString());
+	}
 }
 
 void UQuickStartSaveSubsystem::RequestLoad(const FString& SlotName)
@@ -60,14 +87,13 @@ void UQuickStartSaveSubsystem::RequestLoad(const FString& SlotName)
 		return;
 	}
 
-	PendingRestore = Save;
-	ArmRestoreConsumption();
-
 	// *** ORDER IS IMPORTANT. *** ApplyQuestSnapshot with bRestoreOnNextLevelLoad has to run BEFORE the level opens:
 	// it applies the data now and leaves the per-graph rebuild staged for the reload, so the world reconstructs itself
 	// and catch-up fires as components subscribe at spawn. Opening first would restore into a world about to be thrown
 	// away.
-	USimpleQuestBlueprintLibrary::ApplyQuestSnapshot(GetGameInstance(), Save->Snapshot, true);
+	if (!USimpleQuestBlueprintLibrary::TryApplyQuestSnapshot(GetGameInstance(), Save->Snapshot, true)) return;
+	PendingRestore = Save;
+	ArmRestoreConsumption();
 
 	if (Save->LevelName.IsNone())
 	{

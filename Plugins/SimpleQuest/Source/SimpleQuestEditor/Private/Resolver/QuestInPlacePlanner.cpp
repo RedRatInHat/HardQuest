@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestInPlacePlanner.h"
+#include "Resolver/QuestBundleTransforms.h"
 
 #include "Quests/QuestlineGraph.h"
 #include "Nodes/QuestlineNode_Entry.h"
+#include "EdGraph/EdGraph.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "Resolver/QuestBundleDiff.h"
@@ -14,9 +16,53 @@
 #include "Utilities/QuestlineGraphTraversalPolicy.h"
 
 
+namespace
+{
+	// Read the same reflected inputs the node will receive on Apply. Pins are exclusively the node's responsibility.
+	// Descendant objects and live pins must never receive preview notifications or writes.
+	UQuestlineNodeBase* ProjectPinLayout(UEdGraph& Scratch, UClass* NodeClass, const UQuestlineNodeBase* Live,
+		const FQuestNodePlanEntry& Entry, const FQuestDataRow& Row, TArray<FString>& Refusals)
+	{
+		auto* Node = NewObject<UQuestlineNodeBase>(&Scratch, NodeClass, NAME_None, RF_Transient);
+		if (!Live)
+		{
+			RestoreQuestRowProperties(Node, Row);
+		}
+		else
+		{
+			for (TFieldIterator<FProperty> It(NodeClass); It; ++It)
+			{
+				const FProperty* Prop = *It;
+				if (Prop->GetOwnerStruct() == UEdGraphNode::StaticClass()) break;
+				if (!Prop->HasAnyPropertyFlags(CPF_Transient))
+					Prop->CopyCompleteValue_InContainer(Node, Live);
+			}
+			for (const auto& Change : Entry.Changes)
+			{
+				if (Change.Kind != EQuestPropertyChangeKind::Edit) continue;
+				const auto* Property = FindFProperty<FProperty>(NodeClass, *Change.Property);
+				if (!Property || Property->GetOwnerStruct() == UEdGraphNode::StaticClass()) continue;
+				if (!RestoreQuestCell(Property, Property->ContainerPtrToValuePtr<void>(Node), Change.IncomingValue))
+					Refusals.Add(FString::Printf(TEXT("Cannot restore '%s' on node '%s'."), *Change.Property, *Entry.Key));
+			}
+		}
+		Node->AllocateDefaultPins();
+		if (const auto* Root = Cast<UQuestlineNode_Entry>(Node);
+			Root && !Root->HasConsistentSignalPinOwners(Cast<UQuestlineNode_Entry>(Live)))
+			Refusals.Add(FString::Printf(TEXT("Entry '%s' assigns one persistent pin to different incoming signals."), *Entry.Key));
+		return Node;
+	}
+}
+
 void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bundle, const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, const TArray<FString>& ReadWarnings, FQuestInPlacePlan& OutPlan, const FQuestAbsentPolicyResolver& Policies)
 {
 	OutPlan.Warnings = ReadWarnings;
+	FString LevelError;
+	if (!ValidateQuestGraphLevels(NodeRowsByKey, LevelError))
+	{
+		OutPlan.Refusals.Add(MoveTemp(LevelError));
+		return;
+	}
 
 	// The questline's own authored properties. A re-import writes these exactly as it writes a node's, so a plan that
 	// describes only nodes would report an unchanged questline while a rename was pending.
@@ -86,7 +132,9 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 	TSet<FString> DeclaredLevels;
 	for (const TPair<FString, const FQuestDataRow*>& Pair : NodeRowsByKey)
 	{
-		DeclaredLevels.Add(ResolveQuestLevelToGuid(Pair.Value->Get(TEXT("graph")), GuidByKey));
+		// An implicit root gives a row a destination, but no authority to delete other root rows.
+		if (!Pair.Value->Get(TEXT("graph")).IsEmpty())
+			DeclaredLevels.Add(ResolveQuestLevelToGuid(QuestGraphLevel(*Pair.Value), GuidByKey));
 	}
 
 	TSet<FString> MatchedGuids;
@@ -97,7 +145,7 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 		FQuestNodePlanEntry Entry;
 		Entry.Key			= Row.Key;
 		Entry.ClassName		= Row.Get(TEXT("class"));
-		Entry.GraphCell		= Row.Get(TEXT("graph"));
+		Entry.GraphCell		= QuestGraphLevel(Row);
 		Entry.GraphLabel	= LevelDisplayName(Entry.GraphCell);
 
 		const FString* FoundGuid = GuidByKey.Find(Row.Key);
@@ -130,7 +178,13 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 			continue;
 		}
 
-		MatchedGuids.Add(*FoundGuid);
+		bool bAlreadyMatched = false;
+		MatchedGuids.Add(*FoundGuid, &bAlreadyMatched);
+		if (bAlreadyMatched)
+		{
+			OutPlan.Refusals.Add(FString::Printf(TEXT("More than one source row addresses node '%s'. Keep one row for that node."), **FoundGuid));
+			continue;
+		}
 		Entry.Action			= EQuestNodePlanAction::Update;
 		Entry.Guid				= *FoundGuid;
 		Entry.CurrentClassName	= Node->GetClass()->GetName();
@@ -143,7 +197,7 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 		// which orphans the old node and creates a new one with a new identity - already supported, and the honest
 		// expression of the intent. Refused after the match above is recorded, so a refused row does not ALSO report
 		// its node as an orphan.
-		if (Entry.ClassName != Entry.CurrentClassName)
+		if (ResolveQuestBundleClass(Entry.ClassName) != Node->GetClass())
 		{
 			OutPlan.Refusals.Add(FString::Printf(TEXT("row '%s' names class '%s' but matches a node of class '%s'. A node "
 				"cannot change class - to replace it, give the row a new key so the old node orphans and a new one is created"),
@@ -154,7 +208,8 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 		// Compare levels in ONE namespace. The two sides spell a level differently by design - the writer names it by the
 		// container's GUID, the asset walk by whatever key that container answers to - so a raw compare would report every
 		// node inside a semantically-keyed container as having moved when it has not.
-		const FString IncomingLevel = ResolveQuestLevelToGuid(Entry.GraphCell, GuidByKey);
+		// A flat import places its named rows in the root. It still makes no claim on unmentioned root rows.
+		const FString IncomingLevel = Entry.GraphCell.IsEmpty() ? TEXT("root") : ResolveQuestLevelToGuid(Entry.GraphCell, GuidByKey);
 		const FString CurrentLevel  = ResolveQuestLevelToGuid(Entry.CurrentGraphCell, GuidByKey);
 		Entry.bMoved = (IncomingLevel != CurrentLevel);
 
@@ -198,51 +253,37 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 	{
 		const TUniquePtr<FQuestlineGraphTraversalPolicy> Policy = MakeUnique<FQuestlineGraphTraversalPolicy>();
 		TArray<FQuestDataEdge> LiveEdges;
+		TArray<FQuestDataEdge> ProtectedEdges;
 		for (const TPair<FString, const UQuestlineNodeBase*>& Pair : NodeByGuid)
 		{
-			CollectQuestWireEdges(Pair.Value, *Policy, LiveEdges);
+			const FString Level = ResolveQuestLevelToGuid(GraphCellByGuid.FindRef(Pair.Key), GuidByKey);
+			if (DeclaredLevels.Contains(Level) || MatchedGuids.Contains(Pair.Key))
+			{
+				CollectQuestWireEdges(Pair.Value, *Policy, LiveEdges);
+			}
+			else
+			{
+				CollectQuestWireEdges(Pair.Value, *Policy, ProtectedEdges);
+			}
 		}
-		// Only Entry has an output whose owner changes with an importable property. Generate its proposed pins
-		// through the same property reader and pin builder as a fresh import, without touching the graph.
-		TArray<TStrongObjectPtr<UQuestlineNode_Entry>> Previews;
+		for (auto& Edge : ProtectedEdges) OutPlan.ProtectedEdges.Add(QuestWireIdentity(Edge), MoveTemp(Edge));
+		// Preview property-driven layouts through the same property reader and pin builder as a fresh import.
+		// Entry defines the incoming signal's output. A content row can expose or hide the target's Deactivate input.
+		const TStrongObjectPtr<UEdGraph> Scratch(NewObject<UEdGraph>(GetTransientPackage(), NAME_None, RF_Transient));
+		if (Target.QuestlineEdGraph) Scratch->Schema = Target.QuestlineEdGraph->Schema;
 		TMap<FString, UQuestlineNodeBase*> IncomingPinLayouts;
 		for (const FQuestNodePlanEntry& PlanEntry : OutPlan.Entries)
 		{
 			const bool bCreate = PlanEntry.Action == EQuestNodePlanAction::Create;
 			if (!bCreate && PlanEntry.Action != EQuestNodePlanAction::Update) continue;
-			const auto* Live = Cast<UQuestlineNode_Entry>(NodeByGuid.FindRef(PlanEntry.Guid));
-			UClass* EntryClass = bCreate ? ResolveQuestBundleClass(PlanEntry.ClassName) : Live ? Live->GetClass() : nullptr;
-			if (!EntryClass || !EntryClass->IsChildOf(UQuestlineNode_Entry::StaticClass())) continue;
-
-			auto* Preview = NewObject<UQuestlineNode_Entry>(GetTransientPackage(), EntryClass, NAME_None, RF_Transient);
-			Previews.Emplace(Preview);
-			if (bCreate)
-			{
-				RestoreQuestRowProperties(Preview, *NodeRowsByKey.FindRef(PlanEntry.Key));
-			}
-			else
-			{
-				Preview->IncomingSignals = Live->IncomingSignals;
-				Preview->bShowDeactivationPins = Live->bShowDeactivationPins;
-				for (const FQuestPropertyChange& Change : PlanEntry.Changes)
-				{
-					if (Change.Kind != EQuestPropertyChangeKind::Edit
-						|| (Change.Property != TEXT("IncomingSignals") && Change.Property != TEXT("bShowDeactivationPins")))
-					{
-						continue;
-					}
-					const FProperty* Property = FindFProperty<FProperty>(EntryClass, *Change.Property);
-					if (!Property || !RestoreQuestCell(Property, Property->ContainerPtrToValuePtr<void>(Preview), Change.IncomingValue))
-					{
-						OutPlan.Refusals.Add(FString::Printf(TEXT("Cannot restore '%s' on Entry '%s'."), *Change.Property, *PlanEntry.Key));
-					}
-				}
-			}
-			Preview->AllocateDefaultPins();
-			if (!Preview->HasConsistentSignalPinOwners(Live))
-			{
-				OutPlan.Refusals.Add(FString::Printf(TEXT("Entry '%s' assigns one persistent pin to different incoming signals."), *PlanEntry.Key));
-			}
+			const auto* Live = NodeByGuid.FindRef(PlanEntry.Guid);
+			UClass* NodeClass = bCreate ? ResolveQuestBundleClass(PlanEntry.ClassName) : Live ? Live->GetClass() : nullptr;
+			if (!NodeClass) continue;
+			if (!bCreate && PlanEntry.Changes.IsEmpty()) continue;
+			const auto* Row = NodeRowsByKey.FindRef(PlanEntry.Key);
+			if (!Row || !NodeClass->IsChildOf(UQuestlineNodeBase::StaticClass())) continue;
+			auto* Preview = ProjectPinLayout(*Scratch, NodeClass, Live, PlanEntry, *Row, OutPlan.Refusals);
+			Scratch->Nodes.Add(Preview);
 			IncomingPinLayouts.Add(bCreate ? PlanEntry.Key : PlanEntry.Guid, Preview);
 		}
 		CompareQuestEdges(Bundle.Edges, LiveEdges, GuidByKey, NodeByGuid, OutPlan.AddedEdges, OutPlan.RemovedEdges,
@@ -265,7 +306,7 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 		{
 			if (const FQuestDataRow* const* Row = NodeRowsByKey.Find(Key))
 			{
-				return ResolveQuestLevelToGuid((*Row)->Get(TEXT("graph")), GuidByKey);
+				return ResolveQuestLevelToGuid(QuestGraphLevel(**Row), GuidByKey);
 			}
 			const FString* Guid = GuidByKey.Find(Key);
 			return Guid ? ResolveQuestLevelToGuid(GraphCellByGuid.FindRef(*Guid), GuidByKey) : FString();
@@ -312,6 +353,12 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 	});
 	for (FQuestNodePlanEntry& Entry : OutPlan.Entries)
 	{
+		if (Entry.bIsQuestlineSelf)
+		{
+			for (const auto& Change : Entry.Changes)
+				if (const auto* Reason = FQuestPropertyChange::WriteRestriction(true, Change.Property))
+					OutPlan.Warnings.AddUnique(Reason);
+		}
 		Entry.Changes.Sort([](const FQuestPropertyChange& A, const FQuestPropertyChange& B) { return A.Property < B.Property; });
 	}
 }

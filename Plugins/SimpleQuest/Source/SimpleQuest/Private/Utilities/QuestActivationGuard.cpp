@@ -60,7 +60,7 @@ namespace FQuestActivationGuard
         FGameplayTag NodeTag,
         FGameplayTag IncomingOutcomeTag,
         bool bBypassGiverGate,
-        bool bHasRegisteredGiver)
+        bool bHasRegisteredGiver, FName IncomingSourceTag)
     {
         if (!Instance || !NodeTag.IsValid())
         {
@@ -85,22 +85,14 @@ namespace FQuestActivationGuard
         {
             if (const UQuest* Container = Cast<UQuest>(Instance))
             {
-                const FName PinKey = IncomingOutcomeTag.IsValid() ? IncomingOutcomeTag.GetTagName() : NAME_None;
-                const FQuestReachableSteps* Reachable = Container->GetReachableStepsByActivatePin().Find(PinKey);
-                if (!Reachable)
+                const auto Steps = Container->GetReachableStepsForEntry(IncomingOutcomeTag, IncomingSourceTag);
+                Inputs.bAllReachableStepsAlreadyLive = !Steps.IsEmpty();
+                for (FGameplayTag Step : Steps)
                 {
-                    Reachable = Container->GetReachableStepsByActivatePin().Find(NAME_None);
-                }
-                if (Reachable && !Reachable->StepTags.IsEmpty())
-                {
-                    Inputs.bAllReachableStepsAlreadyLive = true;
-                    for (const FGameplayTag& StepTag : Reachable->StepTags)
+                    if (!FQuestLifecycleQuery::IsLive(WS, Step))
                     {
-                        if (!FQuestLifecycleQuery::IsLive(WS, StepTag))
-                        {
-                            Inputs.bAllReachableStepsAlreadyLive = false;
-                            break;
-                        }
+                        Inputs.bAllReachableStepsAlreadyLive = false;
+                        break;
                     }
                 }
             }

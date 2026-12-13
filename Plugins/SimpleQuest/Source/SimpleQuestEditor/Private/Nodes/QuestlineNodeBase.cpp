@@ -238,9 +238,25 @@ void UQuestlineNodeBase::PostPlacedNewNode()
 void UQuestlineNodeBase::PostDuplicate(bool bDuplicateForPIE)
 {
 	Super::PostDuplicate(bDuplicateForPIE);
-	// StaticDuplicateObject path. Defense-in-depth alongside PostPasteNode (which handles the user-facing
-	// Ctrl-D / copy-paste route). Both regenerate to ensure a duplicated node never inherits its source's GUID.
+	if (bDuplicateForPIE || bAssetDuplicateIdentityFinalized) return;
+	PreDuplicateQuestGuid = QuestGuid;
 	QuestGuid = FGuid::NewGuid();
+}
+
+FGuid UQuestlineNodeBase::FinalizeAssetDuplicateIdentity()
+{
+	// Unreal has deserialized every cloned object, but this node's PostDuplicate may run before or after its asset's.
+	if (bAssetDuplicateIdentityFinalized) return {};
+	bAssetDuplicateIdentityFinalized = true;
+	if (PreDuplicateQuestGuid.IsSet())
+	{
+		const FGuid Original = PreDuplicateQuestGuid.GetValue();
+		PreDuplicateQuestGuid.Reset();
+		return Original;
+	}
+	const FGuid Original = QuestGuid;
+	QuestGuid = FGuid::NewGuid();
+	return Original;
 }
 
 void UQuestlineNodeBase::PostPasteNode()

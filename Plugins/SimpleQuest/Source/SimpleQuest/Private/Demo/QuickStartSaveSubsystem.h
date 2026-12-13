@@ -63,6 +63,7 @@ private:
 	/** Weak, per the framework's own reference convention, so a destroyed target simply drops out of the walk. */
 	TArray<TWeakObjectPtr<UObject>> SaveTargets;
 
+	void SaveForSession(const FString& SlotName, uint64 Generation);
 	void ForEachLiveTarget(TFunctionRef<void(UObject&)> Visit);
 
 	void ArmRestoreConsumption();

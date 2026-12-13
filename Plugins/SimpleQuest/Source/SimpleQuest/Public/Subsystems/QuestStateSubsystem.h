@@ -15,9 +15,9 @@
 #include "Quests/Types/QuestRuntimeRecord.h"
 #include "Quests/Types/QuestDisplayDataRecord.h"
 #include "Quests/Types/QuestPhase.h"
+#include "Quests/Types/SimpleQuestSaveSnapshot.h"
 #include "QuestStateSubsystem.generated.h"
 
-struct FSimpleQuestSaveSnapshot;
 struct FQuestRoleSourceInfo;
 
 class UQuestDisplayData;
@@ -160,6 +160,9 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Quest|State")
     bool HasEnteredWith(FGameplayTag QuestTag, FGameplayTag IncomingOutcomeTag) const;
+
+    /** Tests the recorded routing source. An invalid outcome accepts any arrival from that source. */
+    bool HasEnteredFrom(FGameplayTag QuestTag, FName EntrySource, FGameplayTag IncomingOutcomeTag) const;
 
     /** Convenience accessor: how many times this quest has been entered this session. */
     int32 GetEntryCount(FGameplayTag QuestTag) const;
@@ -511,8 +514,12 @@ public:
 	 */
 	bool ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapshot);
 
+	/** Changes when a loaded or empty snapshot replaces the session. Ordinary level travel does not change it. */
+	uint64 GetSessionGeneration() const { return SessionGeneration; }
+
 private:
 	friend class UQuestManagerSubsystem;
+	friend class USimpleQuestBlueprintLibrary;
 	/** Test-only: lets a fixture populate KnownQuests without standing up a manager and a compiled graph. */
 	friend class FQuestObserverDedupeTestAccess;
 	
@@ -522,6 +529,9 @@ private:
 	 */
 	FSimpleMulticastDelegate OnSnapshotApplying;
 	FSimpleMulticastDelegate OnSnapshotApplied;
+	bool bApplyingSnapshot = false;
+	uint64 SessionGeneration = 0;
+	bool bCapturingSnapshot = false;
 	
 	/**
 	 * The lookup behind the three display getters, with one rule for a missing record: a KNOWN tag without one is a
@@ -532,6 +542,23 @@ private:
 
 	UPROPERTY()
 	TMap<FGameplayTag, FQuestResolutionRecord> QuestResolutions;
+
+	struct FGraphCompletion
+	{
+		FGameplayTag QuestTag;
+		FGameplayTag Outcome;
+		FName Scope;
+		FGuid Event;
+
+		bool operator==(const FGraphCompletion&) const = default;
+		friend uint32 GetTypeHash(const FGraphCompletion& Key)
+		{
+			return HashCombine(HashCombine(GetTypeHash(Key.QuestTag), GetTypeHash(Key.Outcome)),
+				HashCombine(GetTypeHash(Key.Scope), GetTypeHash(Key.Event)));
+		}
+	};
+	TSet<FGraphCompletion> PublishedGraphCompletions;
+	TMap<FGuid, FSimpleQuestGateForwardHistory> GateForwardHistory;
 
 	/** Refused activation attempts by perspective, written by RecordActivationRefusal. Session-scoped, not saved. */
 	UPROPERTY()
@@ -590,7 +617,11 @@ private:
     	FName PathIdentity,
     	double ResolutionTime,
     	EQuestResolutionSource Source,
-    	const FOriginatingEventID& OriginatingEventID = {});
+		const FOriginatingEventID& OriginatingEventID = {}, FName PublicationScope = NAME_None, bool bWrapperCompletion = false);
+
+	bool TryClaimCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, const FOriginatingEventID& Event);
+	bool TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, double ResolutionTime,
+		EQuestResolutionSource Source, const FOriginatingEventID& Event);
 
 	/** Records the originating event identity for a path-mirror fact as it is written. Paired with ClearPathFactWriteEventID. */
 	void StampPathFactWriteEventID(FGameplayTag PathFactTag, const FOriginatingEventID& EventID);

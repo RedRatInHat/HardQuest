@@ -251,6 +251,16 @@ bool UQuestStateSubsystem::HasEnteredWith(FGameplayTag QuestTag, FGameplayTag In
 	return false;
 }
 
+bool UQuestStateSubsystem::HasEnteredFrom(FGameplayTag QuestTag, FName EntrySource, FGameplayTag IncomingOutcomeTag) const
+{
+	if (EntrySource.IsNone()) return false;
+	const FQuestEntryRecord* Record = QuestEntries.Find(QuestTag);
+	return Record && Record->History.ContainsByPredicate([EntrySource, IncomingOutcomeTag](const FQuestEntryArrival& Entry)
+	{
+		return Entry.PathIdentity == EntrySource && (!IncomingOutcomeTag.IsValid() || Entry.IncomingOutcomeTag == IncomingOutcomeTag);
+	});
+}
+
 int32 UQuestStateSubsystem::GetEntryCount(FGameplayTag QuestTag) const
 {
 	int32 Total = 0;
@@ -394,7 +404,24 @@ FQuestPrereqStatus UQuestStateSubsystem::GetQuestPrereqStatus(FGameplayTag Quest
 	return FQuestPrereqStatus();
 }
 
-void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, double ResolutionTime, EQuestResolutionSource Source, const FOriginatingEventID& OriginatingEventID)
+bool UQuestStateSubsystem::TryClaimCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, const FOriginatingEventID& Event)
+{
+	if (!Event.CompletionGuid.IsValid() || Scope.IsNone()) return true;
+	bool bAlreadyPublished = false;
+	PublishedGraphCompletions.Add({QuestTag, Outcome, Scope, Event.CompletionGuid}, &bAlreadyPublished);
+	return !bAlreadyPublished;
+}
+
+bool UQuestStateSubsystem::TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope,
+	double ResolutionTime, EQuestResolutionSource Source, const FOriginatingEventID& Event)
+{
+	if (!TryClaimCompletion(QuestTag, Outcome, Scope, Event)) return false;
+	RecordResolution(QuestTag, Outcome, Outcome.GetTagName(), ResolutionTime, Source, Event, Scope);
+	return true;
+}
+
+void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, double ResolutionTime,
+	EQuestResolutionSource Source, const FOriginatingEventID& OriginatingEventID, FName PublicationScope, bool bWrapperCompletion)
 {
 	if (!QuestTag.IsValid()) return;
 
@@ -411,6 +438,9 @@ void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag 
 		Entry.PathIdentity = PathIdentity;
 		Entry.ResolutionTime = ResolutionTime;
 		Entry.Source = Source;
+		Entry.PublicationScope = PublicationScope;
+		Entry.bWrapperCompletion = bWrapperCompletion;
+		if (!PublicationScope.IsNone()) Entry.CompletionGuid = OriginatingEventID.CompletionGuid;
 
 		// Index maintenance for HasResolvedWith (outcome-keyed). Skipped when OutcomeTag is invalid (the "resolve
 		// without specifying an outcome" case via the BP ResolveQuest helper). TSet handles deduplication so repeat
@@ -956,6 +986,7 @@ FSimpleQuestSaveSnapshot UQuestStateSubsystem::CaptureSnapshot() const
 	// restore path relies on this - RestoreQuestlineGraph re-derives an objective's IncomingParams from the persisted
 	// snapshot - so do not un-flag it or stop capturing it here.
 	Snapshot.Entries = QuestEntries;
+	Snapshot.GateForwardHistory = GateForwardHistory;
 	Snapshot.PlayTime = GetQuestTime();
 	Snapshot.NextEntrySequence = NextEntrySequence;
 	return Snapshot;
@@ -963,6 +994,9 @@ FSimpleQuestSaveSnapshot UQuestStateSubsystem::CaptureSnapshot() const
 
 bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapshot)
 {
+	if (Snapshot.Version == FSimpleQuestSaveSnapshot::InvalidVersion || bApplyingSnapshot || bCapturingSnapshot) return false;
+	const TGuardValue<bool> Applying(bApplyingSnapshot, true);
+
 	if (Snapshot.Version != FSimpleQuestSaveSnapshot::CurrentVersion)
 	{
 		// Session A is single-version; future versions migrate here. Best-effort restore for now.
@@ -973,18 +1007,28 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 	
 	// Applying a snapshot REPLACES the session rather than merging into it. The manager ends every live run here, while the
 	// facts those runs were built from are still in place, so nothing armed against the old state outlives it.
+	++SessionGeneration;
 	OnSnapshotApplying.Broadcast();
 
 	if (UGameInstance* GI = GetGameInstance())
 	{
 		if (UWorldStateSubsystem* WorldState = GI->GetSubsystem<UWorldStateSubsystem>())
 		{
-			WorldState->RestoreFacts(Snapshot.WorldFacts);   // Layer 1 - fires OnAnyFactChanged
+			// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
+			TMap<FGameplayTag, int32> Facts;
+			Facts.Reserve(Snapshot.WorldFacts.Num());
+			for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
+			{
+				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
+				RestoredCount = FMath::Max(RestoredCount, Count);
+			}
+			WorldState->RestoreFacts(Facts);   // Layer 1 - fires OnAnyFactChanged
 		}
 	}
 
 	QuestResolutions = Snapshot.Resolutions;   // Layer 2 - direct overwrite of the histories
 	QuestEntries = Snapshot.Entries;
+	GateForwardHistory = Snapshot.GateForwardHistory;
 	RebuildRegistryIndices();
 
 	// Continue the clock from the saved value: from here on, the current world's TimeSeconds counts on top of it.
@@ -1021,10 +1065,16 @@ void UQuestStateSubsystem::RebuildRegistryIndices()
 	ResolvedOutcomesByQuest.Reset();
 	ResolvedPathsByQuest.Reset();
 	ResolvedOutcomes.Reset();
+	PublishedGraphCompletions.Reset();
 	for (const TPair<FGameplayTag, FQuestResolutionRecord>& Pair : QuestResolutions)
 	{
 		for (const FQuestResolutionEntry& Entry : Pair.Value.History)
 		{
+			if (Entry.CompletionGuid.IsValid() && !Entry.PublicationScope.IsNone())
+			{
+				const FGameplayTag OutcomeKey = Entry.bWrapperCompletion ? FGameplayTag() : Entry.OutcomeTag;
+				PublishedGraphCompletions.Add({Pair.Key, OutcomeKey, Entry.PublicationScope, Entry.CompletionGuid});
+			}
 			if (Entry.OutcomeTag.IsValid())
 			{
 				ResolvedOutcomesByQuest.FindOrAdd(Pair.Key).Add(Entry.OutcomeTag);

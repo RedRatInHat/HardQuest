@@ -14,6 +14,9 @@
 #include "SimpleQuestLog.h"
 #endif
 
+#if WITH_EDITOR
+UQuestlineGraph::FOnAuthoredGraphDuplicated UQuestlineGraph::OnAuthoredGraphDuplicated;
+#endif
 
 void UQuestlineGraph::GetAssetRegistryTags(FAssetRegistryTagsContext Context) const
 {
@@ -227,6 +230,7 @@ void UQuestlineGraph::PostDuplicate(bool bDuplicateForPIE)
 	CompiledQuestTags.Reset();
 	CompiledNodeAliases.Reset();
 	EntryNodeTags.Reset();
+	EntryDeactivateNodeTags.Reset();
 	CompiledNodes.Reset();
 	CompiledQuestlineRewards.Reset();
 	CompiledIdentityTag = NAME_None;
@@ -241,6 +245,9 @@ void UQuestlineGraph::PostDuplicate(bool bDuplicateForPIE)
 	// across pointing at whichever nodes the copy remapped to, which a fresh compile has to repopulate regardless.
 	CompiledEditorNodes.Reset();
 	CompiledPlacementOwners.Reset();
+#endif
+#if WITH_EDITOR
+	OnAuthoredGraphDuplicated.Broadcast(*this);
 #endif
 
 	if (bHadCompiledModel)

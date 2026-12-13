@@ -3,10 +3,12 @@
 
 
 #include "Objectives/QuestObjective.h"
+#include "Engine/GameInstance.h"
 #include "GameplayTagContainer.h"
 #include "SimpleQuestLog.h"
 #include "Quests/Types/QuestObjectiveActivationParams.h"
 #include "Quests/Types/QuestOutcomeTags.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
 
 
@@ -43,8 +45,16 @@ void UQuestObjective::DispatchOnObjectiveActivated(const FQuestObjectiveAuthored
 
 void UQuestObjective::DispatchTryCompleteObjective(const FQuestObjectiveTriggerContext& InContext)
 {
+	const auto Updating = GuardQuestStateChange();
 	LastTriggerContext = InContext;
 	TryCompleteObjective(InContext);
+}
+
+FQuestStateChange UQuestObjective::GuardQuestStateChange() const
+{
+	const UWorld* World = GetWorld();
+	const UGameInstance* Instance = World ? World->GetGameInstance() : nullptr;
+	return FQuestStateChange(Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr);
 }
 
 FQuestObjectiveTriggerContext UQuestObjective::ResolveTriggerContext(const FQuestObjectiveTriggerContext& AdopterContext) const
@@ -136,6 +146,7 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 	// legitimate completion impossible.
 	if (WarnIfReleased(TEXT("CompleteObjectiveWithOutcome"))) return;
 
+	const auto Updating = GuardQuestStateChange();
 	bHasCompleted = true;
 	
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(InCompletionContext);
@@ -162,6 +173,7 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 void UQuestObjective::ReportProgress(const FQuestObjectiveTriggerContext& ProgressContext)
 {
 	WarnIfReleased(TEXT("ReportProgress"));
+	const auto Updating = GuardQuestStateChange();
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(ProgressContext);
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("ReportProgress: %d/%d - %s"), Effective.CurrentCount, Effective.RequiredCount, *GetFullName());
 	OnQuestObjectiveProgress.Broadcast(Effective);

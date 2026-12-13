@@ -2,22 +2,28 @@
 // SPDX-License-Identifier: MIT
 
 #include "QuestImportOperations.h"
+#include "Misc/ScopeExit.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
 #include "Factories/QuestlineGraphFactory.h"
 #include "IAssetTools.h"
 #include "ISimpleQuestEditorModule.h"
+#include "JsonQuestDataFormat.h"
 #include "Misc/PackageName.h"
 #include "QuestBundleTransforms.h"
+#include "QuestExportOperations.h"
 #include "QuestFlowConventions.h"
 #include "QuestGraphBuilder.h"
+#include "QuestGraphExport.h"
 #include "QuestInPlaceApply.h"
 #include "QuestInPlacePlanner.h"
 #include "QuestInstancedChildren.h"
+#include "QuestPlanReport.h"
 #include "QuestRowRestore.h"
 #include "Quests/QuestlineGraph.h"
 #include "Resolver/QuestDataBundle.h"
+#include "Resolver/QuestDataFormatIO.h"
 #include "Resolver/QuestImportMapping.h"
 #include "UObject/SavePackage.h"
 #include "Utilities/QuestlineGraphCompiler.h"
@@ -46,6 +52,7 @@ bool QuestImport_ValidateBundle(const UQuestImportMapping* Mapping,
 		}
 		QuestBundle_ApplyWireBindings(OutBundle, *Mapping, OutWarnings);
 	}
+	QuestBundle_NormalizeLegacyRewards(OutBundle);
 	ApplyQuestFlowConventions(OutBundle, OutWarnings);
 
 	FString ValidateError;
@@ -65,7 +72,7 @@ bool QuestImport_ReadAndValidate(const FQuestDataEndpoint& Endpoint,
 	TArray<FString>& OutWarnings,
 	FString& OutError)
 {
-	if (!ReadEndpointBundle(Endpoint, OutBundle, OutError)) { return false; }
+	if (!ReadEndpointBundle(Endpoint, OutBundle, OutError, Mapping ? Mapping->KeyColumn : NAME_None)) { return false; }
 	return QuestImport_ValidateBundle(Mapping, OutBundle, OutNodeRowsByKey, OutAllRowKeys, OutWarnings, OutError);
 }
 
@@ -94,17 +101,28 @@ FQuestAbsentPolicyResolver QuestImport_ResolvePolicies(const UQuestImportMapping
 	return Policies;
 }
 
-bool QuestImport_RunInPlace(UQuestlineGraph& Target, const FQuestImportRequest& Request, bool bApply, FQuestImportOutcome& Out)
+bool QuestImport_PrepareInPlace(UQuestlineGraph& Target, const FQuestImportRequest& Request,
+	FQuestPreparedImport& Prepared, FQuestImportOutcome& Out)
 {
-	FQuestDataBundle Bundle;
-	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
 	TSet<FString> AllRowKeys;
-	if (!QuestImport_ReadAndValidate(Request.Endpoint, Request.Mapping, Bundle, NodeRowsByKey, AllRowKeys, Out.Warnings, Out.Error))
+	if (!QuestImport_ReadAndValidate(Request.Endpoint, Request.Mapping, Prepared.Bundle, Prepared.NodeRowsByKey, AllRowKeys, Out.Warnings, Out.Error))
 	{
 		return false;
 	}
 
-	return QuestImport_RunInPlaceFromBundle(Target, Bundle, NodeRowsByKey, AllRowKeys, Request.Mapping, Request.Policies, Request.bDeleteOrphans, bApply, Out);
+	const FQuestAbsentPolicyResolver Policies = QuestImport_ResolvePolicies(Request.Mapping, Request.bResetAbsent);
+	const bool bPlanned = QuestImport_RunInPlaceFromBundle(Target, Prepared.Bundle, Prepared.NodeRowsByKey, AllRowKeys,
+		Request.Mapping, Policies, Request.bDeleteOrphans, false, Out);
+	Out.Plan.bResetAbsentRequested = Request.bResetAbsent;
+	return bPlanned;
+}
+
+bool QuestImport_RunInPlace(UQuestlineGraph& Target, const FQuestImportRequest& Request, bool bApply, FQuestImportOutcome& Out)
+{
+	FQuestPreparedImport Prepared;
+	if (!QuestImport_PrepareInPlace(Target, Request, Prepared, Out)) return false;
+	if (bApply) QuestImport_ApplyInPlace(Target, Prepared.Bundle, Prepared.NodeRowsByKey, Out);
+	return true;
 }
 
 bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
@@ -122,6 +140,18 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 	// the only way "what was reviewed is what executes" survives having two entry points.
 
 	PlanQuestInPlace(Target, Bundle, NodeRowsByKey, Out.Warnings, Out.Plan, Policies);
+	Out.Plan.ImportPolicies = Policies;
+	Out.Plan.bDeleteOrphansRequested = bDeleteOrphans;
+	Out.Plan.bDeleteOrphans = bDeleteOrphans || (Mapping && Mapping->bDeleteOrphanedNodes);
+	Out.Plan.ImportTargetFingerprint = FQuestlineGraphCompiler::ComputeSourceHash(&Target);
+	TMap<FString, FString> Files;
+	FJsonQuestDataFormat Format;
+	if (Format.WriteBundle(Bundle, Files)) Out.Plan.ImportBundleFingerprint = QuestDataFormatIO::FingerprintFiles(Files);
+	// The compiler hash covers the canvas. Source Data can also remove instanced properties from the graph asset.
+	FQuestDataBundle RootBundle;
+	CollectQuestEntityRow(&Target, QuestExport_KeyFor(Target), {}, RootBundle);
+	Files.Reset();
+	if (Format.WriteBundle(RootBundle, Files)) Out.Plan.ImportRootFingerprint = QuestDataFormatIO::FingerprintFiles(Files);
 	Out.bPlanned = true;
 
 	// A plan EXISTS now, so the warnings that produced it belong ON it. They are collected separately because a read can
@@ -131,25 +161,62 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 	Out.Plan.Warnings.Append(Out.Warnings);
 	Out.Warnings.Reset();
 
-	if (!bApply) { return true; }
+	if (bApply) QuestImport_ApplyInPlace(Target, Bundle, NodeRowsByKey, Out);
+	return true;
+}
 
+bool QuestImport_MatchesPreview(const FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current)
+{
+	if (Reviewed.ImportBundleFingerprint == 0 || Reviewed.ImportBundleFingerprint != Current.ImportBundleFingerprint
+		|| Reviewed.ImportTargetFingerprint != Current.ImportTargetFingerprint || Reviewed.bDeleteOrphans != Current.bDeleteOrphans
+		|| Reviewed.ImportRootFingerprint == 0 || Reviewed.ImportRootFingerprint != Current.ImportRootFingerprint)
+		return false;
+	// A class's defaults can change without an edit to the source or target. Compare the resolved preview too.
+	FQuestPlanRunItem ReviewedItem;
+	ReviewedItem.bPlanned = true;
+	ReviewedItem.Plan = Reviewed;
+	FQuestPlanRunItem CurrentItem;
+	CurrentItem.bPlanned = true;
+	CurrentItem.Plan = Current;
+	return BuildQuestPlanRunJson({MoveTemp(ReviewedItem)}, {}, {}) == BuildQuestPlanRunJson({MoveTemp(CurrentItem)}, {}, {});
+}
+
+void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& Bundle,
+	const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, FQuestImportOutcome& Out)
+{
 	FQuestApplyOptions Options;
-	if (Mapping) { Options.bDeleteOrphanedNodes = Mapping->bDeleteOrphanedNodes; }
-	if (bDeleteOrphans) { Options.bDeleteOrphanedNodes = true; }
+	Options.bDeleteOrphanedNodes = Out.Plan.bDeleteOrphans;
 
 	ApplyQuestPlan(Target, Out.Plan, Bundle, NodeRowsByKey, Out.ApplyResult, Options);
+	if (Out.ApplyResult.bRefused) Out.Plan.Refusals.Append(Out.ApplyResult.Skipped);
 
-	// An apply that changed the graph leaves the COMPILED model describing the graph as it was. Everything downstream
-	// reads that model - the runtime, the state subsystem, the tag registry - so the asset would be quietly
-	// inconsistent with itself until something else triggered a recompile. Skipped when nothing changed, because the
-	// compiled model is already correct and a needless compile costs a tag-tree rebuild.
-	if (Out.ApplyResult.ChangedAnything())
+	// Publication covers a connected group. A clean child does not prove its caller compiled.
+	if (!Out.ApplyResult.bRefused)
 	{
-		Out.ApplyResult.bCompileSucceeded =	ISimpleQuestEditorModule::Get().CompileQuestlineAndNeighborhood(&Target, Out.ApplyResult.GraphsCompiled);
+		auto& Editor = ISimpleQuestEditorModule::Get();
+		const auto NeedsCompile = [](UQuestlineGraph* Graph)
+		{
+			const uint32 Published = Graph->GetCompiledSourceHash();
+			return !Graph->LastCompileErrors.IsEmpty() || !Published
+				|| Published != FQuestlineGraphCompiler::ComputeSourceHash(Graph);
+		};
+		bool bCompile = Out.ApplyResult.ChangedAnything() || NeedsCompile(&Target);
+		if (!bCompile)
+		{
+			TArray<UQuestlineGraph*> Linked;
+			Editor.CollectLinkedNeighborhood(&Target, Linked);
+			bCompile = Linked.ContainsByPredicate(NeedsCompile);
+		}
+		if (bCompile)
+			Out.ApplyResult.bCompileSucceeded = Editor.CompileQuestlineAndNeighborhood(&Target, Out.ApplyResult.GraphsCompiled);
 	}
-	
+
 	Out.bApplied = !Out.ApplyResult.bRefused;
-	return true;
+	Out.Plan.Execution = Out.ApplyResult;
+	if (!Out.ApplyResult.bRefused)
+		for (const FString& Reason : Out.ApplyResult.Skipped) Out.Plan.Warnings.AddUnique(Reason);
+	if (!Out.ApplyResult.bCompileSucceeded)
+		Out.Plan.Warnings.AddUnique(TEXT("The graph has not compiled successfully. Resolve the compiler diagnostics before publishing."));
 }
 
 bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
@@ -236,11 +303,13 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	// instead of once PER compile pass. The batch's incremental AddNativeTagsForGraph keeps pass 2's RequestGameplayTag
 	// lookups valid against pass 1's registrations (that's exactly what the first-compile-identity double-compile needs),
 	// while the expensive tree rebuild + INI write defer to batch end. Same mechanism CompileAllQuestlineGraphs uses.
-	ISimpleQuestEditorModule::Get().BeginCompileBatch();
-	TUniquePtr<FQuestlineGraphCompiler> Compiler = ISimpleQuestEditorModule::Get().CreateCompiler();
-	Compiler->Compile(Graph);                          // pass 1: registers the identity + state tags
-	const bool bCompiled = Compiler->Compile(Graph);   // pass 2: identity now valid -> complete resolution records
-	ISimpleQuestEditorModule::Get().EndCompileBatch();
+	auto& EditorModule = ISimpleQuestEditorModule::Get();
+	EditorModule.BeginSaveCompileBatch();
+	ON_SCOPE_EXIT { EditorModule.EndCompileBatch(); };
+	TUniquePtr<FQuestlineGraphCompiler> Compiler = EditorModule.CreateCompiler();
+	Compiler->Compile(Graph);
+	const bool bCompiled = Compiler->Compile(Graph);
+	if (bCompiled) EditorModule.RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames());
 
 	UPackage* Package = Graph->GetPackage();
 	Package->MarkPackageDirty();
@@ -248,7 +317,12 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	const FString FileName = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
 	FSavePackageArgs SaveArgs;
 	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-	UPackage::SavePackage(Package, Graph, *FileName, SaveArgs);
+	SaveArgs.SaveFlags = SAVE_NoError;
+	if (!UPackage::SavePackage(Package, Graph, *FileName, SaveArgs))
+	{
+		OutError = FString::Printf(TEXT("'%s' was imported into the editor but could not be saved to its package."), *AssetName);
+		return false;
+	}
 
 	// A failed compile is a WARNING rather than a refusal: the asset exists and is saved by this point, so failing the
 	// call would report "nothing created" about something that was. The caller decides how loudly to say it.

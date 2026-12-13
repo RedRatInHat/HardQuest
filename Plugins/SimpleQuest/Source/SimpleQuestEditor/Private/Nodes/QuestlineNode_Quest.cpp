@@ -40,12 +40,13 @@ void UQuestlineNode_Quest::PostPlacedNewNode()
 void UQuestlineNode_Quest::PostDuplicate(bool bDuplicateForPIE)
 {
 	Super::PostDuplicate(bDuplicateForPIE);
+	if (bDuplicateForPIE) return;
 
 	// DUPLICATION ALREADY BROUGHT THE INNER GRAPH. InnerGraph is a UPROPERTY outered to this node, so the copy that the
 	// Content Browser makes carries it and everything inside it across intact. Creating a fresh one here would discard
 	// that copy and hand the duplicate an empty container - which is what a designer sees as "I duplicated the asset and
 	// all my quests are gone".
-	AdoptCopiedInnerGraph(/*bClearImportKeys*/ false);
+	AdoptCopiedInnerGraph(/*bFromClipboard*/ false);
 }
 
 void UQuestlineNode_Quest::PostPasteNode()
@@ -54,10 +55,10 @@ void UQuestlineNode_Quest::PostPasteNode()
 
 	// Paste serialized the source's inner graph along with its descendants - labels, topology and pin connections all
 	// carried through. Same adoption as duplication, except the import provenance is dropped: see AdoptCopiedInnerGraph.
-	AdoptCopiedInnerGraph(/*bClearImportKeys*/ true);
+	AdoptCopiedInnerGraph(/*bFromClipboard*/ true);
 }
 
-void UQuestlineNode_Quest::AdoptCopiedInnerGraph(bool bClearImportKeys)
+void UQuestlineNode_Quest::AdoptCopiedInnerGraph(bool bFromClipboard)
 {
 	if (!InnerGraph)
 	{
@@ -74,10 +75,7 @@ void UQuestlineNode_Quest::AdoptCopiedInnerGraph(bool bClearImportKeys)
 		InnerGraph->Schema = UQuestlineGraphSchema::StaticClass();
 	}
 
-	// Identity is reissued unconditionally, including on the duplication path where the engine also calls PostDuplicate
-	// on each copied inner node itself. Reissuing a GUID nothing has referenced yet is free, and depending on the engine
-	// to walk into a nested subobject is a bet this does not need to take.
-	RegenerateInnerGraphIdentitiesRecursive(InnerGraph, bClearImportKeys);
+	if (bFromClipboard) RegeneratePastedInnerGraphIdentities(InnerGraph);
 
 	SubscribeToInnerGraphChanges();
 	RebuildOutcomePinsFromInnerGraph();
@@ -85,7 +83,7 @@ void UQuestlineNode_Quest::AdoptCopiedInnerGraph(bool bClearImportKeys)
 	UE_LOG(LogSimpleQuest, Verbose, TEXT("Quest node '%s' adopted a copied inner graph: %d node(s), import keys %s."),
 		   *GetName(),
 		   InnerGraph->Nodes.Num(),
-		   bClearImportKeys ? TEXT("cleared") : TEXT("kept"));
+		   bFromClipboard ? TEXT("cleared") : TEXT("kept"));
 }
 
 void UQuestlineNode_Quest::PostLoad()
@@ -94,7 +92,7 @@ void UQuestlineNode_Quest::PostLoad()
 	SubscribeToInnerGraphChanges();
 }
 
-void UQuestlineNode_Quest::RegenerateInnerGraphIdentitiesRecursive(UEdGraph* Graph, bool bClearImportKeys)
+void UQuestlineNode_Quest::RegeneratePastedInnerGraphIdentities(UEdGraph* Graph)
 {
 	if (!Graph) return;
 
@@ -105,13 +103,9 @@ void UQuestlineNode_Quest::RegenerateInnerGraphIdentitiesRecursive(UEdGraph* Gra
 		Node->Modify();
 		Node->CreateNewGuid(); // UEdGraphNode::NodeGuid - separate from our compiler-level QuestGuid below.
 
-		// QuestGuid lives on UQuestlineNodeBase, and the base class reissues it for EVERY node kind on paste and on
-		// duplicate. Narrowing this walk to content nodes would leave a group or utility node inside a copied container
-		// carrying its source's identity, which is the one thing this walk exists to prevent.
 		if (UQuestlineNodeBase* QuestlineNode = Cast<UQuestlineNodeBase>(Node))
 		{
-			if (bClearImportKeys) QuestlineNode->AssignPastedIdentity();
-			else QuestlineNode->QuestGuid = FGuid::NewGuid();
+			QuestlineNode->AssignPastedIdentity();
 		}
 
 		// Recurse into nested Quest's inner graph + re-wire subscription and outcome pins.
@@ -124,10 +118,7 @@ void UQuestlineNode_Quest::RegenerateInnerGraphIdentitiesRecursive(UEdGraph* Gra
 				{
 					NestedInner->Schema = UQuestlineGraphSchema::StaticClass();
 				}
-				RegenerateInnerGraphIdentitiesRecursive(NestedInner, bClearImportKeys);
-
-				// These are private on UQuestlineNode_Quest but accessible here because
-				// RegenerateInnerGraphIdentitiesRecursive is a static member of the same class.
+				RegeneratePastedInnerGraphIdentities(NestedInner);
 				QuestNode->SubscribeToInnerGraphChanges();
 				QuestNode->RebuildOutcomePinsFromInnerGraph();
 			}

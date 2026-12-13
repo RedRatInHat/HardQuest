@@ -74,6 +74,7 @@ public:
 	virtual void PostPasteNode() override;
 	void AssignPastedIdentity();
 	FGuid TakePrePasteQuestGuid();
+	FGuid FinalizeAssetDuplicateIdentity();
 	
 	/**
 	 * Auto-wire a newly-placed node to the pin the user dragged from. Walks candidate pins on this node in priority order matching
@@ -118,6 +119,8 @@ protected:
 	virtual bool MatchPinForReconstruction(const UEdGraphPin& Old, const UEdGraphPin& New) const;
 	// The engine invokes PostPasteNode before the editor gets the complete imported selection.
 	FGuid PrePasteQuestGuid;
+	TOptional<FGuid> PreDuplicateQuestGuid;
+	bool bAssetDuplicateIdentityFinalized = false;
 	/**
 	 * Syncs this node's pins of a category to match DesiredPinNames. See FSimpleQuestEditorUtilities::SyncPinsByCategory for
 	 * full contract — pins are added/orphaned/removed to converge on the desired set, and the final pin order within the

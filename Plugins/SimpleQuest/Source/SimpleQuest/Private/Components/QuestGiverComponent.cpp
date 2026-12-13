@@ -4,6 +4,7 @@
 
 #include "Components/QuestGiverComponent.h"
 
+#include "Engine/GameInstance.h"
 #include "SimpleQuestLog.h"
 #include "Events/QuestActivatedEvent.h"
 #include "Events/QuestDeactivatedEvent.h"
@@ -16,6 +17,8 @@
 #include "Events/QuestStartedEvent.h"
 #include "GameplayTagsManager.h"
 #include "Quests/Types/QuestObjectiveActivationParams.h"
+#include "Serialization/Archive.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "Subsystems/SignalSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
 #include "UObject/AssetRegistryTagsContext.h"
@@ -28,6 +31,50 @@ UQuestGiverComponent::UQuestGiverComponent()
 	PrimaryComponentTick.bCanEverTick = false;
 	bWantsInitializeComponent = true;
 }
+
+void UQuestGiverComponent::Serialize(FArchive& Ar)
+{
+	Super::Serialize(Ar);
+	if (!Ar.IsPersistent() || !Ar.IsLoading()) return;
+
+	// Before an order was stored, the only sequence available is the one the archive returned.
+	if (SerializedOfferOrder.IsEmpty()) SerializedOfferOrder = QuestTagsToGive.GetGameplayTagArray();
+	RebuildOfferIndex();
+}
+
+void UQuestGiverComponent::RebuildOfferIndex()
+{
+	QuestTagsToGive.Reset();
+	for (const FGameplayTag Tag : SerializedOfferOrder) QuestTagsToGive.AddTag(Tag);
+}
+
+void UQuestGiverComponent::SetQuestTagsToGive(FGameplayTagContainer InTags)
+{
+	FGameplayTagContainer Removed = QuestTagsToGive;
+	Removed.RemoveTags(InTags);
+	RemoveTagsFromGive(Removed);
+	AddTagsToGive(InTags);
+	// A synchronous availability listener may have changed membership while this assignment ran.
+	if (QuestTagsToGive != InTags) return;
+	SerializedOfferOrder = InTags.GetGameplayTagArray();
+	RebuildOfferIndex();
+}
+
+#if WITH_EDITOR
+void UQuestGiverComponent::CommitOfferIndexEdit()
+{
+	SerializedOfferOrder = QuestTagsToGive.GetGameplayTagArray();
+}
+
+void UQuestGiverComponent::PostEditChangeProperty(FPropertyChangedEvent& Change)
+{
+	if (Change.GetMemberPropertyName() == GET_MEMBER_NAME_CHECKED(UQuestGiverComponent, SerializedOfferOrder))
+	{
+		RebuildOfferIndex();
+	}
+	Super::PostEditChangeProperty(Change);
+}
+#endif
 
 void UQuestGiverComponent::PerformDeferredRegistration()
 {
@@ -284,6 +331,12 @@ void UQuestGiverComponent::OnQuestGiveBlockedEventReceived(FGameplayTag Channel,
 
 void UQuestGiverComponent::GiveQuest(const FGameplayTag& QuestTag, const FQuestObjectiveActivationParams& Context)
 {
+	SubmitGiveRequest(FQuestGivenEvent(QuestTag, Context));
+}
+
+void UQuestGiverComponent::SubmitGiveRequest(FQuestGivenEvent Event)
+{
+	const FGameplayTag QuestTag = Event.GetQuestTag();
 	if (!FQuestTagComposer::IsTagRegisteredInRuntime(QuestTag))
 	{
 		UE_LOG(LogSimpleQuestSubscription, Warning,
@@ -308,7 +361,7 @@ void UQuestGiverComponent::GiveQuest(const FGameplayTag& QuestTag, const FQuestO
 
 	// Default the Instigator to this giver's owner if the caller didn't set one. Objectives commonly
 	// need a "who activated me" reference; cheap default saves designers from remembering to set it.
-	FQuestObjectiveActivationParams OutgoingContext = Context;
+	FQuestObjectiveActivationParams& OutgoingContext = Event.Params;
 	if (!OutgoingContext.Instigator.IsValid())
 	{
 		OutgoingContext.Instigator = GetOwner();
@@ -318,7 +371,7 @@ void UQuestGiverComponent::GiveQuest(const FGameplayTag& QuestTag, const FQuestO
 		OutgoingContext.OriginChain.Add(OutgoingContext.OriginTag);
 	}
 
-	SignalSubsystem->PublishMessage(Tag_Channel_QuestGiven, FQuestGivenEvent(QuestTag, OutgoingContext));
+	SignalSubsystem->PublishMessage(Tag_Channel_QuestGiven, Event);
 }
 
 void UQuestGiverComponent::GiveAllQuests(const FQuestObjectiveActivationParams& Context)
@@ -330,15 +383,10 @@ void UQuestGiverComponent::GiveAllQuests(const FQuestObjectiveActivationParams& 
 		return;
 	}
 
-	// Iterate QuestTagsToGive in authored order; give those that are currently enabled. Authoring
-	// order gives designers control over the order of give calls (alphabetical / numeric /
-	// by-importance - whatever they author).
-	for (const FGameplayTag& QuestTag : QuestTagsToGive)
+	const UGameInstance* Game = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+	if (auto* Manager = Game ? Game->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
 	{
-		if (EnabledQuestTags.HasTag(QuestTag))
-		{
-			GiveQuest(QuestTag, Context);
-		}
+		Manager->GiveEnabledQuests(*this, Context);
 	}
 }
 
@@ -348,6 +396,7 @@ void UQuestGiverComponent::AddTagsToGive(const FGameplayTagContainer& Tags)
 	{
 		if (!Tag.IsValid() || QuestTagsToGive.HasTagExact(Tag)) continue;
 		QuestTagsToGive.AddTag(Tag);
+		SerializedOfferOrder.Add(Tag);
 
 		if (bRegistered)
 		{
@@ -370,29 +419,23 @@ void UQuestGiverComponent::AddTagsToGive(const FGameplayTagContainer& Tags)
 
 void UQuestGiverComponent::RemoveTagsFromGive(const FGameplayTagContainer& Tags)
 {
-	for (const FGameplayTag& Tag : Tags)
+	// Detach the entire old offering before notifying listeners. A listener may immediately
+	// offer the same tags again, in which case the new registrations belong to that offer.
+	const FGameplayTagContainer PriorActivated = ActivatedQuestTags;
+	const FGameplayTagContainer PriorEnabled = EnabledQuestTags;
+	const TArray<FGameplayTag> Requested = Tags.GetGameplayTagArray();
+	for (const FGameplayTag Tag : Requested)
 	{
-		if (!QuestTagsToGive.HasTagExact(Tag)) continue;
-		QuestTagsToGive.RemoveTag(Tag);
-
-		if (bRegistered)
-		{
-			// If the giver is currently offering this quest, fire the availability change (NewlyUnavailable /
-			// NewlyDeactivated) so UI tears down - un-listing mid-availability must balance the pair.
-			// HandleQuestLeftGiverSurface does the state removal + broadcast.
-			if (ActivatedQuestTags.HasTagExact(Tag) || EnabledQuestTags.HasTagExact(Tag))
-			{
-				HandleQuestLeftGiverSurface(Tag);
-			}
-
-			UnsubscribeHandlesForTag(SubscriptionHandlesByTag, Tag);
-
-			if (UQuestStateSubsystem* StateSubsystem = ResolveQuestStateSubsystem())
-			{
-				StateSubsystem->UnregisterGiverSource(this, Tag);
-			}
-		}
+		if (!SerializedOfferOrder.Remove(Tag) || !bRegistered) continue;
+		ActivatedQuestTags.RemoveTag(Tag);
+		EnabledQuestTags.RemoveTag(Tag);
+		UnsubscribePendingGiveBlocked(Tag);
+		UnsubscribeHandlesForTag(SubscriptionHandlesByTag, Tag);
+		if (auto* StateSubsystem = ResolveQuestStateSubsystem()) StateSubsystem->UnregisterGiverSource(this, Tag);
 	}
+	RebuildOfferIndex();
+	if (ActivatedQuestTags != PriorActivated || EnabledQuestTags != PriorEnabled)
+		BroadcastAvailabilityChange(PriorActivated, PriorEnabled, EGiveAvailabilityChangeReason::Deactivated);
 }
 
 void UQuestGiverComponent::BroadcastAvailabilityChange(const FGameplayTagContainer& PriorActivated, const FGameplayTagContainer& PriorEnabled, EGiveAvailabilityChangeReason Reason)
@@ -480,7 +523,8 @@ int32 UQuestGiverComponent::RemoveTags(const TArray<FGameplayTag>& TagsToRemove)
 		if (QuestTagsToGive.HasTagExact(Tag))
 		{
 			if (Count == 0) Modify();
-			QuestTagsToGive.RemoveTag(Tag);
+			SerializedOfferOrder.Remove(Tag);
+			RebuildOfferIndex();
 			++Count;
 		}
 	}

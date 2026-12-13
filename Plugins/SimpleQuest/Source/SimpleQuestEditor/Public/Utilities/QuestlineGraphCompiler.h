@@ -161,6 +161,8 @@ protected:
 	TUniquePtr<FQuestlineGraphTraversalPolicy> TraversalPolicy;
 	
 	virtual void RegisterCompiledTags(UQuestlineGraph* InGraph);
+
+	void ResolvePrerequisiteTags(const UQuestlineGraph& Graph);
 	
 private:
 	/**
@@ -206,6 +208,7 @@ private:
 	{
 		FName Identity;
 		FGameplayTag Outcome;
+		FName PlacementTagName;
 		bool operator==(const FNamedGraphResolution&) const = default;
 	};
 
@@ -217,6 +220,7 @@ private:
 	};
 
 	TMap<FName, FGraphExitRoutes> GraphExitRoutes;
+	TMap<FString, TArray<FName>> EntryDeactivationsByScope;
 	TMap<UQuest*, FName> LinkedAssetIdentities;
 	TMap<FName, FSoftObjectPath> CompileIdentityOwners;
 	bool ValidateIdentityOwner(const UQuestlineGraph& Source, const FString& Prefix, const UEdGraphNode* Placement = nullptr);
@@ -351,12 +355,8 @@ private:
 	 */
 	TMap<FName, TArray<FName>> CompiledAliasFNamesByContextualTag;
 	
-	/**
-	 * Maps utility editor nodes to their compile-time FName keys. Keyed by editor node pointer; values are GUID-derived FNames
-	 * (Util_<NodeGuid>) used as AllCompiledNodes lookup keys. Not gameplay tags - utility nodes are internal routing only,
-	 * not tracked quest states.
-	 */
-	TMap<UEdGraphNode*, FName> UtilityNodeKeyMap;
+	static FName MakeUtilityKey(const UEdGraphNode& Node, const FString& TagPrefix, EFindName FindType = FNAME_Add);
+	FName FindCompiledUtilityKey(const UEdGraphNode& Node, const FString& TagPrefix) const;
 	
 	/** Renames detected during the most recent Compile(), keyed as FName (old → new). */
 	TMap<FName, FName> DetectedTagRenames;
@@ -486,6 +486,9 @@ private:
 	UQuestlineGraph* PendingGraph = nullptr;
 
 	bool PublishCompiledGraph(UQuestlineGraph& Asset, UQuestlineGraph& Pending);
+	static FSoftObjectPath FindLegacyPlacementSource(const UQuestlineGraph& Parent,
+		const FSoftObjectPath& ParentPath, const UQuestNodeBase& Placement,
+		TFunctionRef<const UQuestlineGraph*(const UQuestlineGraph*)> ReadSavedGraph);
 
 	/**
 	 * Accumulates linked-placement GUIDs as compilation recurses through LinkedQuestline nodes. Combined with each content

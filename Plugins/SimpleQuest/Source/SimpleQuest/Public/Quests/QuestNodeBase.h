@@ -11,6 +11,7 @@
 #include "Types/QuestObjectiveRuntimeContext.h"
 #include "Types/OriginatingEventID.h"
 #include "Types/QuestGraphResolution.h"
+#include "Types/QuestRunToken.h"
 #include "QuestNodeBase.generated.h"
 
 
@@ -23,7 +24,7 @@ class UQuestDisplayData;
 
 
 /**
- * A single source-filtered entry destination. DestTag is the tag of a step or sub-node to activate when the parent quest
+ * A single source-filtered entry destination. DestTag is the step or sub-node to activate or deactivate when the parent quest
  * enters via a matching outcome from a matching source. SourceFilter is the compiled ContextualTag (as FName) of the specific
  * source node required to fire this entry; a mismatch skips the entry. No "any source" sentinel, every compiled entry
  * must carry a concrete SourceFilter.
@@ -38,6 +39,9 @@ struct FQuestEntryDestination
 
     UPROPERTY(VisibleDefaultsOnly)
     FName SourceFilter;
+
+    UPROPERTY(VisibleDefaultsOnly)
+    bool bDeactivate = false;
 };
 
 /**
@@ -337,9 +341,8 @@ protected:
      * For a LinkedQuestline placement wrapper (bIsLinkedQuestlinePlacement == true), the identity tag of the inner
      * questline asset this wrapper instantiates - SimpleQuest.Questline.<InnerQuestlineID>, with no node-label leaf.
      * Empty for inline placements and for a wrapper whose linked asset failed to resolve. This is the runtime bridge
-     * from a placement's ContextualTag to the inner asset's own identity: the inner asset is never loaded at runtime
-     * (its nodes are inlined here), so its identity-keyed data - e.g. questline-level rewards in
-     * LiveQuestlineRewardsByIdentity - is otherwise unreachable from the placement. Matches the identity the compiler
+     * from a placement's ContextualTag to the inner asset's own identity. The registered root uses this key to look up
+     * the embedded questline's reward data. Matches the identity the compiler
      * harvests the inner questline's rewards under.
      */
     UPROPERTY(VisibleDefaultsOnly, BlueprintReadOnly)
@@ -384,6 +387,25 @@ protected:
      */
     UPROPERTY(Transient)
     FQuestObjectiveRuntimeContext PendingActivationContext;
+
+    /** Arrivals retained by containers and forwarding gates while their shared prerequisite is pending. */
+    UPROPERTY(Transient)
+    TArray<FQuestObjectiveRuntimeContext> PendingActivations;
+    virtual bool QueuesActivations() const { return false; }
+    TArray<FQuestObjectiveRuntimeContext> DrainPendingActivations();
+    void ForwardPendingActivations();
+
+    /** Snapshot for a synchronous activation. Nested signal delivery can replace the pending request. */
+    const FQuestObjectiveRuntimeContext* ExecutingActivation = nullptr;
+    FQuestRunToken ExecutingRun;
+
+    // Both containers and steps can own an offer. A step additionally advances this
+    // generation when its objective starts or ends without replacing the root.
+    uint64 ActivationSerial = 0;
+    bool IsActivationCurrent() const;
+    void ExecuteActivation(FGameplayTag InContextualTag);
+    EPrereqTriState EvaluateActivationPrerequisites() const;
+
 
     /**
      * Routing table keyed by completion path identity. For static K2 placements PathIdentity equals the outcome
@@ -537,20 +559,12 @@ private:
 
     /** Per-leaf-channel subscription handles; cleared when prerequisites are satisfied */
     TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles> PrereqSubscriptionHandles;
+    uint64 PrerequisiteWaitSerial = 0;
 
-    /**
-     * Cascade event ID associated with the most recent wake-up of this node - either a cascade arrival
-     * (stamped via PendingActivationContext.IncomingParams.OriginatingEventID) or a prereq-subscription wake-up
-     * (from the triggering FQuestResolutionRecordedEvent / FQuestEntryRecordedEvent payload).
-     * Read by subclasses with per-event-ID deduplication logic (UPrereqGateNode); invalid when the wake-up was
-     * not cascade-driven (raw Fact event with no OriginatingEventID plumbed).
-     */
-    FOriginatingEventID LastIncomingEventID;
-
-    void OnPrereqFactAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event);
-    void OnPrereqFactRemoved(FGameplayTag Channel, const FWorldStateFactRemovedEvent& Event);
-    void OnPrereqResolutionRecorded(FGameplayTag Channel, const FQuestResolutionRecordedEvent& Event);
-    void OnPrereqEntryRecorded(FGameplayTag Channel, const FQuestEntryRecordedEvent& Event);
+    void OnPrereqFactAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event, uint64 WaitSerial);
+    void OnPrereqFactRemoved(FGameplayTag Channel, const FWorldStateFactRemovedEvent& Event, uint64 WaitSerial);
+    void OnPrereqResolutionRecorded(FGameplayTag Channel, const FQuestResolutionRecordedEvent& Event, uint64 WaitSerial);
+    void OnPrereqEntryRecorded(FGameplayTag Channel, const FQuestEntryRecordedEvent& Event, uint64 WaitSerial);
     void TryActivateDeferred();
 
     /**
@@ -623,7 +637,6 @@ public:
     FORCEINLINE const FText& GetDisplayName() const { return DisplayName; }
     FORCEINLINE const FText& GetDescription() const { return Description; }
     FORCEINLINE UQuestDisplayData* GetDisplayData() const { return DisplayData; }
-    FORCEINLINE const FOriginatingEventID& GetLastIncomingEventID() const { return LastIncomingEventID; }
     FORCEINLINE const TMap<FName, FQuestNodeTagList>& GetNextNodesToDeactivateByPath() const { return NextNodesToDeactivateByPath; }
     FORCEINLINE const TSet<FName>& GetNextNodesToDeactivateOnAnyOutcome() const { return NextNodesToDeactivateOnAnyOutcome; }
 };

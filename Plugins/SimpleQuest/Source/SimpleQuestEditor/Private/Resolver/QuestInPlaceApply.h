@@ -20,7 +20,7 @@ struct FQuestDataRow;
  * OutSkipped rather than counted, so the caller never reports work it did not do.
  */
 int32 ApplyQuestChangesToObject(UObject* Owner, const FString& OwnerKey, const TArray<FQuestPropertyChange>& Changes,
-								TArray<FString>& OutSkipped);
+								TArray<FString>& OutSkipped, const UQuestlineGraph* CompiledSource = nullptr);
 
 /**
  * Execute the whole plan against Target. THE CALLER OWNS THE TRANSACTION - this deliberately opens none, so a caller

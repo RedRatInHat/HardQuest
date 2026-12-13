@@ -23,6 +23,7 @@ class SIMPLEQUEST_API UQuestStep : public UQuestNodeBase
 	GENERATED_BODY()
 
 	friend class FQuestlineGraphCompiler; 
+	friend class UQuestManagerSubsystem;
 
 public:
 	DECLARE_DYNAMIC_DELEGATE_TwoParams(FOnNodeProgress, UQuestStep*, Step, FQuestObjectiveTriggerContext, ProgressData);
@@ -65,7 +66,7 @@ public:
 	 * restored WorldState marks Live. IncomingParams is the caller's saved runtime input (FQuestEntryArrival::
 	 * ActivationParamsSnapshot); the Step's authored config re-derives here from its own UPROPERTYs.
 	 */
-	void RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag);
+	bool RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag);
 
 protected:
 	virtual void ActivateInternal(FGameplayTag InContextualTag) override;
@@ -165,6 +166,8 @@ private:
 	 * defensively if a new activation arrives while an old objective is still held.
 	 */
 	void ReleaseLiveObjective();
+	void UnbindObjective(UQuestObjective& Objective);
+	void InterruptLiveObjective();
 
 	/**
 	 * Queues ReleaseLiveObjective for the next tick, so the completing frame's execution chain - the Blueprint work

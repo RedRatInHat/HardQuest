@@ -10,6 +10,7 @@
 #include "Quests/Types/QuestObjectiveTriggerContext.h"
 #include "Subsystems/SignalSubsystem.h"
 #include "Subsystems/QuestStateSubsystem.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "Subsystems/WorldStateSubsystem.h"
 #include "Utilities/QuestTagComposer.h"
 
@@ -220,6 +221,9 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
         ? GetWorld()->GetGameInstance()->GetSubsystem<UQuestStateSubsystem>()
         : nullptr;
 
+    auto* Manager = GetWorld() && GetWorld()->GetGameInstance()
+        ? GetWorld()->GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+    const FQuestStateChange Updating(Manager);
     const FGameplayTagContainer Registered = GetRegisteredStepTagsToTrigger();
     UE_LOG(LogSimpleQuestSubscription, Verbose, TEXT("UQuestTriggerComponent::SendTriggerEvent : '%s' fired by '%s' against %d watched step(s); CustomData %s"),
         TriggeredActor ? *TriggeredActor->GetName() : TEXT("(none)"),
@@ -235,11 +239,12 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
     struct FStepDispatch
     {
         TArray<FGameplayTag> Channels;
-        bool bIsLive = false;
         TArray<FQuestActivationBlocker> StructuralBlockers;
     };
     TArray<FStepDispatch> Dispatches;
     Dispatches.Reserve(Registered.Num());
+    const uint64 Session = Manager ? Manager->GetSessionGeneration() : 0;
+    TArray<FGameplayTag> LiveChannels;
 
     for (const FGameplayTag& StepTag : Registered)
     {
@@ -251,10 +256,10 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
         if (StateSubsystem) Blockers = StateSubsystem->QueryQuestActivationBlockers(StepTag);
 
         FStepDispatch Dispatch;
-        for (const FQuestActivationBlocker& Blocker : Blockers)
+        const bool bIsLive = Blockers.ContainsByPredicate([](const FQuestActivationBlocker& Blocker)
         {
-            if (Blocker.Reason == EQuestActivationBlocker::AlreadyLive) { Dispatch.bIsLive = true; break; }
-        }
+            return Blocker.Reason == EQuestActivationBlocker::AlreadyLive;
+        });
 
         // Resolve watched-tag perspective to canonical + all aliases. The designer's authored StepTagsToTrigger may
         // hold any perspective form (canonical on standalone content; alias on LinkedQuestline content); the
@@ -267,6 +272,7 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
             for (const FGameplayTag& Canonical : StateSubsystem->ResolveCanonicalTags(StepTag))
             {
                 Dispatch.Channels.AddUnique(Canonical);
+                if (bIsLive && Manager) continue;
                 for (const FGameplayTag& Alias : StateSubsystem->GetAssetScopedAliasTagsForCanonical(Canonical))
                 {
                     Dispatch.Channels.AddUnique(Alias);
@@ -275,32 +281,30 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
         }
         if (Dispatch.Channels.IsEmpty()) Dispatch.Channels.Add(StepTag);
 
-        // Filter to structural blockers - the user-actionable subset. Other reasons (NotPendingGiver, UnknownQuest)
-        // mean the step isn't yet activated; trigger fires against those aren't surfaced.
-        if (!Dispatch.bIsLive)
+        if (bIsLive)
         {
-            Dispatch.StructuralBlockers = Blockers.FilterByPredicate([](const FQuestActivationBlocker& B)
-            {
-                return B.Reason == EQuestActivationBlocker::Blocked || B.Reason == EQuestActivationBlocker::PrereqUnmet;
-            });
-        }
-        Dispatches.Add(MoveTemp(Dispatch));
-    }
-
-    for (FStepDispatch& Dispatch : Dispatches)
-    {
-        if (Dispatch.bIsLive)
-        {
-            SignalSubsystem->PublishMessageOnChannels(MoveTemp(Dispatch.Channels), FQuestTriggerFiredEvent(TriggeredActor, Instigator, Context.CustomData, this, Context.CustomTag));
+            for (auto Channel : Dispatch.Channels) LiveChannels.AddUnique(Channel);
             continue;
         }
-        if (!Dispatch.StructuralBlockers.IsEmpty())
+        Dispatch.StructuralBlockers = Blockers.FilterByPredicate([](const FQuestActivationBlocker& B)
         {
-            // Canonical identity for the event payload - first channel in the set after resolve, matches
-            // FQuestPublish::OnAllNodeTags semantics where Event.QuestTag is set to the canonical ContextualTag.
-            const FGameplayTag IdentityTag = Dispatch.Channels[0];
-            SignalSubsystem->PublishMessageOnChannels(MoveTemp(Dispatch.Channels), FQuestProgressRefusedEvent(IdentityTag, Dispatch.StructuralBlockers, EchoContext));
-        }
+            return B.Reason == EQuestActivationBlocker::Blocked || B.Reason == EQuestActivationBlocker::PrereqUnmet;
+        });
+        if (!Dispatch.StructuralBlockers.IsEmpty()) Dispatches.Add(MoveTemp(Dispatch));
+    }
+
+    if (!LiveChannels.IsEmpty())
+    {
+        const FQuestTriggerFiredEvent Event(TriggeredActor, Instigator, Context.CustomData, this, Context.CustomTag);
+        if (Manager) Manager->PublishTriggerToLiveSteps(MoveTemp(LiveChannels), FInstancedStruct::Make<FQuestTriggerFiredEvent>(Event));
+        else SignalSubsystem->PublishMessageOnChannels(MoveTemp(LiveChannels), Event);
+    }
+    for (FStepDispatch& Dispatch : Dispatches)
+    {
+        if (Manager && Session != Manager->GetSessionGeneration()) return;
+        const FGameplayTag IdentityTag = Dispatch.Channels[0];
+        SignalSubsystem->PublishMessageOnChannels(MoveTemp(Dispatch.Channels),
+            FQuestProgressRefusedEvent(IdentityTag, Dispatch.StructuralBlockers, EchoContext));
     }
 }
 
@@ -324,25 +328,16 @@ void UQuestTriggerComponent::AddTagsToTrigger(const FGameplayTagContainer& Tags)
 
 void UQuestTriggerComponent::RemoveTagsFromTrigger(const FGameplayTagContainer& Tags)
 {
-    for (const FGameplayTag& Tag : Tags)
+    const TArray<FGameplayTag> RemovedTags = Tags.GetGameplayTagArray();
+    for (const FGameplayTag& Tag : RemovedTags)
     {
         if (!StepTagsToTrigger.HasTagExact(Tag)) continue;
         StepTagsToTrigger.RemoveTag(Tag);
 
         if (bRegistered)
         {
-            // If this trigger is currently active for the step (OnTriggerActivated fired and the step-end tracking is
-            // live), fire the closing half of the pair so adopters bound to OnQuestTriggerDeactivated tear down -
-            // un-watching mid-activation must not strand the trigger visually "on". Manual reason = step lifecycle
-            // untouched, trigger audience only; local broadcast, so other components watching the step are unaffected.
-            if (ActiveStepEndHandles.Contains(Tag) && OnQuestTriggerDeactivated.IsBound())
-            {
-                OnQuestTriggerDeactivated.Broadcast(Tag, Tag,
-                    FQuestTriggerDeactivatedEvent(Tag, EQuestTriggerEndReason::Manual, FGameplayTag(), FQuestObjectiveTriggerContext()));
-            }
-
-            // Releases the five trigger subscriptions recorded against this Step. There is no observer source or
-            // lifecycle bookkeeping to clear anymore - a Trigger holds neither.
+            // Finish detaching before a listener can register a new watch for the same step.
+            const bool bWasActive = ActiveStepEndHandles.Contains(Tag);
             UnsubscribeHandlesForTag(SubscriptionHandlesByTag, Tag);
 
             if (UGameInstance* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr)
@@ -352,7 +347,12 @@ void UQuestTriggerComponent::RemoveTagsFromTrigger(const FGameplayTagContainer& 
                     StateSubsystem->UnregisterTriggerSource(this, Tag);
                 }
             }
-            OnTriggerStepEnded(Tag);  // clears the live step-end state (keyed by canonical; correct for the common case)
+            OnTriggerStepEnded(Tag);
+            if (bWasActive)
+            {
+                OnQuestTriggerDeactivated.Broadcast(Tag, Tag,
+                    FQuestTriggerDeactivatedEvent(Tag, EQuestTriggerEndReason::Manual, FGameplayTag(), FQuestObjectiveTriggerContext()));
+            }
         }
     }
 }

@@ -1,8 +1,22 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "Events/QuestEndedEvent.h"
+#include "Events/QuestTriggerDeactivatedEvent.h"
+#include "Components/QuestGiverComponent.h"
+#include "Events/QuestBlockedEvent.h"
+#include "Events/QuestProgressEvent.h"
+#include "Events/QuestResolutionRecordedEvent.h"
+#include "Events/QuestStartedEvent.h"
+#include "GameplayTagContainer.h"
+#include "Objectives/CountingQuestObjective.h"
 #include "Nodes/QuestlineNode_Step.h"
 #include "QuestEditingTestNode.generated.h"
+
+struct FWorldStateFactAddedEvent;
+struct FWorldStateFactRemovedEvent;
+struct FQuestGivenEvent;
+struct FQuestUnblockedEvent;
 
 /** Extension node with no editor/menu registration. Its identity must stay unique across a cut. */
 UCLASS(Transient, NotBlueprintable, Hidden, HideDropdown)
@@ -11,4 +25,155 @@ class UQuestEditingTestNode : public UQuestlineNode_Step
 	GENERATED_BODY()
 public:
 	virtual bool CanDuplicateNode() const override { return false; }
+};
+
+UCLASS(Transient)
+class UQuestEditingProgressObserver : public UObject
+{
+	GENERATED_BODY()
+public:
+	int32 Reports = 0;
+	FQuestEventPayload Progress;
+	TFunction<void()> OnProgress;
+
+	void Observe(FGameplayTag, const FQuestProgressEvent& Event)
+	{
+		++Reports;
+		Progress = Event.Payload;
+		if (OnProgress) OnProgress();
+	}
+};
+
+UCLASS(Transient)
+class UQuestEditingStartObserver : public UObject
+{
+	GENERATED_BODY()
+public:
+	TFunction<void()> FirstStart;
+	TFunction<void()> OnAvailability;
+	UFUNCTION()
+	void OnOffersChanged(FGiveAvailabilityChange Change)
+	{
+		auto Action = MoveTemp(OnAvailability);
+		if (Action) Action();
+	}
+	int32 Starts = 0;
+	TArray<FGameplayTag> AddedFacts;
+	TArray<FGameplayTag> RemovedFacts;
+	TArray<TPair<FGameplayTag, TWeakObjectPtr<AActor>>> QuestGives;
+	TFunction<void(const FQuestGivenEvent&)> OnGiveRequest;
+
+	UFUNCTION()
+	void OnQuestGiven(FGameplayTag Tag, FQuestEventPayload Payload)
+	{
+		QuestGives.Emplace(Tag, Payload.Instigator);
+		RunOnce();
+	}
+
+	void ObserveGiveRequest(FGameplayTag, const FQuestGivenEvent& Event)
+	{
+		if (OnGiveRequest) OnGiveRequest(Event);
+	}
+
+	UFUNCTION()
+	void OnFactAdded(FGameplayTag Fact, bool bCatchUp) { AddedFacts.Add(Fact); }
+
+	UFUNCTION()
+	void OnFactRemoved(FGameplayTag Fact) { RemovedFacts.Add(Fact); }
+
+	void Observe(FGameplayTag, const FQuestStartedEvent&)
+	{
+		++Starts;
+		RunOnce();
+	}
+
+	UFUNCTION()
+	void OnTriggerRemoved(FGameplayTag Tag, FGameplayTag Channel, FQuestTriggerDeactivatedEvent Event) { RunOnce(); }
+	int32 TriggerFeedback = 0;
+	void CountFeedback(FGameplayTag, const FInstancedStruct&) { ++TriggerFeedback; }
+
+	void ObserveEnded(FGameplayTag, const FQuestEndedEvent&)
+	{
+		RunOnce();
+	}
+
+	void ObserveResolution(FGameplayTag, const FQuestResolutionRecordedEvent&)
+	{
+		RunOnce();
+	}
+
+	void ObserveFact(FGameplayTag, const FWorldStateFactAddedEvent&)
+	{
+		RunOnce();
+	}
+
+	void ObserveFactRemoved(FGameplayTag, const FWorldStateFactRemovedEvent&)
+	{
+		RunOnce();
+	}
+
+	void ObserveBlocked(FGameplayTag, const FQuestBlockedEvent&)
+	{
+		RunOnce();
+	}
+
+	void ObserveUnblocked(FGameplayTag, const FQuestUnblockedEvent&)
+	{
+		RunOnce();
+	}
+
+private:
+	void RunOnce()
+	{
+		auto Action = MoveTemp(FirstStart);
+		if (Action) Action();
+	}
+};
+
+UCLASS(Transient)
+class UQuestEditingObjectiveProbe : public UCountingQuestObjective
+{
+	GENERATED_BODY()
+public:
+	static inline int32 Activations = 0;
+	static inline TFunction<void()> OnNextRestore;
+	TFunction<void()> OnCompletedDeactivation;
+	TFunction<void()> OnInterruptedDeactivation;
+	int32 Interruptions = 0;
+	int32 Triggers = 0;
+	TFunction<void()> OnTriggered;
+	virtual void TryCompleteObjective_Implementation(const FQuestObjectiveTriggerContext&) override
+	{
+		++Triggers;
+		if (OnTriggered) OnTriggered();
+	}
+	bool CompleteByAddingProgress(FGameplayTag Outcome) { return AddProgress({}, Outcome, 1); }
+
+	virtual void OnObjectiveActivated_Implementation(const FQuestObjectiveAuthoredConfig& Authored,
+		const FQuestObjectiveRuntimeContext& Runtime) override
+	{
+		++Activations;
+		Super::OnObjectiveActivated_Implementation(Authored, Runtime);
+		if (Runtime.Provenance == EQuestActivationProvenance::Restored)
+		{
+			auto Action = MoveTemp(OnNextRestore);
+			if (Action) Action();
+		}
+	}
+
+	virtual void OnObjectiveDeactivated_Implementation() override
+	{
+		if (GetDeactivationReason() == EQuestObjectiveDeactivationReason::Completed && OnCompletedDeactivation)
+		{
+			auto Notify = MoveTemp(OnCompletedDeactivation);
+			Notify();
+		}
+		if (GetDeactivationReason() == EQuestObjectiveDeactivationReason::Interrupted)
+		{
+			++Interruptions;
+			auto Notify = MoveTemp(OnInterruptedDeactivation);
+			if (Notify) Notify();
+		}
+		Super::OnObjectiveDeactivated_Implementation();
+	}
 };

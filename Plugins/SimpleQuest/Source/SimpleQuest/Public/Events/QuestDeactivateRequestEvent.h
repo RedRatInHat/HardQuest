@@ -36,4 +36,7 @@ struct SIMPLEQUEST_API FQuestDeactivateRequestEvent : public FQuestEventBase
 	/** Optional attribution payload. Empty default; manager propagates non-empty Context into FQuestDeactivatedEvent.Payload. */
 	UPROPERTY(BlueprintReadWrite)
 	FQuestEventPayload Context;
+
+	UPROPERTY(Transient)
+	FQuestRunToken Run;
 };

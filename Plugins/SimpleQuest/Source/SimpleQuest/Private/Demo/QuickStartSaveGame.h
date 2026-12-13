@@ -25,9 +25,8 @@ public:
 	// -----------------------------------------------------------------------------------------------------------------
 	
 	/**
-	 * Embed a property of this type, FSimpleQuestSaveSnapshot, in your game's own USaveGame subclass. To SAVE: create the
-	 * save game object, call USimpleQuestBlueprintLibrary::CaptureQuestState, assign the result to this property, and save
-	 * the object to a slot.
+	 * Embed this struct in your own USaveGame subclass. Call TryCaptureQuestState and write the slot only on Captured.
+	 * On Busy, try again after the quest event or restore has finished. RequestSave shows how to do that with a timer.
 	 *
 	 * To LOAD, hand the snapshot back through one of two entry points:
 	 *   - Across a level change (most common): call ApplyQuestSnapshot with bRestoreOnNextLevelLoad = true BEFORE you

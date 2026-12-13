@@ -59,12 +59,18 @@ public:
 	void ClearNodeHighlight();
 	
 private:
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FQuestResolver_ApplyReviewedBlueprintReward;
+	friend class FQuestResolver_ApplyReviewedRootReward;
+#endif
 	TSharedRef<SDockTab> SpawnGraphViewportTab(const FSpawnTabArgs& Args);
+	void OnGraphViewportClosed(TSharedRef<SDockTab> Tab);
 	SGraphEditor::FGraphEditorEvents MakeGraphEvents();
 	TSharedRef<SQuestlineGraphPanel> CreateGraphEditorWidget();
 	void BindGraphCommands();
 	// Compile and save graph data layer
 	void CompileQuestlineGraph();
+	void CompileQuestlineGraphForEdit(bool bDeferTagRenamesUntilSave);
 	void ValidatePrereqTags();
 	virtual void SaveAsset_Execute() override;
 	void ExtendToolbar();
@@ -214,7 +220,7 @@ private:
 	 * different ones: Build Plan reads the current selection, Apply re-runs what the reviewed plan came from and must
 	 * not overwrite a field the designer has edited since. Assign-then-run is how a table provenance got dropped once.
 	 */
-	bool RunImport(const FQuestPlanEndpoint& Source, bool bApply);
+	bool RunImport(const FQuestPlanEndpoint& Source, const FQuestInPlacePlan* ReviewedPlan = nullptr);
 
 	/**
 	 * Apply an OUTBOUND plan: re-run the export the record came from, this time writing. Mirrors RunImport's contract -
@@ -252,6 +258,7 @@ private:
 
 	void NavigateBack();
 	void NavigateForward();
+	void ShowGraph(UEdGraph* Graph);
 	TArray<FQuestlineBreadcrumb> BuildBreadcrumbs(UEdGraph* Graph) const;
 	void OnNodeDoubleClicked(UEdGraphNode* Node);
 

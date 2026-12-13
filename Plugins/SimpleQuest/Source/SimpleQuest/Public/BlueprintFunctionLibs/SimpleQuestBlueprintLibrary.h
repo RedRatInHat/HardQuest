@@ -40,6 +40,14 @@ enum class EQuestLogLevel : uint8
     Verbose UMETA(DisplayName = "Verbose"),
 };
 
+UENUM(BlueprintType)
+enum class EQuestSnapshotCaptureResult : uint8
+{
+    Captured,
+    Busy,
+    Unavailable,
+};
+
 UCLASS()
 class SIMPLEQUEST_API USimpleQuestBlueprintLibrary : public UBlueprintFunctionLibrary
 {
@@ -357,10 +365,18 @@ public:
     /**
      * Capture all SimpleQuest runtime state into a snapshot ready to embed in your save. Records the quest facts,
      * history, AND which questline graphs are in play - so Restore Quest State can rebuild everything without you
-     * listing assets. Embed the returned struct in your USaveGame and write it with Save Game to Slot.
+     * listing assets. Use Try Capture Quest State when a save can be requested from a quest callback or during a load.
+     * Capture Quest State returns an invalid snapshot if state is changing or could not be rebuilt.
      */
     UFUNCTION(BlueprintCallable, Category = "SimpleQuest|Save Load", meta = (WorldContext = "WorldContext"))
     static FSimpleQuestSaveSnapshot CaptureQuestState(const UObject* WorldContext);
+
+    /**
+     * Write a save only on Captured. On Busy retry once the quest dispatch or restore has finished. Blueprint can
+     * use Delay Until Next Tick before checking again. Unavailable requires a valid world and a successful restore.
+     */
+    UFUNCTION(BlueprintCallable, Category = "SimpleQuest|Save Load", meta = (WorldContext = "WorldContext", ExpandEnumAsExecs = "ReturnValue"))
+    static EQuestSnapshotCaptureResult TryCaptureQuestState(const UObject* WorldContext, FSimpleQuestSaveSnapshot& OutSnapshot);
 
     /**
      * Restore SimpleQuest from a snapshot loaded out of your save. Applies the saved facts + history, then rebuilds the
@@ -383,6 +399,9 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "SimpleQuest|Save Load", meta = (WorldContext = "WorldContext"))
     static void ApplyQuestSnapshot(const UObject* WorldContext, const FSimpleQuestSaveSnapshot& Snapshot, bool bRestoreOnNextLevelLoad = false);
+
+    /** C++ counterpart returning whether the data was applied. */
+    static bool TryApplyQuestSnapshot(const UObject* WorldContext, const FSimpleQuestSaveSnapshot& Snapshot, bool bRestoreOnNextLevelLoad = false);
 
     /**
      * Rebuild the in-progress questlines remembered by the most recent Apply Quest Snapshot - call this in your gameplay

@@ -15,6 +15,7 @@ void UCountingQuestObjective::OnObjectiveActivated_Implementation(const FQuestOb
 
 bool UCountingQuestObjective::AddProgress(const FQuestObjectiveTriggerContext& InContext, FGameplayTag OutcomeTag, int32 Amount)
 {
+	const auto Updating = GuardQuestStateChange();
 	CurrentElements = FMath::Clamp(CurrentElements + Amount, 0, MaxElements);
 
 	FQuestObjectiveTriggerContext OutContext = InContext;

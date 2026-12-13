@@ -18,6 +18,7 @@ class FProperty;
  * diffs - so this tries the qualified form against our own script packages before falling back to the slow global search.
  */
 UClass* ResolveQuestBundleClass(const FString& ClassName);
+FString GetQuestBundleClassName(const UClass& Class);
 
 /**
  * Write one cell onto one property, returning whether it ACTUALLY WROTE. The return is the contract: a caller that

@@ -115,7 +115,7 @@ public:
 	/** Iteration helper for "expand state facts on every identity tag" loops. */
 	inline static constexpr EQuestStateLeaf AllStateLeaves[] = {
 		EQuestStateLeaf::Live, EQuestStateLeaf::Started, EQuestStateLeaf::Completed, EQuestStateLeaf::PendingGiver,
-		EQuestStateLeaf::Deactivated, EQuestStateLeaf::Blocked,
+		EQuestStateLeaf::Deactivated, EQuestStateLeaf::Blocked, EQuestStateLeaf::Held,
 	};
 
 	/**
@@ -166,6 +166,9 @@ public:
 
 	/** Resolves a state-fact name to a registered FGameplayTag. Returns invalid tag if not registered. */
 	static FGameplayTag ResolveStateFactTag(FGameplayTag IdentityTag, EQuestStateLeaf Leaf);
+
+	/** Resolves a state or path fact through the owning quest's GameplayTag redirect. */
+	static FGameplayTag ResolveStateFactRedirect(FGameplayTag Fact);
 	
 	/**
 	 * Resolves a per-node path-fact name (MakeNodePathFact) to a registered FGameplayTag. Returns invalid tag

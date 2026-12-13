@@ -8,6 +8,7 @@
 #include "HAL/PlatformApplicationMisc.h"
 #include "Nodes/QuestlineNode_Entry.h"
 #include "Nodes/QuestlineNode_Quest.h"
+#include "Quests/QuestlineGraph.h"
 #include "SGraphPanel.h"
 #include "ScopedTransaction.h"
 #include "ToolMenu.h"
@@ -16,19 +17,22 @@
 
 namespace
 {
-	void CollectPastedIdentities(UEdGraphNode* Node, TMap<FGuid, FGuid>& Identities, TArray<UQuestlineNode_Entry*>& Entries)
+	void CollectCopiedIdentities(UEdGraphNode* Node, bool bDuplicatedAsset, TMap<FGuid, FGuid>& Identities,
+		TArray<UQuestlineNode_Entry*>& Entries)
 	{
+		if (!Node) return;
 		if (auto* QuestNode = Cast<UQuestlineNodeBase>(Node))
 		{
-			const FGuid Previous = QuestNode->TakePrePasteQuestGuid();
+			const FGuid Previous = bDuplicatedAsset ? QuestNode->FinalizeAssetDuplicateIdentity() : QuestNode->TakePrePasteQuestGuid();
 			if (Previous.IsValid()) Identities.Add(Previous, QuestNode->QuestGuid);
 		}
+		if (bDuplicatedAsset) Node->CreateNewGuid();
 		if (auto* Entry = Cast<UQuestlineNode_Entry>(Node)) Entries.Add(Entry);
 		if (auto* Quest = Cast<UQuestlineNode_Quest>(Node))
 		{
 			if (const UEdGraph* Inner = Quest->GetInnerGraph())
 			{
-				for (UEdGraphNode* Child : Inner->Nodes) CollectPastedIdentities(Child, Identities, Entries);
+				for (UEdGraphNode* Child : Inner->Nodes) CollectCopiedIdentities(Child, bDuplicatedAsset, Identities, Entries);
 			}
 		}
 	}
@@ -53,6 +57,15 @@ namespace
 			{C.StackNodesHorizontally, &SGraphEditor::OnStackNodesH}, {C.StackNodesVertically, &SGraphEditor::OnStackNodesV}
 		};
 	}
+}
+
+void FQuestGraphEditing::RemapDuplicatedAsset(UQuestlineGraph& Asset)
+{
+	if (!Asset.QuestlineEdGraph) return;
+	TMap<FGuid, FGuid> Identities;
+	TArray<UQuestlineNode_Entry*> Entries;
+	for (UEdGraphNode* Node : Asset.QuestlineEdGraph->Nodes) CollectCopiedIdentities(Node, true, Identities, Entries);
+	for (auto* Entry : Entries) Entry->RemapLocalIncomingSources(Identities);
 }
 
 void FQuestGraphEditing::PopulateMenu(UToolMenu* Menu, const UGraphNodeContextMenuContext& Context)
@@ -136,6 +149,15 @@ bool FQuestGraphEditing::CanUseSelection(EOperation Operation) const
 	return (Operation == EOperation::Copy || CanEdit()) && !Eligible(Operation).IsEmpty();
 }
 
+FString FQuestGraphEditing::CopySelection(const FGraphPanelSelectionSet& Nodes)
+{
+	for (UObject* Object : Nodes) CastChecked<UEdGraphNode>(Object)->PrepareForCopying();
+	FString Text;
+	FEdGraphUtilities::ExportNodesToText(Nodes, Text);
+	if (!Text.IsEmpty()) FPlatformApplicationMisc::ClipboardCopy(*Text);
+	return Text;
+}
+
 void FQuestGraphEditing::CopyOrRemove(EOperation Operation)
 {
 	if (Operation != EOperation::Copy && !CanEdit()) return;
@@ -143,13 +165,14 @@ void FQuestGraphEditing::CopyOrRemove(EOperation Operation)
 	if (Nodes.IsEmpty()) return;
 	if (Operation != EOperation::Delete)
 	{
-		for (UObject* Object : Nodes) CastChecked<UEdGraphNode>(Object)->PrepareForCopying();
-		FString Text;
-		FEdGraphUtilities::ExportNodesToText(Nodes, Text);
-		if (Text.IsEmpty()) return;
-		FPlatformApplicationMisc::ClipboardCopy(*Text);
+		const FString Text = CopySelection(Nodes);
+		if (Operation == EOperation::Copy || Text.IsEmpty()) return;
+
+		// ClipboardCopy has no return value. Keep the selected nodes if their data could not be copied.
+		FString CopiedText;
+		FPlatformApplicationMisc::ClipboardPaste(CopiedText);
+		if (CopiedText != Text) return;
 	}
-	if (Operation == EOperation::Copy) return;
 	const auto& G = FGenericCommands::Get();
 	const FScopedTransaction Transaction((Operation == EOperation::Cut ? G.Cut : G.Delete)->GetDescription());
 	UEdGraph* Graph = View->GetCurrentGraph();
@@ -173,18 +196,24 @@ bool FQuestGraphEditing::CanPaste() const
 
 void FQuestGraphEditing::Paste()
 {
-	if (!CanPaste()) return;
-	UEdGraph* Graph = View->GetCurrentGraph();
-	const FScopedTransaction Transaction(FGenericCommands::Get().Paste->GetDescription());
-	Graph->Modify();
+	if (!CanEdit()) return;
 	FString Text;
 	FPlatformApplicationMisc::ClipboardPaste(Text);
+	PasteNodesFromText(Text, FGenericCommands::Get().Paste->GetDescription());
+}
+
+void FQuestGraphEditing::PasteNodesFromText(const FString& Text, const FText& TransactionDescription)
+{
+	UEdGraph* Graph = View->GetCurrentGraph();
+	if (!FEdGraphUtilities::CanImportNodesFromText(Graph, Text)) return;
+	const FScopedTransaction Transaction(TransactionDescription);
+	Graph->Modify();
 	TSet<UEdGraphNode*> Pasted;
 	FEdGraphUtilities::ImportNodesFromText(Graph, Text, Pasted);
 	if (Pasted.IsEmpty()) return;
 	TMap<FGuid, FGuid> Identities;
 	TArray<UQuestlineNode_Entry*> Entries;
-	for (UEdGraphNode* Node : Pasted) CollectPastedIdentities(Node, Identities, Entries);
+	for (UEdGraphNode* Node : Pasted) CollectCopiedIdentities(Node, false, Identities, Entries);
 	for (auto* Entry : Entries) Entry->RemapLocalIncomingSources(Identities);
 	View->ClearSelectionSet();
 	FVector2f Center = FVector2f::ZeroVector;
@@ -203,9 +232,10 @@ void FQuestGraphEditing::Paste()
 
 void FQuestGraphEditing::Duplicate()
 {
-	if (!CanEdit() || !CanUseSelection(EOperation::Copy)) return;
-	CopyOrRemove(EOperation::Copy);
-	Paste();
+	if (!CanEdit()) return;
+	const auto Nodes = Eligible(EOperation::Copy);
+	if (Nodes.IsEmpty()) return;
+	PasteNodesFromText(CopySelection(Nodes), FGenericCommands::Get().Duplicate->GetDescription());
 }
 
 bool FQuestGraphEditing::CanRename() const

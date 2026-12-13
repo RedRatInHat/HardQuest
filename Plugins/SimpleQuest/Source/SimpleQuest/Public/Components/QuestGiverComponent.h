@@ -14,6 +14,7 @@
 
 
 struct FQuestEndedEvent;
+struct FQuestGivenEvent;
 struct FQuestGiverRegisteredEvent;
 struct FQuestDeactivatedEvent;
 struct FQuestEnabledEvent;
@@ -195,10 +196,8 @@ public:
 	void GiveQuest(const FGameplayTag& QuestTag, const FQuestObjectiveActivationParams& Context = FQuestObjectiveActivationParams());
 
 	/**
-	 * Give every currently-enabled quest in QuestTagsToGive. Iterates in authored order and
-	 * calls GiveQuest on each. The same Context applies to all. Useful for "interact with NPC,
-	 * give everything available" interaction patterns where designer doesn't want to pick
-	 * individually.
+	 * Give enabled quests in authored order with the same Context. The interaction accepts
+	 * the current quest placements. A replacement run requires a new interaction.
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AutoCreateRefTerm = "Context"))
 	void GiveAllQuests(const FQuestObjectiveActivationParams& Context = FQuestObjectiveActivationParams());
@@ -259,6 +258,20 @@ public:
 	UFUNCTION(BlueprintCallable)
 	const FGameplayTagContainer& GetQuestTagsToGive() const { return QuestTagsToGive; }
 
+	/** Snapshot order for GiveAllQuests. The tag container is only a membership projection. */
+	UFUNCTION(BlueprintPure, Category="QuestGiver")
+	const TArray<FGameplayTag>& GetOfferOrder() const { return SerializedOfferOrder; }
+
+	/** Compatibility with Blueprint assignments to QuestTagsToGive. */
+	UFUNCTION(BlueprintSetter)
+	void SetQuestTagsToGive(FGameplayTagContainer InTags);
+
+#if WITH_EDITOR
+	/** Commit an ordered replacement made by reflected tag editing tools. */
+	void CommitOfferIndexEdit();
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& Change) override;
+#endif
+
 	/**
 	 * Registration-filtered view of QuestTagsToGive. Stale (unregistered) entries are dropped
 	 * with a warning log; the authored container is unchanged. Safe to pass into
@@ -268,6 +281,7 @@ public:
 	FGameplayTagContainer GetRegisteredQuestTagsToGive() const;
 
 protected:
+	virtual void Serialize(FArchive& Ar) override;
 	virtual void PerformDeferredRegistration() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
@@ -292,8 +306,8 @@ protected:
 	 */
 	void PublishGiverRegistration(FGameplayTag QuestTag);
 
-	/** Quest tags this giver offers. Designer-authored on the placed component instance. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quest", meta=(Categories="SimpleQuest.Questline"))
+	/** Original property name and type for serialized Blueprints and existing variable nodes. */
+	UPROPERTY(BlueprintSetter=SetQuestTagsToGive, Category="Quest", meta=(Categories="SimpleQuest.Questline"))
 	FGameplayTagContainer QuestTagsToGive;
 
 	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Category="QuestGiver", meta=(AllowPrivateAccess=true))
@@ -313,6 +327,14 @@ protected:
 	virtual int32 RemoveTags(const TArray<FGameplayTag>& TagsToRemove) override;
 
 private:
+	friend class UQuestManagerSubsystem;
+
+	/** Ordered source of offers. Retain the previous archive name for existing packages. */
+	UPROPERTY(EditAnywhere, Category="Quest", meta=(DisplayName="Quest Tags To Give", Categories="SimpleQuest.Questline"))
+	TArray<FGameplayTag> SerializedOfferOrder;
+
+	void RebuildOfferIndex();
+
 	/**
 	 * Every one of these is the Giver's OWN subscription on a tag in QuestTagsToGive, so no handler needs to ask
 	 * whether the tag is one this component offers - the subscription set already answers that. The Giver owning
@@ -327,6 +349,7 @@ private:
 	void OnQuestDeactivatedEventReceived (FGameplayTag Channel, const FQuestDeactivatedEvent& Event);
 	void OnQuestGiveBlockedEventReceived (FGameplayTag Channel, const FQuestGiveBlockedEvent& Event);
 
+	void SubmitGiveRequest(FQuestGivenEvent Event);
 	void RegisterQuestGiver();
 	
 	/**

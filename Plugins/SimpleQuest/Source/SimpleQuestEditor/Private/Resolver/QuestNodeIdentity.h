@@ -59,6 +59,8 @@ FString ResolveQuestLevelToGuid(const FString& LevelName, const TMap<FString, FS
  */
 bool IsQuestInstancedBearing(const FProperty* Prop);
 
+FString ExportQuestChildMapKey(const FProperty& KeyProperty, const void* Key);
+
 /**
  * One child the instanced walk found. Two shapes, because two things are authored in place: a UObject subobject
  * (a reward) and the contents of a struct - an FInstancedStruct's (a generic reward's payload) or a plain struct that
@@ -112,6 +114,8 @@ FString QuestEdgeVerb(FName PinCategory, FName TargetCategory = NAME_None);
  * edges exactly as the writer does, or the two disagree about wiring that never changed.
  */
 void CollectQuestWireEdges(const UQuestlineNodeBase* Node, const FQuestlineGraphTraversalPolicy& Policy, TArray<FQuestDataEdge>& OutEdges);
+
+FString QuestWireIdentity(const FQuestDataEdge& Edge);
 
 /**
  * Which wire edges would a re-import add, and which would it remove? Both sides are canonicalized through the key index
