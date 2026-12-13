@@ -368,6 +368,8 @@ SimpleQuest.Runtime.Instances.SharedDefinition
 SimpleQuest.Runtime.ResetDuringBlock.Blueprint
 SimpleQuest.Runtime.ResetDuringBlock.GraphUtility
 SimpleQuest.Runtime.ResetDuringBlock.Ordinary
+SimpleQuest.Runtime.Terminal.ExternalResolution
+SimpleQuest.Runtime.Terminal.ImmediateCycle
 SimpleQuest.Runtime.Trigger.OriginalRecipients
 SimpleQuest.Runtime.Trigger.PlacementIdentity
 SimpleQuest.Runtime.Trigger.ReactivateOnFactRemoval

@@ -821,6 +821,7 @@ private:
 	 * so a Step that ran twice forwarded each matching trigger twice.
 	 */
 	void UnwireStepTriggerSubscriptions(FGameplayTag StepTag);
+	void RetireWaits(FGameplayTag QuestTag);
 
 	/** What one run teardown did, for its summary log line and for tests. */
 	struct FQuestRunTeardownTally

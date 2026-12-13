@@ -1208,14 +1208,7 @@ UQuestManagerSubsystem::FQuestRunTeardownTally UQuestManagerSubsystem::TearDownR
         if (!Instance) continue;
         if (const FGameplayTag Tag = Instance->GetContextualTag(); Tag.IsValid())
         {
-            UnwireStepTriggerSubscriptions(Tag);
-            if (TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles>* Handles = DeferredCompletionPrereqHandles.Find(Tag))
-            {
-                FPrereqLeafSubscription::UnsubscribeAll(QuestSignalSubsystem, *Handles);
-                DeferredCompletionPrereqHandles.Remove(Tag);
-            }
-            DeferredCompletions.Remove(Tag);
-            ClearEnablementWatch(Tag);
+            RetireWaits(Tag);
             RecentGiverActors.Remove(Tag);
         }
         if (QuestStateSubsystem && Instance->IsA<UPrereqGateNode>())
@@ -2219,6 +2212,18 @@ void UQuestManagerSubsystem::WireStepTriggerSubscriptions(UQuestStep* Step)
             ClassBridgeHandle = QuestSignalSubsystem->SubscribeRawMessage<FQuestTriggerFiredEvent>(Tag_Channel_QuestTrigger, this, &UQuestManagerSubsystem::CheckClassObjectives);
         }
     }
+}
+
+void UQuestManagerSubsystem::RetireWaits(FGameplayTag QuestTag)
+{
+    UnwireStepTriggerSubscriptions(QuestTag);
+    if (auto* Handles = DeferredCompletionPrereqHandles.Find(QuestTag))
+    {
+        FPrereqLeafSubscription::UnsubscribeAll(QuestSignalSubsystem, *Handles);
+        DeferredCompletionPrereqHandles.Remove(QuestTag);
+    }
+    DeferredCompletions.Remove(QuestTag);
+    ClearEnablementWatch(QuestTag);
 }
 
 void UQuestManagerSubsystem::UnwireStepTriggerSubscriptions(FGameplayTag StepTag)
@@ -3269,7 +3274,7 @@ void UQuestManagerSubsystem::ChainToNextNodes(UQuestNodeBase* Node, FGameplayTag
         SetQuestResolved(Node->GetContextualTag(), OutcomeTag, ResolvedPath, EQuestResolutionSource::Graph,
             OriginatingEventID, Node->IsContainerNode());
         if (!Operation.IsCurrent()) return;
-        UnwireStepTriggerSubscriptions(Node->GetContextualTag());
+        RetireWaits(Node->GetContextualTag());
     }
 
     if (!Operation.IsCurrent()) return;
@@ -3587,14 +3592,7 @@ void UQuestManagerSubsystem::SetQuestDeactivated(FGameplayTag QuestTag, EDeactiv
     if (FQuestLifecycleQuery::IsLive(WorldState, QuestTag))
     {
         // Release the outgoing activation's handles before user code may rearm this step.
-        UnwireStepTriggerSubscriptions(QuestTag);
-
-        if (TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles>* Handles = DeferredCompletionPrereqHandles.Find(QuestTag))
-        {
-            FPrereqLeafSubscription::UnsubscribeAll(QuestSignalSubsystem, *Handles);
-            DeferredCompletionPrereqHandles.Remove(QuestTag);
-        }
-        DeferredCompletions.Remove(QuestTag);
+        RetireWaits(QuestTag);
 
         if (Node)
         {
@@ -4104,26 +4102,20 @@ void UQuestManagerSubsystem::HandleResolveRequest(FGameplayTag Channel, const FQ
     
     const FQuestStateChange Updating(this);
     UQuestNodeBase* ResolvedNode = LoadedNodeInstances.FindRef(QuestTag.GetTagName());
-    const FQuestRunToken Run = CaptureRun(ResolvedNode ? GetRunRoot(*ResolvedNode) : LiveGraphsByIdentity.FindRef(QuestTag).Get());
+    UQuestlineGraph* Root = ResolvedNode ? GetRunRoot(*ResolvedNode) : LiveGraphsByIdentity.FindRef(QuestTag).Get();
+    const auto Owner = CaptureRun(Root);
+    // EndRun retires the objective without the graph's Deactivated exit.
+    RetireWaits(QuestTag);
+    if (ResolvedNode)
+    {
+        ResolvedNode->EndRun();
+        if (!IsCurrentRun(Owner)) return;
+        if (auto* Step = Cast<UQuestStep>(ResolvedNode); Step && Step->GetLiveObjective()) return;
+    }
+    const auto Run = CaptureRun(Root, ResolvedNode);
     SetQuestResolved(QuestTag, Event.OutcomeTag, NAME_None, EQuestResolutionSource::External);
     if (!IsCurrentRun(Run)) return;
 
-    // Live-step bookkeeping cleanup mirroring ChainToNextNodes - defensive against the non-Live cases (Find returns null).
-    UnwireStepTriggerSubscriptions(QuestTag);
-    if (QuestSignalSubsystem)
-    {
-        if (TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles>* Handles = DeferredCompletionPrereqHandles.Find(QuestTag))
-        {
-            FPrereqLeafSubscription::UnsubscribeAll(QuestSignalSubsystem, *Handles);
-            DeferredCompletionPrereqHandles.Remove(QuestTag);
-        }
-        DeferredCompletions.Remove(QuestTag);
-    }
-    ClearEnablementWatch(QuestTag);
-
-    // Publish FQuestEndedEvent - branch on whether a node instance is loaded for context assembly. Either
-    // path threads the request's Context into the published event: Node-loaded overlays caller's attribution
-    // onto the assembled context; no-Node uses the caller's Context directly.
     if (QuestSignalSubsystem)
     {
         if (UQuestNodeBase* Node = LoadedNodeInstances.FindRef(QuestTag.GetTagName()))

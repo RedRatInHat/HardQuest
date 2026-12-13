@@ -1016,6 +1016,29 @@ bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
 	Pending->OutwardSetterGroupTags = CompiledSetterGroupTags.Array();
 	Pending->ListenerGroupTags = CompiledListenerGroupTags.Array();
 
+	// Walk compiled placements after inline expansion. Only unconditional
+	// synchronous paths are errors. Conditional edges remain runtime decisions.
+	TSet<FName> Visited;
+	TArray<FName> Active;
+	const auto& Definitions = Pending->GetCompiledNodes();
+	auto Walk = [&](auto&& Self, FName Key) -> bool
+	{
+		if (Visited.Contains(Key)) return true;
+		const auto* Node = Definitions.FindRef(Key).Get();
+		if (!Node || !Node->ForwardsImmediately() || !Node->GetPrerequisiteExpression().IsAlways()) return true;
+		if (Active.Contains(Key))
+		{
+			Active.Add(Key);
+			AddError(TEXT("Unconditional forward cycle: ") + FString::JoinBy(Active, TEXT(" -> "), [](FName K){ return K.ToString(); }));
+			return false;
+		}
+		Active.Add(Key);
+		for (FName Next : Node->GetNextNodesOnForward()) if (!Self(Self, Next)) return false;
+		Active.Pop(EAllowShrinking::No);
+		Visited.Add(Key);
+		return true;
+	};
+	for (const auto& Pair : Definitions) if (!Walk(Walk, Pair.Key)) return false;
 	RefuseOverlappingExitAttribution(Pending.Get());
 	if (bHasErrors) return false;
 	DetectAndRecordTagRenames(Pending.Get(), OldTagsByGuid);

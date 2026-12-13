@@ -20,16 +20,15 @@ void USetBlockedNode::ActivateInternal(FGameplayTag InContextualTag)
 		{
 			if (USignalSubsystem* Signals = GI->GetSubsystem<USignalSubsystem>())
 			{
-				for (const FGameplayTag& Tag : TargetQuestTags)
+				VisitActivationEffects(TargetQuestTags, [&](const FGameplayTag& Tag)
 				{
-					if (!IsActivationCurrent()) return;
 					Signals->PublishMessage(Tag_Channel_QuestBlockRequest,
 						FQuestBlockRequestEvent(Tag, EDeactivationSource::Internal, {}, bAlsoDeactivateTargets));
 
 					UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("USetBlockedNode: '%s' — published BlockRequest%s (source=Internal)"),
 						*Tag.ToString(),
 						bAlsoDeactivateTargets ? TEXT(" + DeactivateRequest") : TEXT(""));
-				}
+				});
 			}
 		}
 	}

@@ -403,6 +403,16 @@ protected:
     // generation when its objective starts or ends without replacing the root.
     uint64 ActivationSerial = 0;
     bool IsActivationCurrent() const;
+
+    template<class Range, class Callback>
+    void VisitActivationEffects(const Range& Targets, Callback&& Apply)
+    {
+        for (const auto& Target : Targets)
+        {
+            if (!IsActivationCurrent()) return;
+            Apply(Target);
+        }
+    }
     void ExecuteActivation(FGameplayTag InContextualTag);
     EPrereqTriState EvaluateActivationPrerequisites() const;
 
@@ -620,6 +630,8 @@ public:
     FORCEINLINE const TArray<FName>& GetNextNodesOnAnyOutcome() const { return NextNodesOnAnyOutcome; }
     FORCEINLINE const TSet<FName>& GetNextNodesOnDeactivation() const { return NextNodesOnDeactivation; }
     FORCEINLINE const TSet<FName>& GetNextNodesToDeactivateOnDeactivation() const { return NextNodesToDeactivateOnDeactivation; }
+    // A compiler proof is possible only for nodes that always synchronously forward.
+    virtual bool ForwardsImmediately() const { return false; }
     FORCEINLINE const TSet<FName>& GetNextNodesOnForward() const { return NextNodesOnForward; }
     FORCEINLINE const TSet<FName>& GetNextNodesToDeactivateOnForward() const { return NextNodesToDeactivateOnForward; }
     FORCEINLINE bool DoesCompleteParentGraph() const { return bCompletesParentGraph; }

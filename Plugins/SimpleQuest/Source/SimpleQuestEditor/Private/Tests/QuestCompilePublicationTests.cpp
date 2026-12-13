@@ -3824,4 +3824,52 @@ bool FQuestIndependentWorldsTest::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolutionOwnerTest, "SimpleQuest.Runtime.Terminal.ExternalResolution", QuestCompilePublicationTests::Flags)
+bool FQuestResolutionOwnerTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	const FQuestWorld Game;
+	TStrongObjectPtr<UCountingQuestObjective> Old(Graph.Start(Game));
+	if (!Old) return false;
+	auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	USimpleQuestBlueprintLibrary::ResolveQuest(Game.World, Graph.Tag, Solved);
+	TestNull(TEXT("External outcome retires the objective"), Graph.Get(Game));
+	// Simulate an old async response on the actual retired object.
+	auto* Fn = Old->FindFunction(TEXT("CompleteObjectiveWithOutcome"));
+	if (!Fn) return false;
+	FStructOnScope Args(Fn);
+	*FindFProperty<FStructProperty>(Fn, TEXT("OutcomeTag"))->ContainerPtrToValuePtr<FGameplayTag>(Args.GetStructMemory()) = Solved;
+	Old->ProcessEvent(Fn, Args.GetStructMemory());
+	TestEqual(TEXT("Only external resolution recorded"), State->GetResolutionCount(Graph.Tag), 1);
+	USimpleQuestBlueprintLibrary::ResolveQuest(Game.World, Graph.Tag, Solved, true);
+	TestEqual(TEXT("Explicit override adds one record"), State->GetResolutionCount(Graph.Tag), 2);
+	TestNull(TEXT("Override does not restart the objective"), Graph.Get(Game));
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestImmediateCycleTest, "SimpleQuest.Runtime.Terminal.ImmediateCycle", QuestCompilePublicationTests::Flags)
+bool FQuestImmediateCycleTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Temp/") + UniqueName()));
+	Source.Graph->SetQuestlineID(UniqueName());
+	auto& Root = *Source.Graph->QuestlineEdGraph;
+	auto* A = AddNode<UQuestlineNode_AddFact>(Root);
+	auto* B = AddNode<UQuestlineNode_AddFact>(Root);
+	if (!Wire(EntryOf(Root), TEXT("Entered"), A, TEXT("Enter")) || !Wire(A, TEXT("Forward"), B, TEXT("Enter"))) return false;
+	FQuestlineGraphCompiler Compiler;
+	if (!TestTrue(TEXT("Finite path compiles"), Compiler.Compile(Source.Graph))) return false;
+	const auto Before = Source.Graph->GetCompiledNodes();
+	// Loaded or imported assets can bypass the interactive schema.
+	B->FindPinChecked(TEXT("Forward"))->MakeLinkTo(A->FindPinChecked(TEXT("Enter")));
+	AddExpectedMessagePlain(TEXT("Unconditional forward cycle"), EAutomationExpectedMessageFlags::Contains, 1);
+	TestFalse(TEXT("Unconditional cycle breaks compilation"), Compiler.Compile(Source.Graph));
+	TestTrue(TEXT("Previous definition is intact"), Before.OrderIndependentCompareEqual(Source.Graph->GetCompiledNodes()));
+	return !HasAnyErrors();
+}
+
 #endif
