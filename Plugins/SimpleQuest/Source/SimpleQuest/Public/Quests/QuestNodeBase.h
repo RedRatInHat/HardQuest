@@ -398,6 +398,10 @@ protected:
     /** Snapshot for a synchronous activation. Nested signal delivery can replace the pending request. */
     const FQuestObjectiveRuntimeContext* ExecutingActivation = nullptr;
     FQuestRunToken ExecutingRun;
+
+    // Both containers and steps can own an offer. A step additionally advances this
+    // generation when its objective starts or ends without replacing the root.
+    uint64 ActivationSerial = 0;
     bool IsActivationCurrent() const;
     void ExecuteActivation(FGameplayTag InContextualTag);
     EPrereqTriState EvaluateActivationPrerequisites() const;

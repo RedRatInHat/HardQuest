@@ -614,7 +614,7 @@ private:
 	FGuid GetNodeSaveKey(const UQuestNodeBase& Node) const;
 	UQuestlineGraph* GetRunRoot(const UQuestNodeBase& Node) const;
 	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
-	FQuestRunToken CaptureRun(UQuestlineGraph* Root, UQuestStep* ActiveStep = nullptr) const;
+	FQuestRunToken CaptureRun(UQuestlineGraph* Root, UQuestNodeBase* ActiveNode = nullptr) const;
 	enum class ETargetScope : uint8 { Run, LiveObjective, PendingOffer };
 	FQuestDispatchTargets CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags,
 		ETargetScope Scope = ETargetScope::Run) const;

@@ -1559,15 +1559,15 @@ uint64 UQuestManagerSubsystem::GetRunGeneration(UQuestlineGraph* Root) const
     return Registered ? Registered->RunGeneration : 0;
 }
 
-FQuestRunToken UQuestManagerSubsystem::CaptureRun(UQuestlineGraph* Root, UQuestStep* ActiveStep) const
+FQuestRunToken UQuestManagerSubsystem::CaptureRun(UQuestlineGraph* Root, UQuestNodeBase* ActiveNode) const
 {
     FQuestRunToken Token;
     Token.Root = Root;
     Token.Run = GetRunGeneration(Root);
     Token.Session = GetSessionGeneration();
     Token.bCaptured = true;
-    Token.Step = ActiveStep;
-    Token.Activation = ActiveStep ? ActiveStep->ObjectiveRunSerial : 0;
+    Token.Node = ActiveNode;
+    Token.Activation = ActiveNode ? ActiveNode->ActivationSerial : 0;
     return Token;
 }
 
@@ -1575,7 +1575,7 @@ bool UQuestManagerSubsystem::IsCurrentRun(const FQuestRunToken& Token) const
 {
     return !Token.bCaptured || (Token.Session == GetSessionGeneration()
         && !Token.Root.IsStale() && Token.Run == GetRunGeneration(Token.Root.Get())
-        && !Token.Step.IsStale() && (!Token.Step.IsValid() || Token.Step->ObjectiveRunSerial == Token.Activation));
+        && !Token.Node.IsStale() && (!Token.Node.IsValid() || Token.Node->ActivationSerial == Token.Activation));
 }
 
 FGuid UQuestManagerSubsystem::GetNodeSaveKey(const UQuestNodeBase& Node) const
@@ -3014,9 +3014,8 @@ void UQuestManagerSubsystem::ActivateNodeByTag(FName NodeTagName, EQuestActivati
         Instance->PendingActivationContext = Context;
         Instance->bWasGiverGated = true;
         // The pending offer itself is an activation, even before its objective exists.
-        UQuestStep* OfferStep = Cast<UQuestStep>(Instance);
-        if (OfferStep) ++OfferStep->ObjectiveRunSerial;
-        const auto Offer = CaptureRun(GetRunRoot(*Instance), OfferStep);
+        ++Instance->ActivationSerial;
+        const auto Offer = CaptureRun(GetRunRoot(*Instance), Instance);
         SetQuestPendingGiver(CanonicalTag);
         if (!IsCurrentRun(Offer)) return;
 
@@ -3590,7 +3589,7 @@ void UQuestManagerSubsystem::SetQuestDeactivated(FGameplayTag QuestTag, EDeactiv
 
 void UQuestManagerSubsystem::MarkQuestDeactivated(FGameplayTag QuestTag, UQuestNodeBase* Node, EDeactivationSource Source, const FQuestEventPayload& Context)
 {
-    const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : LiveGraphsByIdentity.FindRef(QuestTag).Get(), Cast<UQuestStep>(Node));
+    const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : LiveGraphsByIdentity.FindRef(QuestTag).Get(), Node);
     AddStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::Deactivated);
     if (!QuestSignalSubsystem || !IsCurrentRun(Run)) return;
 
@@ -3751,15 +3750,15 @@ UQuestManagerSubsystem::CaptureActivationTargets(TConstArrayView<FGameplayTag> C
         UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(Tag.GetTagName());
         if (!Instance || SeenInstances.Contains(Instance)) continue;
         // Commands addressed to an activation expire with that activation, even if the root stays live.
-        auto* Step = Scope == ETargetScope::Run ? nullptr : Cast<UQuestStep>(Instance);
         if (Scope == ETargetScope::LiveObjective)
         {
+            const auto* Step = Cast<UQuestStep>(Instance);
             if (!Step || !Step->GetLiveObjective() || Step->GetLiveObjective()->HasCompleted()) continue;
             Tag = Instance->GetContextualTag();
         }
-        if (Scope == ETargetScope::PendingOffer && (!Step || !FQuestLifecycleQuery::IsPendingGiver(WorldState, Tag))) continue;
+        if (Scope == ETargetScope::PendingOffer && !FQuestLifecycleQuery::IsPendingGiver(WorldState, Tag)) continue;
         SeenInstances.Add(Instance);
-        Targets.Emplace(Tag, CaptureRun(GetRunRoot(*Instance), Step));
+        Targets.Emplace(Tag, CaptureRun(GetRunRoot(*Instance), Scope == ETargetScope::Run ? nullptr : Instance));
     }
     return Targets;
 }
@@ -4859,7 +4858,7 @@ void UQuestManagerSubsystem::SetQuestPendingGiver(FGameplayTag QuestTag)
     }
 
     UQuestNodeBase* const Node = LoadedNodeInstances.FindRef(QuestTag.GetTagName());
-    const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : nullptr, Cast<UQuestStep>(Node));
+    const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : nullptr, Node);
     AddStateFactAcrossPerspectives(QuestTag, EQuestStateLeaf::PendingGiver);
     if (!IsCurrentRun(Run)) return;
     UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("SetQuestPendingGiver: '%s'"), *QuestTag.ToString());
@@ -4868,7 +4867,7 @@ void UQuestManagerSubsystem::SetQuestPendingGiver(FGameplayTag QuestTag)
     // entering PendingGiver propagates upward: each ancestor container re-derives its Live fact based on whether
     // any inner Step is now active. Mirrors SetQuestLive's pattern. Without this walk, a giver-gated inner Step's
     // ancestor containers stay incorrectly inactive in debug surfaces (halos, prereq examiner) until a Step
-    // transitions all the way to Live. Containers don't reach here themselves; they don't own a PendingGiver fact.
+    // transitions all the way to Live. A container's own offer is separate from its children's liveness.
     if (Node && Node->IsStepNode())
     {
         DeriveAllAncestorContainersForStep(Cast<UQuestStep>(Node));
@@ -4880,9 +4879,8 @@ FQuestRunToken UQuestManagerSubsystem::ClearQuestPendingGiver(FGameplayTag Quest
     // Retire the offer before the first synchronous notification. The continuation owns the
     // transition only until a listener reoffers the step, ends the root or replaces the world.
     UQuestNodeBase* const Node = LoadedNodeInstances.FindRef(QuestTag.GetTagName());
-    auto* Step = Cast<UQuestStep>(Node);
-    if (Step) ++Step->ObjectiveRunSerial;
-    const auto Transition = CaptureRun(Node ? GetRunRoot(*Node) : nullptr, Step);
+    if (Node) ++Node->ActivationSerial;
+    const auto Transition = CaptureRun(Node ? GetRunRoot(*Node) : nullptr, Node);
     ClearEnablementWatch(QuestTag);
     if (WorldState && QuestTag.IsValid())
     {

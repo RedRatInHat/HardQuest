@@ -127,8 +127,6 @@ public:
 	FQuestObjectiveActivationParams CompletionForwardParams;
 	
 private:
-	uint64 ObjectiveRunSerial = 0;
-
 	UPROPERTY()
 	TObjectPtr<UQuestObjective> LiveObjective;
 

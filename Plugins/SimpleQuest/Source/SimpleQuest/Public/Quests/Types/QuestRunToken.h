@@ -9,7 +9,7 @@
 
 class UQuestlineGraph;
 class UQuestManagerSubsystem;
-class UQuestStep;
+class UQuestNodeBase;
 
 /** The entire synchronous operation, including listeners and nested actions, blocks a partial snapshot. */
 class SIMPLEQUEST_API FQuestStateChange
@@ -44,9 +44,9 @@ private:
     UPROPERTY(Transient)
     bool bCaptured = false;
 
-    // A step may restart without restarting its root.
+    // A giver offer or objective may be replaced without restarting the root.
     UPROPERTY(Transient)
-    TWeakObjectPtr<UQuestStep> Step;
+    TWeakObjectPtr<UQuestNodeBase> Node;
 
     UPROPERTY(Transient)
     uint64 Activation = 0;

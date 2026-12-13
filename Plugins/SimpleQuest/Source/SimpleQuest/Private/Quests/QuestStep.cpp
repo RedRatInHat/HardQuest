@@ -33,7 +33,7 @@ void UQuestStep::ActivateInternal(FGameplayTag InContextualTag)
 	// BEFORE Super::ActivateInternal so OnNodeStarted's handler reads a populated snapshot for the registry's start record.
 	const FQuestObjectiveAuthoredConfig Authored = BuildAuthoredConfig();
 	const FQuestObjectiveRuntimeContext Runtime = ExecutingActivation ? *ExecutingActivation : PendingActivationContext;
-	const uint64 Run = ++ObjectiveRunSerial;
+	const uint64 Run = ++ActivationSerial;
 
 	ReceivedRuntimeContext = Runtime;
 
@@ -43,7 +43,7 @@ void UQuestStep::ActivateInternal(FGameplayTag InContextualTag)
 	Super::ActivateInternal(InContextualTag);
 
 	// Started listeners can interrupt or replace this run before its objective exists.
-	if (Run != ObjectiveRunSerial) return;
+	if (Run != ActivationSerial) return;
 	PendingActivationContext = {};
 
 	InstantiateLiveObjective(Authored, Runtime, InContextualTag);
@@ -96,7 +96,7 @@ void UQuestStep::InstantiateLiveObjective(const FQuestObjectiveAuthoredConfig& A
 
 bool UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag)
 {
-	const uint64 Run = ++ObjectiveRunSerial;
+	const uint64 Run = ++ActivationSerial;
 	// Rebuild the runtime context from the saved snapshot: the caller's incoming half, plus a Restored provenance stamp
 	// so the objective can suppress first-activation side effects. The authored half re-derives from this Step.
 	FQuestObjectiveRuntimeContext Runtime;
@@ -109,19 +109,19 @@ bool UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& Incomin
 	ReceivedRuntimeContext = Runtime;
 
 	InstantiateLiveObjective(BuildAuthoredConfig(), Runtime, InContextualTag);
-	return Run == ObjectiveRunSerial;
+	return Run == ActivationSerial;
 }
 
 void UQuestStep::DeactivateInternal(FGameplayTag InContextualTag)
 {
-	const uint64 Run = ++ObjectiveRunSerial;
+	const uint64 Run = ++ActivationSerial;
 	// *** ONLY THE INTERRUPTION PATH RELEASES HERE. *** A completed objective was already dispatched and unregistered
 	// at completion and is already queued for release at the end of that frame. Deactivation can arrive inside the
 	// same frame - a completion whose cascade tears this step down - and releasing here would undo the very boundary
 	// that makes post-completion work legal. Re-firing the hook would also tell a subclass it was Interrupted
 	// immediately after telling it it Completed.
 	if (LiveObjective && !LiveObjective->HasCompleted()) InterruptLiveObjective();
-	if (Run != ObjectiveRunSerial) return;
+	if (Run != ActivationSerial) return;
 	ReceivedRuntimeContext = FQuestObjectiveRuntimeContext{};
 	CompletionForwardParams = FQuestObjectiveActivationParams{};
 	Super::DeactivateInternal(InContextualTag);
@@ -129,7 +129,7 @@ void UQuestStep::DeactivateInternal(FGameplayTag InContextualTag)
 
 void UQuestStep::ResetTransientState()
 {
-	++ObjectiveRunSerial;
+	++ActivationSerial;
 	Super::ResetTransientState();
 	
 	// LiveObjective was a weak tie to the prior PIE's world - don't touch it (GC cleaned up the UObject), just
@@ -144,14 +144,14 @@ void UQuestStep::ResetTransientState()
 
 void UQuestStep::EndRun()
 {
-	const uint64 Run = ++ObjectiveRunSerial;
+	const uint64 Run = ++ActivationSerial;
 	if (LiveObjective && LiveObjective->HasCompleted())
 	{
 		UnregisterObjectiveFromQuestStateSubsystem(LiveObjective, GetWorld());
 		ReleaseLiveObjective();
 	}
 	else InterruptLiveObjective();
-	if (Run != ObjectiveRunSerial) return;
+	if (Run != ActivationSerial) return;
 	CompletionContext = FQuestObjectiveTriggerContext{};
 	ReceivedRuntimeContext = FQuestObjectiveRuntimeContext{};
 	CompletionForwardParams = FQuestObjectiveActivationParams{};
@@ -163,14 +163,14 @@ void UQuestStep::OnObjectiveComplete(FGameplayTag OutcomeTag, FName PathIdentity
 	UQuestObjective* const CompletingObjective = LiveObjective;
 	if (!CompletingObjective) return;
 
-	const uint64 Run = ObjectiveRunSerial;
+	const uint64 Run = ActivationSerial;
 	// The deactivation hook can inspect the completion data before the Step consumes it. It can also end or
 	// replace this run, in which case the old objective has already been released by its owner.
 	CompletingObjective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Completed);
 	if (LiveObjective != CompletingObjective) return;
 
 	UnregisterObjectiveFromQuestStateSubsystem(CompletingObjective, GetWorld());
-	const bool bCurrentRun = Run == ObjectiveRunSerial;
+	const bool bCurrentRun = Run == ActivationSerial;
 	if (bCurrentRun)
 	{
 		CompletionContext = CompletingObjective->TakeCompletionContext();
