@@ -994,19 +994,10 @@ FSimpleQuestSaveSnapshot UQuestStateSubsystem::CaptureSnapshot() const
 
 bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapshot)
 {
-	if (Snapshot.Version == FSimpleQuestSaveSnapshot::InvalidVersion || bApplyingSnapshot || bCapturingSnapshot) return false;
+	if (!FSimpleQuestSaveSnapshot::SupportsVersion(Snapshot.Version) || bApplyingSnapshot || bCapturingSnapshot) return false;
 	const TGuardValue<bool> Applying(bApplyingSnapshot, true);
 
-	if (Snapshot.Version != FSimpleQuestSaveSnapshot::CurrentVersion)
-	{
-		// Session A is single-version; future versions migrate here. Best-effort restore for now.
-		UE_LOG(LogSimpleQuestState, Warning, TEXT("ApplySnapshot: snapshot version %d != current %d - restoring best-effort"),
-			Snapshot.Version,
-			FSimpleQuestSaveSnapshot::CurrentVersion);
-	}
-	
-	// Applying a snapshot REPLACES the session rather than merging into it. The manager ends every live run here, while the
-	// facts those runs were built from are still in place, so nothing armed against the old state outlives it.
+	// Unsupported layouts must be rejected before replacing the current world.
 	++SessionGeneration;
 	OnSnapshotApplying.Broadcast();
 

@@ -2054,6 +2054,8 @@ struct FImportedRootsScenario : FDeferredEntry
 				Snapshot.ObjectiveStates = {{GetGuid(TEXT("Progress")), SavedObjective}};
 				Snapshot.DeferredActivations = {{GetGuid(TEXT("Receiver")), SavedActivation}};
 				Snapshot.DeferredEntryQueues.Reset();
+				Snapshot.Version = 1;
+				Snapshot.RequiredPlacements.Reset();
 				Snapshot.ActiveGraphs = {FSoftObjectPath(Imports[0]), FSoftObjectPath(Imports[1])};
 			}
 			FMemoryWriter Writer(Bytes);
@@ -2092,6 +2094,13 @@ struct FImportedRootsScenario : FDeferredEntry
 			{
 				auto* Progress = Cast<UCountingQuestObjective>(Objective(World, *Imports[Index], TEXT("Progress")));
 				Verify.TestTrue(TEXT("Only progress with a verified owner is restored"), Progress && Progress->GetCurrentElements() == (bAmbiguousLegacy ? 0 : Index + 1));
+			}
+			if (bAmbiguousLegacy)
+			{
+				FString Failure;
+				Verify.TestFalse(TEXT("A legacy slot without a unique owner cannot become playable"),
+					USimpleQuestBlueprintLibrary::IsQuestRestoreComplete(&World, Failure));
+				Verify.TestFalse(TEXT("A failed restore reports its reason"), Failure.IsEmpty());
 			}
 			Facts->AddFact(Solved);
 			bool bOrdered = true;
@@ -2539,6 +2548,8 @@ struct FCheckpointScenario : FDeferredEntry
 				Snapshot.DeferredActivations.Reset();
 				Snapshot.DeferredActivations.Add(Node->GetQuestGuid(), LegacyContext);
 				Snapshot.DeferredEntryQueues.Reset();
+				Snapshot.Version = 1;
+				Snapshot.RequiredPlacements.Reset();
 			}
 			FMemoryWriter Writer(Bytes);
 			const bool bTransferred = Transfer(Writer, Snapshot);

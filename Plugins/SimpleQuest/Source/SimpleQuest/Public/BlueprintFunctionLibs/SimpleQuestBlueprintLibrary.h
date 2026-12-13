@@ -378,6 +378,16 @@ public:
     UFUNCTION(BlueprintCallable, Category = "SimpleQuest|Save Load", meta = (WorldContext = "WorldContext", ExpandEnumAsExecs = "ReturnValue"))
     static EQuestSnapshotCaptureResult TryCaptureQuestState(const UObject* WorldContext, FSimpleQuestSaveSnapshot& OutSnapshot);
 
+    /** Strict capture for gameplay. Neither drains holds nor advances the graph. */
+    UFUNCTION(BlueprintCallable, Category = "SimpleQuest|Save Load", meta = (WorldContext = "WorldContext", ExpandEnumAsExecs = "ReturnValue"))
+    static EQuestSnapshotCaptureResult TryCaptureWithoutAdvancing(const UObject* WorldContext, FSimpleQuestSaveSnapshot& OutSnapshot);
+
+    /** A hold needs explicit release, unlike a transient operation completing on this tick. */
+    static bool HasActiveNarrativeHold(const UObject* WorldContext);
+
+    UFUNCTION(BlueprintPure, Category = "SimpleQuest|Save Load", meta = (WorldContext = "WorldContext"))
+    static bool IsQuestRestoreComplete(const UObject* WorldContext, FString& Failure);
+
     /**
      * Restore SimpleQuest from a snapshot loaded out of your save. Applies the saved facts + history, then rebuilds the
      * in-progress objectives for every questline graph the snapshot recorded - no need to know which assets were active.

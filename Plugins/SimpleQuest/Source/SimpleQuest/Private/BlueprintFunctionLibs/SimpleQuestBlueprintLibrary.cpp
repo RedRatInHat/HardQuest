@@ -349,6 +349,27 @@ FSimpleQuestSaveSnapshot USimpleQuestBlueprintLibrary::CaptureQuestState(const U
     return Snapshot;
 }
 
+EQuestSnapshotCaptureResult USimpleQuestBlueprintLibrary::TryCaptureWithoutAdvancing(const UObject* WorldContext, FSimpleQuestSaveSnapshot& OutSnapshot)
+{
+    OutSnapshot = FSimpleQuestSaveSnapshot{};
+    OutSnapshot.Version = FSimpleQuestSaveSnapshot::InvalidVersion;
+    auto* Manager = GetQuestManagerSubsystem(WorldContext);
+    return Manager ? Manager->TryCaptureState(OutSnapshot, false) : EQuestSnapshotCaptureResult::Unavailable;
+}
+
+bool USimpleQuestBlueprintLibrary::HasActiveNarrativeHold(const UObject* WorldContext)
+{
+    const auto* Manager = GetQuestManagerSubsystem(WorldContext);
+    return Manager && (!Manager->ActiveHolds.IsEmpty() || !Manager->ParkedActivations.IsEmpty());
+}
+
+bool USimpleQuestBlueprintLibrary::IsQuestRestoreComplete(const UObject* WorldContext, FString& Failure)
+{
+    auto* Manager = GetQuestManagerSubsystem(WorldContext);
+    Failure = Manager ? Manager->GetRestoreFailure() : FString(TEXT("Missing quest manager"));
+    return Manager && Manager->IsRestoreComplete();
+}
+
 EQuestSnapshotCaptureResult USimpleQuestBlueprintLibrary::TryCaptureQuestState(const UObject* WorldContext, FSimpleQuestSaveSnapshot& OutSnapshot)
 {
     OutSnapshot = FSimpleQuestSaveSnapshot{};

@@ -108,6 +108,14 @@ struct FQuestRestoreOperation
 	int32 ManualInFlight = 0;
 	bool bIndexed = false;
 	TMap<FGuid, FSoftObjectPath> LegacyOwners;
+	FString Failure;
+	TMap<FGuid, FQuestSavedPlacement> Required;
+	TMap<FGuid, FName> LegacySteps;
+	bool HasUnclaimedWork() const
+	{
+		return !Required.IsEmpty() || !LegacySteps.IsEmpty() || !Activations.IsEmpty()
+			|| !Objectives.IsEmpty() || !Completions.IsEmpty() || !Queues.IsEmpty();
+	}
 
 	UPROPERTY(Transient)
 	TMap<FGuid, FQuestObjectiveRuntimeContext> Activations;
@@ -402,6 +410,7 @@ protected:
 	virtual void StashPendingRestore(const TArray<FSoftObjectPath>& Graphs, const TMap<FGuid, FQuestObjectiveRuntimeContext>& Deferred,
 		const TMap<FGuid, FSimpleQuestObjectiveSaveState>& ObjectiveStates)
 	{
+		DisarmRestoreOnNextLevelLoad();
 		Restore = FQuestRestoreOperation{};
 		Restore.Pending = Graphs;
 		Restore.Roots = Graphs;
@@ -475,7 +484,15 @@ private:
 	friend class UQuestTriggerComponent;
 	friend class FQuestStateChange;
 	EQuestSnapshotCaptureResult SnapshotReadiness() const;
-	EQuestSnapshotCaptureResult TryCaptureState(FSimpleQuestSaveSnapshot& OutSnapshot);
+	EQuestSnapshotCaptureResult TryCaptureState(FSimpleQuestSaveSnapshot& OutSnapshot, bool bAdvanceHeld = true);
+	bool CaptureObligations(FSimpleQuestSaveSnapshot& Out) const;
+	bool ValidateObligations(const UQuestlineGraph& Definition, const FSoftObjectPath& Path);
+	FString GetRestoreFailure() const;
+	bool IsRestoreComplete() const
+	{
+		return !Restore.IsBusy() && !Restore.HasUnclaimedWork() && Restore.Failed.IsEmpty()
+			&& !bRestoreArmed && Restore.Failure.IsEmpty() && OperationDepth == 0;
+	}
 
 	void LoadCompiledDisplayIni() const;
 	
@@ -506,6 +523,9 @@ private:
 	// Definitions stay alive while a registration uses them, including after an editor recompile.
 	UPROPERTY(Transient)
 	TSet<TObjectPtr<UQuestlineGraph>> RegisteredDefinitions;
+	TSet<FSoftObjectPath> SessionRoots;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UQuestlineGraph>> RestartListeners;
 	void ReleaseRegistrations();
 
 	/** One active advancement hold. Plain struct, not reflected - it holds no UObject references, so GC has no stake. */

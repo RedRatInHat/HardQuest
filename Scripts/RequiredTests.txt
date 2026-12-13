@@ -398,8 +398,11 @@ SimpleQuest.Save.Entry.ImportedRoots.ImportedRootsLegacyReverse
 SimpleQuest.Save.Entry.ImportedRoots.ImportedRootsOwnTheirSaveState
 SimpleQuest.Save.Restore.ReplacedFromActivation
 SimpleQuest.Save.Restore.RequiredData
+SimpleQuest.Save.Schema.ActivePlacement
+SimpleQuest.Save.Schema.Continuation
 SimpleQuest.SaveLoad.ApplySnapshotRebuildsIndices
 SimpleQuest.SaveLoad.CountingObjectiveCaptureRestore
+SimpleQuest.SaveLoad.LegacyFile
 SimpleQuest.SaveLoad.SnapshotRoundTrip
 SimpleQuest.SaveLoad.UnflaggedFieldsStillPersist
 SimpleQuest.TagComposer.Classify

@@ -3,6 +3,8 @@
 
 #include "Subsystems/QuestManagerSubsystem.h"
 #include "Serialization/ArchiveReplaceObjectRef.h"
+#include "Quests/QuestPrereqRuleNode.h"
+#include "Quests/ActivationGroupListenerNode.h"
 #include "GameplayTagsManager.h"
 #include "SimpleQuestLog.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -187,10 +189,12 @@ EQuestSnapshotCaptureResult UQuestManagerSubsystem::SnapshotReadiness() const
     if (QuestStateSubsystem->bApplyingSnapshot || OperationDepth || bReplayingParkedActivations
         || !DeactivationCascades.IsEmpty() || !ChainRecursionTags.IsEmpty() || Restore.IsBusy() || !PendingQuestlineStarts.IsEmpty())
         return EQuestSnapshotCaptureResult::Busy;
+    if (Restore.HasUnclaimedWork() || !Restore.Failure.IsEmpty()) return EQuestSnapshotCaptureResult::Unavailable;
+    if (bRestoreArmed) return EQuestSnapshotCaptureResult::Busy;
     return EQuestSnapshotCaptureResult::Captured;
 }
 
-EQuestSnapshotCaptureResult UQuestManagerSubsystem::TryCaptureState(FSimpleQuestSaveSnapshot& OutSnapshot)
+EQuestSnapshotCaptureResult UQuestManagerSubsystem::TryCaptureState(FSimpleQuestSaveSnapshot& OutSnapshot, bool bAdvanceHeld)
 {
     using EResult = EQuestSnapshotCaptureResult;
     if (const auto Status = SnapshotReadiness(); Status != EResult::Captured) return Status;
@@ -199,12 +203,13 @@ EQuestSnapshotCaptureResult UQuestManagerSubsystem::TryCaptureState(FSimpleQuest
     const TGuardValue<bool> Capturing(QuestStateSubsystem->bCapturingSnapshot, true);
     const uint64 Session = GetSessionGeneration();
     // Replaying a held action can start or restore other graphs synchronously or asynchronously.
-    DrainAdvancementHoldsForCapture();
+    if (!bAdvanceHeld && (!ActiveHolds.IsEmpty() || !ParkedActivations.IsEmpty())) return EResult::Busy;
+    if (bAdvanceHeld) DrainAdvancementHoldsForCapture();
     if (const auto Status = SnapshotReadiness(); Status != EResult::Captured) return Status;
     if (Session != GetSessionGeneration()) return EResult::Busy;
 
     auto Candidate = QuestStateSubsystem->CaptureSnapshot();
-    Candidate.ActiveGraphs = GetKnownLoadedGraphPaths().Array();
+    if (!CaptureObligations(Candidate)) return EResult::Unavailable;
     CaptureDeferredQuestState(Candidate);
     Candidate.ObjectiveStates = CaptureObjectiveStates();
     if (const auto Status = SnapshotReadiness(); Status != EResult::Captured) return Status;
@@ -1082,6 +1087,14 @@ void UQuestManagerSubsystem::HandleSnapshotApplying()
     // A snapshot REPLACES the session. Every live objective, armed node, parked activation, and hold was built from the
     // state about to be swapped out, so end them first; the restore rebuilds whatever the snapshot says is live.
     EndAllQuestlineRuns();
+    // Passive listeners survive session replacement, with fresh subscriptions.
+    // Rebuilding a listener does not make its asset a dependency of the next save.
+    RestartListeners.Reset();
+    for (const auto& Pair : LoadedNodeInstances)
+    {
+        if (Pair.Value && (Pair.Value->IsA<UActivationGroupListenerNode>() || Pair.Value->IsA<UQuestPrereqRuleNode>()))
+            if (auto* Graph = GetRunRoot(*Pair.Value)) RestartListeners.AddUnique(Graph);
+    }
     ReleaseRegistrations();
 }
 
@@ -1100,6 +1113,7 @@ void UQuestManagerSubsystem::ReleaseRegistrations()
     LiveGraphsByIdentity.Reset();
     RegisteredQuestlines.Reset();
     RegisteredDefinitions.Reset();
+    SessionRoots.Reset();
     RegisteredQuestlineRewards.Reset();
     KnownLoadedGraphPaths.Reset();
     WarmingListenerPaths.Reset();
@@ -1112,6 +1126,8 @@ uint64 UQuestManagerSubsystem::GetSessionGeneration() const
 
 void UQuestManagerSubsystem::HandleSnapshotApplied()
 {
+    const auto Listeners = MoveTemp(RestartListeners);
+    for (const auto& Graph : Listeners) RegisterQuestlineGraph(Graph);
     // WorldState took the snapshot's facts in one bulk swap, which publishes no per-fact events, so nothing subscribed to a
     // fact channel woke for it. Let standing claims (prerequisite rules) re-check against what just arrived.
     TSet<UQuestNodeBase*> Visited;
@@ -1488,6 +1504,7 @@ void UQuestManagerSubsystem::ActivateQuestlineGraph(UQuestlineGraph* Graph, cons
     const FContinuation Operation{*this, Expected};
     RegisterQuestlineGraph(Graph);
     if (!Operation.IsCurrent()) return;
+    SessionRoots.Add(FSoftObjectPath(Graph));
     const FQuestlineRegistration& Registration = RegisteredQuestlines.FindChecked(Graph);
     const TArray<FName> EntryTags = Registration.EntryTags;
     const TArray<FName> EntryDeactivateTags = Registration.EntryDeactivateTags;
@@ -1636,11 +1653,128 @@ FGuid UQuestManagerSubsystem::GetNodeSaveKey(const UQuestNodeBase& Node) const
     return Owner ? MakeNodeSaveKey(Owner->SaveRoot, Node.GetQuestGuid()) : Node.GetQuestGuid();
 }
 
+bool UQuestManagerSubsystem::CaptureObligations(FSimpleQuestSaveSnapshot& Out) const
+{
+    // Warming the listener cache alone creates no save dependency.
+    TSet<FSoftObjectPath> Roots = SessionRoots;
+    for (const auto& Pair : LoadedNodeInstances)
+    {
+        const auto* Node = Pair.Value.Get();
+        if (!Node) continue;
+        const FGameplayTag Tag = Node->GetContextualTag();
+        const auto* Step = Cast<UQuestStep>(Node);
+        const bool Live = Step && Tag.IsValid() && FQuestLifecycleQuery::IsLive(WorldState, Tag);
+        const bool Offered = Tag.IsValid() && FQuestLifecycleQuery::IsPendingGiver(WorldState, Tag);
+        const bool Pending = Node->IsAwaitingPrerequisite();
+        const bool Completing = Tag.IsValid() && DeferredCompletions.Contains(Tag);
+        if (!Live && !Offered && !Pending && !Completing) continue;
+        const auto* Owner = RegisteredNodeOwners.Find(Node);
+        const auto Key = GetNodeSaveKey(*Node);
+        if (!Owner || !Key.IsValid() || Out.RequiredPlacements.Contains(Key))
+        {
+            UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Cannot identify active placement %s (%s)."), *Pair.Key.ToString(), *Key.ToString());
+            return false;
+        }
+        auto& Work = Out.RequiredPlacements.Add(Key);
+        Work.Root = Owner->SaveRoot;
+        Work.Placement = Node->GetQuestGuid();
+        Work.Route = Pair.Key;
+        Work.NodeClass = FSoftClassPath(Node->GetClass());
+        if (Step) Work.ObjectiveClass = FSoftClassPath(Step->GetQuestObjective().ToSoftObjectPath().ToString());
+        Work.bLive = Live;
+        Work.bOffered = Offered;
+        Work.bWaiting = Pending;
+        Work.bCompleting = Completing;
+        Roots.Add(Work.Root);
+    }
+    Out.ActiveGraphs = Roots.Array();
+    Out.ActiveGraphs.Sort([](const FSoftObjectPath& A, const FSoftObjectPath& B){ return A.ToString() < B.ToString(); });
+    return true;
+}
+
+bool UQuestManagerSubsystem::ValidateObligations(const UQuestlineGraph& Definition, const FSoftObjectPath& Path)
+{
+    auto Fail = [&](FGuid Key, const TCHAR* Reason)
+    {
+        Restore.Failed.Add(Path);
+        Restore.Failure = FString::Printf(TEXT("%s in %s, placement %s"), Reason, *Path.ToString(), *Key.ToString());
+        UE_LOG(LogSimpleQuestActivation, Warning, TEXT("%s"), *Restore.Failure);
+        return false;
+    };
+
+    TMap<FGuid, const UQuestNodeBase*> ByPlacement;
+    for (const auto& Pair : Definition.GetCompiledNodes())
+    {
+        if (!Pair.Value || !Pair.Value->GetQuestGuid().IsValid()) continue;
+        const auto Key = MakeNodeSaveKey(Path, Pair.Value->GetQuestGuid());
+        if (ByPlacement.Contains(Key) && (Restore.Required.Contains(Key) || Restore.LegacySteps.Contains(Key)))
+            return Fail(Key, TEXT("Ambiguous placement"));
+        ByPlacement.Add(Key, Pair.Value.Get());
+    }
+    TArray<FGuid> Matched;
+    for (const auto& Item : Restore.Required)
+    {
+        const auto& Saved = Item.Value;
+        if (Saved.Root != Path) continue;
+        const auto* Node = ByPlacement.FindRef(Item.Key);
+        if (!Node || Node->GetQuestGuid() != Saved.Placement)
+            return Fail(Item.Key, TEXT("Missing required placement"));
+        if (FSoftClassPath(Node->GetClass()) != Saved.NodeClass)
+            return Fail(Item.Key, TEXT("Incompatible node type"));
+        const auto* Step = Cast<UQuestStep>(Node);
+        if (Step && !Step->GetQuestObjective().IsNull() && Step->GetQuestObjective().ToSoftObjectPath() != Saved.ObjectiveClass)
+            return Fail(Item.Key, TEXT("Incompatible objective type"));
+        if ((Saved.bWaiting && !Restore.Activations.Contains(Item.Key)) ||
+            (Saved.bCompleting && !Restore.Completions.Contains(Item.Key)))
+            return Fail(Item.Key, TEXT("Missing pending work"));
+        if (Saved.bLive || Saved.bOffered)
+        {
+            FName Current;
+            for (const auto& Pair : Definition.GetCompiledNodes()) if (Pair.Value == Node) { Current = Pair.Key; break; }
+            const auto Tag = FGameplayTag::RequestGameplayTag(Current, false);
+            if (!Tag.IsValid() || (Saved.bLive && !FQuestLifecycleQuery::IsLive(WorldState, Tag))
+                || (Saved.bOffered && !FQuestLifecycleQuery::IsPendingGiver(WorldState, Tag)))
+                return Fail(Item.Key, TEXT("Required lifecycle not restored"));
+        }
+        Matched.Add(Item.Key);
+    }
+    for (const auto& Pair : ByPlacement)
+    {
+        if (!Restore.LegacySteps.Contains(Pair.Key)) continue;
+        if (!Pair.Value->IsA<UQuestStep>()) return Fail(Pair.Key, TEXT("Incompatible legacy step"));
+        Restore.LegacySteps.Remove(Pair.Key);
+    }
+    for (FGuid Key : Matched) Restore.Required.Remove(Key);
+    if (Restore.Failed.IsEmpty()) Restore.Failure.Reset();
+    return true;
+}
+
+FString UQuestManagerSubsystem::GetRestoreFailure() const
+{
+    if (!Restore.Failure.IsEmpty()) return Restore.Failure;
+    if (!Restore.Failed.IsEmpty())
+        return TEXT("Could not restore questline ") + Restore.Failed.CreateConstIterator()->ToString();
+    if (Restore.IsBusy() || bRestoreArmed) return {};
+    auto Unclaimed = [](const auto& Records)
+    {
+        return TEXT("Missing saved placement ") + Records.CreateConstIterator().Key().ToString();
+    };
+    if (!Restore.Required.IsEmpty()) return Unclaimed(Restore.Required);
+    if (!Restore.LegacySteps.IsEmpty()) return Unclaimed(Restore.LegacySteps);
+    if (!Restore.Activations.IsEmpty()) return Unclaimed(Restore.Activations);
+    if (!Restore.Queues.IsEmpty()) return Unclaimed(Restore.Queues);
+    if (!Restore.Completions.IsEmpty()) return Unclaimed(Restore.Completions);
+    if (!Restore.Objectives.IsEmpty()) return Unclaimed(Restore.Objectives);
+    return {};
+}
+
 void UQuestManagerSubsystem::RestoreQuestlineFromSavePath(UQuestlineGraph* Graph, const FSoftObjectPath& SavedPath)
 {
     TGuardValue<const FSoftObjectPath*> SourcePath(RestoringSaveRoot, &SavedPath);
     Restore.Failed.Remove(SavedPath);
+    if (!ValidateObligations(*Graph, SavedPath)) return;
     const uint64 Session = GetSessionGeneration();
+    SessionRoots.Add(FSoftObjectPath(Graph));
     RestoreQuestlineGraph(Graph);
     if (Session == GetSessionGeneration() && !RegisteredQuestlines.Contains(Graph))
     {
@@ -1695,6 +1829,12 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
                 break;
             }
             IndexLegacySaveOwners(*Root, RootPath, Owners);
+        }
+        for (const auto& Pair : Owners)
+        {
+            if (!Pair.Value.IsNull()) continue;
+            Restore.Failure = TEXT("Ambiguous legacy placement ") + Pair.Key.ToString() + TEXT(" in ") + SavedPath.ToString();
+            Restore.Failed.Add(SavedPath);
         }
         Restore.LegacyOwners = MoveTemp(Owners);
         Restore.bIndexed = true;
@@ -1873,6 +2013,7 @@ void UQuestManagerSubsystem::RestorePendingGraphs()
                 else
                 {
                     Restore.Failed.Add(Path);
+                    Restore.Failure = TEXT("Missing questline ") + Path.ToString();
                     UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Could not restore questline '%s'."), *Path.ToString());
                 }
                 if (--Batch->Remaining != 0) return;
@@ -1920,7 +2061,7 @@ void UQuestManagerSubsystem::HandleWorldInitForRestore(UWorld* World, const UWor
     // Target the GAME/PIE world only (skip editor/preview/inactive), and skip the world we armed IN - its init already
     // fired before we armed, so the next fresh game-world init is the OpenLevel target.
     if (World->WorldType != EWorldType::Game && World->WorldType != EWorldType::PIE) return;
-    if (World == ArmedFromWorld.Get()) return;
+    if (World == ArmedFromWorld.Get() || World->GetGameInstance() != GetGameInstance()) return;
 
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("HandleWorldInitForRestore: target world '%s' initialized - flushing pending restore next tick."),
         *World->GetName());
@@ -1930,7 +2071,11 @@ void UQuestManagerSubsystem::HandleWorldInitForRestore(UWorld* World, const UWor
     // Defer one tick so the loaded world is fully current before objectives rebuild in it - a hot-loaded graph would
     // otherwise restore synchronously during world init, before the game instance's world pointer settles.
     FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this,
-        [this](float) { RestorePendingGraphs(); return false; }));
+        [this, Generation = GetSessionGeneration(), Target = TWeakObjectPtr<UWorld>(World)](float)
+        {
+            if (Generation == GetSessionGeneration() && Target.IsValid() && Target.Get() == GetWorld()) RestorePendingGraphs();
+            return false;
+        }));
 }
 
 TMap<FGuid, FQuestObjectiveRuntimeContext> UQuestManagerSubsystem::CaptureDeferredActivations() const
@@ -1996,6 +2141,8 @@ void UQuestManagerSubsystem::CaptureDeferredQuestState(FSimpleQuestSaveSnapshot&
 void UQuestManagerSubsystem::StashPendingRestore(const FSimpleQuestSaveSnapshot& Snapshot)
 {
     StashPendingRestore(Snapshot.ActiveGraphs, Snapshot.DeferredActivations, Snapshot.ObjectiveStates);
+    Restore.Required = Snapshot.RequiredPlacements;
+    Restore.LegacySteps = Snapshot.RequiredSteps;
     Restore.Queues = Snapshot.DeferredEntryQueues;
     Restore.Completions = Snapshot.DeferredCompletions;
 }

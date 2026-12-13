@@ -4,6 +4,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
 #include "Engine/GameInstance.h"
 #include "Kismet/GameplayStatics.h"
 #include "UObject/GCObjectScopeGuard.h"
@@ -67,6 +68,22 @@ namespace
  * This is SERIALIZATION FIDELITY, not SaveGame-flag discipline - the flag is not consulted on this path at all, which
  * is what the next test pins down.
  */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestLegacyFileRead, "SimpleQuest.SaveLoad.LegacyFile", SaveLoadTestFlags)
+bool FQuestLegacyFileRead::RunTest(const FString&)
+{
+	// Serialized by the v1 SnapshotRoundTrip fixture on UE 5.8.4 before changing the schema.
+	const FString Path = FPaths::ProjectDir() / TEXT("Scripts/Fixtures/HardQuest-v1.sav");
+	TArray<uint8> Data;
+	if (!TestTrue(TEXT("Read existing save"), FFileHelper::LoadFileToArray(Data, *Path))) return false;
+	const auto* Save = Cast<UQuickStartSaveGame>(UGameplayStatics::LoadGameFromMemory(Data));
+	if (!TestNotNull(TEXT("Recover original save object"), Save)) return false;
+	const auto* State = Save->Snapshot.ObjectiveStates.Find(TestStepGuid);
+	TestEqual(TEXT("Actual version on disk"), Save->Snapshot.Version, 1);
+	TestEqual(TEXT("Saved fact"), Save->Snapshot.WorldFacts.FindRef(Tag_Channel_QuestGiven.GetTag()), 3);
+	TestTrue(TEXT("Counter survived schema bump"), State && State->CurrentElements == 3 && State->MaxElements == 7);
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSimpleQuestSaveLoad_SnapshotRoundTrip,
 	"SimpleQuest.SaveLoad.SnapshotRoundTrip", SaveLoadTestFlags)
 bool FSimpleQuestSaveLoad_SnapshotRoundTrip::RunTest(const FString& Parameters)

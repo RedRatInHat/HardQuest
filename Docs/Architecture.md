@@ -31,17 +31,32 @@ SimpleQuest is an event-driven progression framework. Systems publish tagged eve
 
 ## Compiler
 
-Editor-side compilation translates authored graphs into runtime node instances and compiled Gameplay Tags, registered native at game start. The compiler is factory-registered via `ISimpleQuestEditorModule::RegisterCompilerFactory` - subclass `FQuestlineGraphCompiler` and register your factory to replace the pipeline wholesale. The default compiler supports LinkedQuestline expansion, named outcomes, prerequisite expression flattening, and cross-graph signal resolution.
+Editor-side compilation translates authored graphs into node definitions and compiled Gameplay Tags, registered native at game start. The compiler is factory-registered via `ISimpleQuestEditorModule::RegisterCompilerFactory` - subclass `FQuestlineGraphCompiler` and register your factory to replace the pipeline wholesale. The default compiler supports LinkedQuestline expansion, named outcomes, prerequisite expression flattening, and cross-graph signal resolution.
 
 ## Runtime
 
 `UQuestManagerSubsystem` orchestrates activation, deactivation, prerequisite monitoring, and quest lifecycle events. Scoped to `GameInstance` so quest state persists across level transitions. Every quest node carries a stable `QuestGuid` (save identity) and `QuestTag` (routing identity) - GUIDs survive rename operations, tags resolve to specific nodes on load.
+
+A manager instantiates the nodes and reward objects for its own game instance. Existing runs keep their registered instances when an asset is compiled again. A new session releases registrations and builds its own instances. A late completion belongs to the activation that initiated it.
+
+### Checkpoints
+
+- Use `TryCaptureWithoutAdvancing` for player saves. Only `Captured` returns a writable snapshot. `Busy` preserves narrative holds. Wait until their owners release them before requesting another checkpoint. `Unavailable` requires diagnosis. The legacy `TryCaptureQuestState` deliberately drains advancement holds.
+- New snapshots use version 2. QuickStart writes `<slot>.v2` and looks for that slot first. Version 1 remains readable for unambiguous placements. An omitted version in a legacy UE archive means 1. An unknown version is rejected before state replacement.
+- `TryApplyQuestSnapshot` confirms acceptance of the data. After reopening the map or calling `RestoreQuestGraphs`, check `IsQuestRestoreComplete` before enabling gameplay. False with an empty reason means work is pending. A failure reason identifies incompatible or missing work. Keep the last usable slot until recovery succeeds.
+- A saved placement belongs to a graph root and a stable GUID. An independent new branch is allowed. Removing a required step or replacing its type requires a content migration or explicit rejection. The loader does not choose a replacement step.
 
 ## Coordination layer (SimpleCore)
 
 `USignalSubsystem` and `UWorldStateSubsystem` provide the underlying tag routing and fact storage. SimpleQuest is a consumer of these subsystems - it does not implement its own event bus or state store. Any system in your project can use the same coordination primitives without touching SimpleQuest.
 
 ---
+
+### Delivery during callbacks
+
+A publication snapshots its candidates and checks each handle again before dispatch. Removing a listener takes effect immediately. New subscriptions participate in the next publication, including a nested one. One object and method normally receive one eligible delivery. Use `SubscribeMessageForRole` when the same handler represents independent roles. With `bAllChannels`, this rule applies per unique input channel.
+
+Fact subscriptions install their live handle before replaying existing state. Removing it cancels pending catch-up. A new publication supersedes a queued replay for that fact.
 
 ## Two-Plugin Architecture
 
