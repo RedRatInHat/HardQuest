@@ -88,6 +88,9 @@ public:
      */
     void RemoveFact(FGameplayTag Tag, EFactBroadcastMode BroadcastMode = EFactBroadcastMode::BoundaryOnly);
 
+    /** Release an owner's contributions together. Only the last owner crosses the removal boundary. */
+    void RemoveFactContributions(FGameplayTag Tag, int32 Amount, EFactBroadcastMode BroadcastMode = EFactBroadcastMode::BoundaryOnly);
+
     /**
      * Removes the fact entirely regardless of count. Publishes FWorldStateFactRemovedEvent if the fact was present. Use
      * for hard resets; prefer RemoveFact for paired add/remove patterns.

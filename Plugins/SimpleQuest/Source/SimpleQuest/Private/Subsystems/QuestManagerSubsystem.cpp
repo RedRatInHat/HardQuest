@@ -861,28 +861,35 @@ void UQuestManagerSubsystem::ClearPathFactAcrossPerspectives(FGameplayTag InputT
     UQuestStateSubsystem* StateSubsystem = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestStateSubsystem>() : nullptr;
 
     const FGameplayTag CanonicalFact = FQuestTagComposer::ResolvePathFactTag(CanonicalTag, PathIdentity);
-    if (CanonicalFact.IsValid())
-    {
-        if (StateSubsystem) StateSubsystem->ClearPathFactWriteEventID(CanonicalFact);
-        WorldState->ClearFact(CanonicalFact);
-    }
-    if (!IsCurrentRun(Run)) return;
+    if (!CanonicalFact.IsValid()) return;
 
-    if (Instance)
+    // An asset can run directly AND be the projection of several placements. Only release
+    // this run's contribution. The saved fact counts already contain the necessary ledger.
+    int32 Owned = WorldState->GetFactValue(CanonicalFact);
+    if (StateSubsystem)
     {
-        for (const FGameplayTag& AliasTag : Instance->GetAssetScopedAliasTags())
+        for (const FGameplayTag Context : StateSubsystem->ResolveCanonicalTags(CanonicalTag))
         {
-            if (AliasTag.IsValid() && AliasTag != CanonicalTag)
-            {
-                const FGameplayTag AliasFact = FQuestTagComposer::ResolvePathFactTag(AliasTag, PathIdentity);
-                if (AliasFact.IsValid())
-                {
-                    if (StateSubsystem) StateSubsystem->ClearPathFactWriteEventID(AliasFact);
-                    WorldState->ClearFact(AliasFact);
-                    if (!IsCurrentRun(Run)) return;
-                }
-            }
+            if (Context != CanonicalTag)
+                Owned -= WorldState->GetFactValue(FQuestTagComposer::ResolvePathFactTag(Context, PathIdentity));
         }
+    }
+    if (Owned <= 0) return;
+
+    auto Release = [&](FGameplayTag Fact)
+    {
+        if (!Fact.IsValid()) return;
+        if (StateSubsystem && WorldState->GetFactValue(Fact) <= Owned)
+            StateSubsystem->ClearPathFactWriteEventID(Fact);
+        WorldState->RemoveFactContributions(Fact, Owned);
+    };
+    Release(CanonicalFact);
+    if (!IsCurrentRun(Run) || !Instance) return;
+    for (const FGameplayTag Alias : Instance->GetAssetScopedAliasTags())
+    {
+        if (Alias.IsValid() && Alias != CanonicalTag)
+            Release(FQuestTagComposer::ResolvePathFactTag(Alias, PathIdentity));
+        if (!IsCurrentRun(Run)) return;
     }
 }
 

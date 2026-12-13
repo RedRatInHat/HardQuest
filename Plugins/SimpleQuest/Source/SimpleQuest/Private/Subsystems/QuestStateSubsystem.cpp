@@ -159,28 +159,15 @@ bool UQuestStateSubsystem::HasAnyQuestResolvedWith(FGameplayTag OutcomeTag) cons
 
 int32 UQuestStateSubsystem::GetResolutionCount(FGameplayTag QuestTag) const
 {
-	int32 Total = 0;
-	for (const FGameplayTag& Tag : ResolveCanonicalTags(QuestTag))
-	{
-		if (const FQuestResolutionRecord* Record = QuestResolutions.Find(Tag))
-		{
-			Total += Record->GetCount();
-		}
-	}
-	return Total;
+    // ForEachPerspective already materializes events in arrival order, including direct use of the asset.
+    const auto* Record = QuestResolutions.Find(QuestTag);
+    return Record ? Record->GetCount() : 0;
 }
 
 TArray<FQuestResolutionEntry> UQuestStateSubsystem::GetResolutionHistory(FGameplayTag QuestTag) const
 {
-	TArray<FQuestResolutionEntry> Result;
-	for (const FGameplayTag& Tag : ResolveCanonicalTags(QuestTag))
-	{
-		if (const FQuestResolutionRecord* Record = QuestResolutions.Find(Tag))
-		{
-			Result.Append(Record->History);
-		}
-	}
-	return Result;
+    const auto* Record = QuestResolutions.Find(QuestTag);
+    return Record ? Record->History : TArray<FQuestResolutionEntry>();
 }
 
 void UQuestStateSubsystem::RecordActivationRefusal(FGameplayTag QuestTag, EQuestActivationBlocker Reason, double RefusalTime)
@@ -263,28 +250,15 @@ bool UQuestStateSubsystem::HasEnteredFrom(FGameplayTag QuestTag, FName EntrySour
 
 int32 UQuestStateSubsystem::GetEntryCount(FGameplayTag QuestTag) const
 {
-	int32 Total = 0;
-	for (const FGameplayTag& Tag : ResolveCanonicalTags(QuestTag))
-	{
-		if (const FQuestEntryRecord* Record = QuestEntries.Find(Tag))
-		{
-			Total += Record->GetCount();
-		}
-	}
-	return Total;
+    // ForEachPerspective already materializes events in arrival order, including direct use of the asset.
+    const auto* Record = QuestEntries.Find(QuestTag);
+    return Record ? Record->GetCount() : 0;
 }
 
 TArray<FQuestEntryArrival> UQuestStateSubsystem::GetEntryHistory(FGameplayTag QuestTag) const
 {
-	TArray<FQuestEntryArrival> Result;
-	for (const FGameplayTag& Tag : ResolveCanonicalTags(QuestTag))
-	{
-		if (const FQuestEntryRecord* Record = QuestEntries.Find(Tag))
-		{
-			Result.Append(Record->History);
-		}
-	}
-	return Result;
+    const auto* Record = QuestEntries.Find(QuestTag);
+    return Record ? Record->History : TArray<FQuestEntryArrival>();
 }
 
 FQuestEntryArrival UQuestStateSubsystem::GetLatestEntry(FGameplayTag QuestTag) const

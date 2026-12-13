@@ -345,7 +345,7 @@ public:
 	 * Pointer-returning APIs (GetQuestResolution, GetQuestEntry) and "latest" / "single instance" APIs
 	 * (GetLatestResolution, GetLastGiverActor, etc.) intentionally stay direct-only - cross-asset semantics for
 	 * "the single record" are ambiguous with multiple placements. Callers wanting cross-asset visibility use the
-	 * predicate / aggregate APIs (HasResolvedWith, GetResolutionHistory, etc.).
+	 * predicate APIs. Histories are already materialized per perspective and must be read directly.
 	 */
 	TArray<FGameplayTag> ResolveCanonicalTags(FGameplayTag InputTag) const;
 	

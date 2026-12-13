@@ -3240,6 +3240,7 @@ bool FQuestTriggerPlacementTest::RunTest(const FString&)
 	auto* First = StartFirst(*Child.Graph);
 	if (!First) return false;
 	First->ObjectiveClass = UQuestEditingObjectiveProbe::StaticClass();
+	SetReplay(*Child.Graph, true);
 	First->TargetClasses.Add(TSoftClassPtr<AActor>(AActor::StaticClass()));
 	FQuestlineGraphCompiler Compiler;
 	if (!Compiler.Compile(Child.Graph)) return false;
@@ -3289,6 +3290,16 @@ bool FQuestTriggerPlacementTest::RunTest(const FString&)
 			FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Channel.QuestTrigger")), FQuestTriggerFiredEvent(Trigger->GetOwner()));
 	});
 	// Start the standalone child before its name is also registered as an alias of both placements.
+	// HQ-IDENTITY. Reset one contributor while its sibling still owns the same outcome.
+	const auto Outcome = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	const auto Sibling = StepTag(*Right.Graph, TEXT("Placement.First"));
+	auto HasPath = [&](FGameplayTag Tag) { return Game.Instance->GetSubsystem<UWorldStateSubsystem>()->HasFact(
+		FQuestTagComposer::ResolvePathFactTag(Tag, Outcome.GetTagName())); };
+	if (!CompleteInstance(Probe(Left.Graph), Outcome) || !CompleteInstance(Probe(Right.Graph), Outcome)) return false;
+	if (!TestTrue(TEXT("Both placements contributed"), HasPath(Local) && HasPath(Sibling) && HasPath(Alias))) return false;
+	USimpleQuestBlueprintLibrary::ActivateQuest(Game.World, Local);
+	TestTrue(TEXT("Only the restarted placement drops its path"), !HasPath(Local) && HasPath(Sibling) && HasPath(Alias));
+
 	USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
 	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Child.Graph);
 	auto* Standalone = Cast<UQuestEditingObjectiveProbe>(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Game.World, Alias));

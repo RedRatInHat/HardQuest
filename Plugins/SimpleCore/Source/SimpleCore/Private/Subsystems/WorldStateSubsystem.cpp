@@ -32,11 +32,18 @@ void UWorldStateSubsystem::AddFact(const FGameplayTag Tag, const EFactBroadcastM
 
 void UWorldStateSubsystem::RemoveFact(const FGameplayTag Tag, const EFactBroadcastMode BroadcastMode)
 {
-	int32* Count = WorldFacts.Find(Tag);
-	if (!Count || *Count <= 0) return;
+	RemoveFactContributions(Tag, 1, BroadcastMode);
+}
 
-	const bool bReachedZero = (--(*Count) == 0);
+void UWorldStateSubsystem::RemoveFactContributions(FGameplayTag Tag, int32 Amount, EFactBroadcastMode BroadcastMode)
+{
+	int32* Count = WorldFacts.Find(Tag);
+	if (!Count || *Count <= 0 || Amount <= 0) return;
+
+	const int32 Remaining = FMath::Max(0, *Count - Amount);
+	const bool bReachedZero = Remaining == 0;
 	if (bReachedZero) WorldFacts.Remove(Tag);
+	else *Count = Remaining;
 
 	const bool bShouldBroadcast = BroadcastMode == EFactBroadcastMode::Always || (BroadcastMode == EFactBroadcastMode::BoundaryOnly && bReachedZero);
 	if (bShouldBroadcast)
@@ -48,7 +55,7 @@ void UWorldStateSubsystem::RemoveFact(const FGameplayTag Tag, const EFactBroadca
 	}
 	UE_LOG(LogSimpleCore, Verbose, TEXT("WorldState::RemoveFact: '%s' remaining=%d broadcast=%s"),
 		*Tag.ToString(),
-		bReachedZero ? 0 : *Count,
+		Remaining,
 		bShouldBroadcast ? TEXT("yes") : TEXT("no"));
 
 	OnAnyFactChanged.Broadcast();

@@ -136,6 +136,10 @@ class UQuestEditingObjectiveProbe : public UCountingQuestObjective
 	GENERATED_BODY()
 public:
 	static inline int32 Activations = 0;
+	virtual TArray<FGameplayTag> GetPossibleOutcomes() const override
+	{
+		return { FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")) };
+	}
 	static inline TFunction<void()> OnNextRestore;
 	TFunction<void()> OnCompletedDeactivation;
 	TFunction<void()> OnInterruptedDeactivation;
