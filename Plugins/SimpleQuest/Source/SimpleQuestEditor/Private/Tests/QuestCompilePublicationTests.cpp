@@ -15,6 +15,8 @@
 #include "Components/QuestGiverComponent.h"
 #include "Components/QuestObserverComponent.h"
 #include "Components/QuestTriggerComponent.h"
+#include "BlueprintAsync/QuestLifecycleObserver.h"
+#include "Quests/QuestPrereqRuleNode.h"
 #include "Subsystems/QuestManagerSubsystem.h"
 #include "Components/QuestRewardRecipientComponent.h"
 #include "EdGraph/EdGraph.h"
@@ -4751,6 +4753,7 @@ bool FQuestReplayOwnership::RunTest(const FString&)
 	using namespace QuestCompilePublicationTests;
 	FCountingGraph Graph;
 	if (!Graph.Build()) return false;
+	for (bool Async : {false, true})
 	for (bool Cancel : {false,true})
 	{
 		const FQuestWorld Game;
@@ -4767,13 +4770,27 @@ bool FQuestReplayOwnership::RunTest(const FString&)
 			SawActivation = true;
 			if (Cancel) USimpleQuestBlueprintLibrary::DeactivateQuest(Game.World, Graph.Tag);
 		};
-		Observer->OnQuestActivated.AddDynamic(Events.Get(), &UQuestEditingStartObserver::OnObservedActivation);
-		Observer->OnQuestStarted.AddDynamic(Events.Get(), &UQuestEditingStartObserver::OnObservedStart);
-		Owner->AddInstanceComponent(Observer);
-		Observer->RegisterComponent();
-		if (!Observer->HasBeenInitialized()) static_cast<UActorComponent*>(Observer)->InitializeComponent();
-		if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
-		Game.World->GetTimerManager().Tick(0.01f);
+		if (Async)
+		{
+			TStrongObjectPtr<UQuestLifecycleObserver> Watch(NewObject<UQuestLifecycleObserver>());
+			Watch->InitFromFactory(Game.World, Graph.Tag, static_cast<int32>(EQuestEventTypes::Activated)
+				| static_cast<int32>(EQuestEventTypes::Started), FSignalRoutingDefaults::ExactOnly);
+			Watch->OnActivated.AddDynamic(Events.Get(), &UQuestEditingStartObserver::OnObservedActivation);
+			Watch->OnStarted.AddDynamic(Events.Get(), &UQuestEditingStartObserver::OnObservedStart);
+			Watch->Activate();
+			Game.World->GetTimerManager().Tick(0.01f);
+			Watch->Cancel();
+		}
+		else
+		{
+			Observer->OnQuestActivated.AddDynamic(Events.Get(), &UQuestEditingStartObserver::OnObservedActivation);
+			Observer->OnQuestStarted.AddDynamic(Events.Get(), &UQuestEditingStartObserver::OnObservedStart);
+			Owner->AddInstanceComponent(Observer);
+			Observer->RegisterComponent();
+			if (!Observer->HasBeenInitialized()) static_cast<UActorComponent*>(Observer)->InitializeComponent();
+			if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
+			Game.World->GetTimerManager().Tick(0.01f);
+		}
 		TestTrue(TEXT("Catch-up ran"), SawActivation);
 		TestEqual(TEXT("No stale Started after cancellation"), Events->Starts, Cancel ? 0 : 1);
 		TestTrue(TEXT("Live state agrees"), (Graph.Get(Game) != nullptr) != Cancel);
@@ -5025,6 +5042,89 @@ bool FQuestMissingOwnerTest::RunTest(const FString&)
 	API::RestoreQuestState(Game.World, Saved);
 	TestTrue(TEXT("Live facts without any responsible placement block capture"),
 		API::TryCaptureWithoutAdvancing(Game.World, Probe) != EQuestSnapshotCaptureResult::Captured);
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestForeignHoldTest, "SimpleQuest.Ownership.HoldAuthority", QuestCompilePublicationTests::Flags)
+bool FQuestForeignHoldTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	const FQuestWorld First, Second;
+	const auto Mine = API::HoldQuestAdvancement(First.World, Graph.Tag, TEXT("First"), true);
+	const auto Theirs = API::HoldQuestAdvancement(Second.World, Graph.Tag, TEXT("Second"), true);
+	if (!Mine.IsValid() || !Theirs.IsValid()) return false;
+	auto* Other = Second.Instance->GetSubsystem<UQuestManagerSubsystem>();
+	API::ReleaseQuestAdvancement(Second.World, Mine);
+	TestTrue(TEXT("A hold belongs to the issuing game"), Other->HasOutstandingAdvancement());
+	API::ReleaseQuestAdvancement(First.World, Mine);
+	API::ReleaseQuestAdvancement(Second.World, Theirs);
+	TestFalse(TEXT("Each owner can release its own hold"), Other->HasOutstandingAdvancement());
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRevocationDirectTest, "SimpleQuest.Ownership.DirectCommandsInCleanup", QuestCompilePublicationTests::Flags)
+bool FQuestRevocationDirectTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph A, B;
+	if (!A.Build(UQuestEditingObjectiveProbe::StaticClass()) || !B.Build()) return false;
+	const FQuestWorld Game;
+	auto* Objective = Cast<UQuestEditingObjectiveProbe>(A.Start(Game));
+	auto* Other = B.Start(Game);
+	if (!Objective || !Other) return false;
+	bool Cleanup = false;
+	Objective->OnInterruptedDeactivation = [&]
+	{
+		Cleanup = true;
+		API::EndQuestlineRun(Game.World, B.Source.Graph);
+		const auto Hold = API::HoldQuestAdvancement(Game.World, B.Tag, TEXT("Retired"), true);
+		TestFalse(TEXT("Retired objective cannot allocate new work"), Hold.IsValid());
+	};
+	API::DeactivateQuest(Game.World, A.Tag);
+	TestTrue(TEXT("Ran cleanup"), Cleanup);
+	TestTrue(TEXT("Retirement cannot terminate another run"), B.Get(Game) == Other);
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRuleCycleTest, "SimpleQuest.Ownership.RuleCycle", QuestCompilePublicationTests::Flags)
+bool FQuestRuleCycleTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	FCountingGraph A, B;
+	if (!A.Build() || !B.Build()) return false;
+	FGameplayTag Left, Right, External;
+	const FString Prefix = TEXT("SimpleQuest.Automation.") + UniqueName();
+	const FScopedFixtureGameplayTags Tags(TEXT("SimpleQuest"), TEXT("SimpleQuest"),
+		{{Left, *(Prefix + TEXT(".Left"))}, {Right, *(Prefix + TEXT(".Right"))}, {External, *(Prefix + TEXT(".Input"))}});
+	// Simulate independently cooked definitions. Neither asset alone contains a cycle.
+	auto Install = [](UQuestlineGraph& Definition, FGameplayTag Output, FGameplayTag Input)
+	{
+		auto* Rule = NewObject<UQuestPrereqRuleNode>(&Definition);
+		*FindFProperty<FStructProperty>(Rule->GetClass(), TEXT("GroupTag"))->ContainerPtrToValuePtr<FGameplayTag>(Rule) = Output;
+		auto& Expression = *FindFProperty<FStructProperty>(Rule->GetClass(), TEXT("Expression"))->ContainerPtrToValuePtr<FPrerequisiteExpression>(Rule);
+		Expression.RootIndex = Expression.AddFactLeaf(Input);
+		using FNodes = TMap<FName, TObjectPtr<UQuestNodeBase>>;
+		auto* Nodes = FindFProperty<FMapProperty>(Definition.GetClass(), TEXT("CompiledNodes"))->ContainerPtrToValuePtr<FNodes>(&Definition);
+		Nodes->Add(Output.GetTagName(), Rule);
+	};
+	Install(*A.Source.Graph, Left, Right);
+	Install(*B.Source.Graph, Right, Left);
+	const FQuestWorld Game;
+	if (!TestNotNull(TEXT("First dependency is acyclic"), A.Start(Game))) return false;
+	TestNull(TEXT("A cross-root cycle is rejected before its first live step"), B.Start(Game));
+	TestNotNull(TEXT("A rejected graph leaves the first root live"), A.Get(Game));
+	Install(*B.Source.Graph, Right, External);
+	const FQuestWorld Fresh;
+	if (!A.Start(Fresh) || !B.Start(Fresh)) return false;
+	auto* Facts = Fresh.Instance->GetSubsystem<UWorldStateSubsystem>();
+	Facts->AddFact(External);
+	TestTrue(TEXT("Acyclic rules still propagate"), Facts->HasFact(Left));
+	Facts->RemoveFact(External);
+	TestFalse(TEXT("Removing an input withdraws the derived fact"), Facts->HasFact(Left));
 	return !HasAnyErrors();
 }
 

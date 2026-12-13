@@ -158,7 +158,9 @@ SimpleQuest.Ordering.SiblingFallsToLayoutThenName
 SimpleQuest.Ordering.SortIsIndependentOfInputOrder
 SimpleQuest.Ordering.UnstartedDoesNotCompareOnArrival
 SimpleQuest.Ownership.Contributions
+SimpleQuest.Ownership.DirectCommandsInCleanup
 SimpleQuest.Ownership.EffectIsolation
+SimpleQuest.Ownership.HoldAuthority
 SimpleQuest.Ownership.LateObserver
 SimpleQuest.Ownership.MissingOwner
 SimpleQuest.Ownership.OfferAdmission
@@ -166,6 +168,7 @@ SimpleQuest.Ownership.ReplyLifetime
 SimpleQuest.Ownership.RequiredProgress
 SimpleQuest.Ownership.Revocation
 SimpleQuest.Ownership.RoundTrip
+SimpleQuest.Ownership.RuleCycle
 SimpleQuest.Ownership.SignalDelivery
 SimpleQuest.Ownership.StartReservation
 SimpleQuest.Ownership.TriggerProjection
