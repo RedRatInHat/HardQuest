@@ -4,6 +4,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Resolver/QuestGraphStaging.h"
+#include "Objectives/Examples/InteractAllTargetsObjective.h"
 #include "Misc/EngineVersionComparison.h"
 #include "UObject/UObjectHash.h"
 #include "Debug/QuestPIEDebugChannel.h"
@@ -3165,7 +3166,7 @@ bool FQuestRestoreObligationsTest::RunTest(const FString&)
 
 namespace QuestCompilePublicationTests
 {
-	static UQuestTriggerComponent* SpawnTrigger(UWorld& World, const FGameplayTagContainer& Watched)
+	static UQuestTriggerComponent* SpawnTrigger(UWorld& World, const FGameplayTagContainer& Watched, bool AdvanceFrame = true)
 	{
 		auto* Owner = World.SpawnActor<AActor>();
 		auto* Trigger = NewObject<UQuestTriggerComponent>(Owner);
@@ -3174,7 +3175,7 @@ namespace QuestCompilePublicationTests
 		Trigger->RegisterComponent();
 		if (!Trigger->HasBeenInitialized()) static_cast<UActorComponent*>(Trigger)->InitializeComponent();
 		if (!Owner->HasActorBegunPlay()) Owner->DispatchBeginPlay();
-		World.GetTimerManager().Tick(0.01f);
+		if (AdvanceFrame) World.GetTimerManager().Tick(0.01f);
 		return Trigger;
 	}
 }
@@ -4712,6 +4713,10 @@ bool FQuestOwnershipRoundTripTest::RunTest(const FString&)
 		}
 	};
 	Check(Game);
+	if (!TestTrue(TEXT("One group key names multiple owners"),
+		Game.Instance->GetSubsystem<UQuestStateSubsystem>()->ResolveCanonicalTags(Tags[0]).Num() > 1)) return false;
+	API::ResetQuestRunState(Game.World, Tags[0]);
+	Check(Game);
 	const auto Data = API::CaptureQuestState(Game.World);
 	const FQuestWorld Next;
 	if (!RestoreChecked(*this, Next.World, Data)) return false;
@@ -4878,6 +4883,27 @@ bool FQuestMissingProgressTest::RunTest(const FString&)
 	const FQuestWorld Healthy;
 	if (!RestoreChecked(*this, Healthy.World, Data)) return false;
 	TestTrue(TEXT("Control restores 2/3"), Graph.Get(Healthy) && Graph.Get(Healthy)->GetCurrentElements() == 2);
+	// A v3 record is not admissible unless its exact placement declares the work.
+	// Every failure must precede replacing the live world, including surplus records.
+	for (int32 Kind = 0; Kind != 4; ++Kind)
+	{
+		auto Candidate = Data;
+		const auto Key = FGuid::NewGuid();
+		switch (Kind)
+		{
+		case 0: Candidate.DeferredActivations.Add(Key); break;
+		case 1: Candidate.DeferredEntryQueues.Add(Key); break;
+		case 2: Candidate.DeferredCompletions.Add(Key); break;
+		case 3: Candidate.ObjectiveStates.Add(Key); break;
+		}
+		const FQuestWorld Active;
+		auto* Original = Graph.Start(Active);
+		if (!Original) return false;
+		Original->SetCurrentElements(1);
+		const auto Message = FString::Printf(TEXT("Surplus work kind %d rejected before commit"), Kind);
+		TestFalse(Message, API::TryApplyQuestSnapshot(Active.World, Candidate, false));
+		TestTrue(Message + TEXT(" preserves owner"), Graph.Get(Active) == Original && Original->GetCurrentElements() == 1);
+	}
 	Data.ObjectiveStates.Reset();
 	const FQuestWorld Broken;
 	API::RestoreQuestState(Broken.World, Data);
@@ -4949,6 +4975,12 @@ bool FQuestEarlyGiverTest::RunTest(const FString&)
 	const auto* Step = Live ? Live->GetTypedOuter<UQuestStep>() : nullptr;
 	TestTrue(TEXT("The original instigator is still the player"), Step &&
 		Step->GetReceivedRuntimeContext().IncomingParams.Instigator == PlayerRequest.Instigator);
+	Facts->RemoveFact(Required);
+	TestTrue(TEXT("Removing the offer condition does not revoke accepted work"), Live && Live == API::GetActiveObjectiveForTag(Game.World, Tag));
+	FSimpleQuestSaveSnapshot Accepted;
+	if (API::TryCaptureWithoutAdvancing(Game.World, Accepted) != EQuestSnapshotCaptureResult::Captured) return false;
+	if (!RestoreChecked(*this, Game.World, Accepted)) return false;
+	TestNotNull(TEXT("An accepted objective survives without the offer condition"), API::GetActiveObjectiveForTag(Game.World, Tag));
 	return !HasAnyErrors();
 }
 
@@ -5299,6 +5331,84 @@ bool FQuestCommandOriginTest::RunTest(const FString&)
 	if (!B.Start(Game)) return false;
 	API::DeactivateQuest(Game.World, B.Tag);
 	TestNull(TEXT("Fresh game input still works"), B.Get(Game));
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestTargetPartitionTest, "SimpleQuest.Ownership.TargetPartition", QuestCompilePublicationTests::Flags)
+bool FQuestTargetPartitionTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph Graph;
+	auto* First = StartFirst(*Graph.Source.Graph);
+	if (!First) return false;
+	First->ObjectiveClass = UInteractAllTargetsObjective::StaticClass();
+	AssignMissingPlacementIds(*Graph.Source.Graph);
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Graph.Source.Graph)) return false;
+	const auto Tag = StepTag(*Graph.Source.Graph, TEXT("First"));
+	const FQuestWorld Game;
+	// Both BeginPlay registrations need to run in the same timer pass.
+	auto* A = SpawnTrigger(*Game.World, FGameplayTagContainer(Tag), false);
+	auto* B = SpawnTrigger(*Game.World, FGameplayTagContainer(Tag));
+	if (!TestEqual(TEXT("Both map actors registered"), API::GetActiveTriggersForTag(Game.World, Tag).Num(), 2)) return false;
+	API::StartQuestline(Game.World, Graph.Source.Graph);
+	auto* Objective = Cast<UInteractAllTargetsObjective>(API::GetActiveObjectiveForTag(Game.World, Tag));
+	if (!TestNotNull(TEXT("Two participants installed"), Objective)) return false;
+	FSimpleQuestObjectiveSaveState State;
+	TestFalse(TEXT("A missing schema cannot prove progress"), Objective->AcceptsProgress(State));
+	State.bHasState = true;
+	State.TargetSchema = 1;
+	State.PendingTargets.Add(FSoftObjectPath(A->GetOwner()));
+	TestFalse(TEXT("A missing participant is a refusal"), Objective->AcceptsProgress(State));
+	State.SatisfiedTargets.Add(FSoftObjectPath(B->GetOwner()));
+	TestTrue(TEXT("Each actor in exactly one partition"), Objective->AcceptsProgress(State));
+	State.SatisfiedTargets.Append(State.PendingTargets);
+	TestFalse(TEXT("Conflicting partitions are refused"), Objective->AcceptsProgress(State));
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestPreflightDefinitionTest, "SimpleQuest.Ownership.DefinitionChange", QuestCompilePublicationTests::Flags)
+bool FQuestPreflightDefinitionTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph A, B;
+	if (!A.Build() || !B.Build()) return false;
+	const FQuestWorld Writer;
+	auto* Old = B.Start(Writer);
+	if (!Old) return false;
+	Old->SetCurrentElements(2);
+	const auto Save = API::CaptureQuestState(Writer.World);
+	if (!TestEqual(TEXT("B recorded one placement"), Save.RequiredPlacements.Num(), 1)) return false;
+	const FQuestWorld Reader;
+	auto* Live = A.Start(Reader);
+	if (!Live) return false;
+	Live->SetCurrentElements(1);
+	const auto* State = Reader.Instance->GetSubsystem<UQuestStateSubsystem>();
+	const auto Entries = State->GetEntryCount(A.Tag);
+	if (!TestTrue(TEXT("A has a history to protect"), Entries > 0)) return false;
+	auto* Published = B.Source.Graph->GetCompiledNodes().FindRef(B.Tag.GetTagName()).Get();
+	if (!Published) return false;
+	auto* Field = FindFProperty<FSoftClassProperty>(Published->GetClass(), TEXT("QuestObjective"));
+	if (!Field) return false;
+	auto& Type = *Field->ContainerPtrToValuePtr<TSoftClassPtr<UQuestObjective>>(Published);
+	const auto Original = Type;
+	for (auto* Replacement : {UQuestEditingObjectiveProbe::StaticClass(), static_cast<UClass*>(nullptr)})
+	{
+		Type = Replacement;
+		API::RestoreQuestState(Reader.World, Save);
+		FString Failure;
+		TestFalse(TEXT("Incompatible objective rejected"), API::IsQuestRestoreComplete(Reader.World, Failure));
+		TestTrue(TEXT("Report identifies B and placement"), Failure.Contains(B.Source.Graph->GetPathName()) &&
+			Failure.Contains(Save.RequiredPlacements.CreateConstIterator().Key().ToString()));
+		TestTrue(TEXT("Same A, with prior progress"), A.Get(Reader) == Live && Live->GetCurrentElements() == 1);
+		TestEqual(TEXT("A retains its history"), State->GetEntryCount(A.Tag), Entries);
+		TestEqual(TEXT("B history was never installed"), State->GetEntryCount(B.Tag), 0);
+	}
+	Type = Original;
+	if (!RestoreChecked(*this, Reader.World, Save)) return false;
+	TestTrue(TEXT("Compatible B replaces A and recovers 2/3"), !A.Get(Reader) && B.Get(Reader) && B.Get(Reader)->GetCurrentElements() == 2);
 	return !HasAnyErrors();
 }
 

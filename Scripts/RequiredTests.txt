@@ -159,6 +159,7 @@ SimpleQuest.Ordering.SortIsIndependentOfInputOrder
 SimpleQuest.Ordering.UnstartedDoesNotCompareOnArrival
 SimpleQuest.Ownership.Access
 SimpleQuest.Ownership.Contributions
+SimpleQuest.Ownership.DefinitionChange
 SimpleQuest.Ownership.DirectCommandsInCleanup
 SimpleQuest.Ownership.EffectIsolation
 SimpleQuest.Ownership.GameAdapter
@@ -175,6 +176,7 @@ SimpleQuest.Ownership.RoundTrip
 SimpleQuest.Ownership.RuleCycle
 SimpleQuest.Ownership.SignalDelivery
 SimpleQuest.Ownership.StartReservation
+SimpleQuest.Ownership.TargetPartition
 SimpleQuest.Ownership.TriggerProjection
 SimpleQuest.PrerequisiteExpression.AddEntryLeaf
 SimpleQuest.PrerequisiteExpression.AddResolutionLeaf
