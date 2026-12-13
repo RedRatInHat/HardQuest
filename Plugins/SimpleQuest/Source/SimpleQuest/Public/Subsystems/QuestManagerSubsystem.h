@@ -109,14 +109,24 @@ struct FQuestRestoreOperation
 	bool bIndexed = false;
 	TMap<FGuid, FSoftObjectPath> LegacyOwners;
 	FString Failure;
-	TMap<FGuid, FQuestSavedPlacement> Required;
+	UPROPERTY(Transient)
+    TMap<FGuid, FQuestSavedPlacement> Required;
+    int32 Schema = 1;
+    TSet<FSoftObjectPath> Applying;
+    TSet<FSoftObjectPath> Applied;
+    bool HasPendingPlacement() const
+    {
+        for (const auto& Pair : Required)
+            if (!Applied.Contains(Pair.Value.Root)) return true;
+        return false;
+    }
     bool bExactPlacements = false;
     TSet<FSoftObjectPath> Validated;
     TMap<FGameplayTag, int32> Contributions;
 	TMap<FGuid, FName> LegacySteps;
 	bool HasUnclaimedWork() const
 	{
-		return !Required.IsEmpty() || !LegacySteps.IsEmpty() || !Activations.IsEmpty()
+		return HasPendingPlacement() || !LegacySteps.IsEmpty() || !Activations.IsEmpty()
 			|| !Objectives.IsEmpty() || !Completions.IsEmpty() || !Queues.IsEmpty();
 	}
 
@@ -129,7 +139,7 @@ struct FQuestRestoreOperation
 	UPROPERTY(Transient)
 	TMap<FGuid, FSimpleQuestObjectiveSaveState> Objectives;
 
-	bool IsBusy() const { return bBatchInFlight || ManualInFlight > 0 || !Pending.IsEmpty(); }
+	bool IsBusy() const { return !Applying.IsEmpty() || bBatchInFlight || ManualInFlight > 0 || !Pending.IsEmpty(); }
 	bool Awaits(const FSoftObjectPath& Path) const
 	{
 		return Pending.Contains(Path) || (bBatchInFlight && Roots.Contains(Path));
@@ -177,6 +187,11 @@ UCLASS(Blueprintable, config = Game)
 class SIMPLEQUEST_API UQuestManagerSubsystem : public UGameInstanceSubsystem
 {
 	GENERATED_BODY()
+
+public:
+    /** True if the address exists, including an inactive placement. */
+    bool QueryObjectiveAt(FGameplayTag Address, class UQuestObjective*& Out) const;
+private:
 
 	friend class USimpleQuestBlueprintLibrary;
 	
@@ -628,6 +643,21 @@ private:
 	/** Keeps each running root's compiled reward objects alive after an editor recompile. */
 	UPROPERTY()
 	TMap<FName, FQuestRegisteredRewards> RegisteredQuestlineRewards;
+
+    // Reservations are short-lived. Never retain an iterator or a reference into
+    // the map across an authored callback. A release only releases its own ticket.
+    class FStepAdmission
+    {
+        TMap<TWeakObjectPtr<const UQuestNodeBase>, uint64> Pending;
+        uint64 Serial = 0;
+    public:
+        uint64 Begin(const UQuestNodeBase* Node);
+        bool Owns(const UQuestNodeBase* Node, uint64 Id) const;
+        void Release(const UQuestNodeBase* Node, uint64 Id);
+        void Revoke(const UQuestNodeBase* Node);
+        void Reset() { Pending.Reset(); }
+    };
+    FStepAdmission Admission;
 
 	struct FRegisteredNodeOwner
 	{

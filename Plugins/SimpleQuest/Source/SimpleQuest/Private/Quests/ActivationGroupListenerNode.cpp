@@ -46,12 +46,17 @@ void UActivationGroupListenerNode::OnGroupSignalReceived(FGameplayTag Channel, c
 {
     const UGameInstance* Instance = CachedGameInstance.Get();
     const auto* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
-    if (Manager && !Manager->IsCurrentRun(Event.Run)) return;
+    if (!Manager) return;
+	// An independent publication is a new game input. A stamped dispatch
+	// must never acquire a fresh lifetime, even after the original GI was GCed.
+	const auto Owner = !Event.Run.HasIssuer() && Event.SourceTag.IsNone()
+		? Manager->CaptureRun(nullptr) : Event.Run;
+	if (!Manager->IsCurrentRun(Owner)) return;
 
 	// The group forwards a single scoped arrival, even when a listener synchronously publishes another signal.
 	const FQuestObjectiveRuntimeContext Context = Event.GetActivationContext();
 	const TGuardValue<const FQuestObjectiveRuntimeContext*> Guard(ExecutingActivation, &Context);
-	const TGuardValue<FQuestRunToken> Run(ExecutingRun, Event.Run);
+	const TGuardValue<FQuestRunToken> Run(ExecutingRun, Owner);
 
 	UE_LOG(LogSimpleQuestActivation, Verbose,
 		TEXT("ActivationGroupListener '%s' received signal — source='%s' chain-depth=%d eventGuid=%s"),

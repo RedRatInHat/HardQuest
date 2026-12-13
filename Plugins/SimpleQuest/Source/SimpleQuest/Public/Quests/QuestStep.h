@@ -66,7 +66,7 @@ public:
 	 * restored WorldState marks Live. IncomingParams is the caller's saved runtime input (FQuestEntryArrival::
 	 * ActivationParamsSnapshot); the Step's authored config re-derives here from its own UPROPERTYs.
 	 */
-	bool RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag);
+	bool RestoreObjective(const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InContextualTag);
 
 protected:
 	virtual void ActivateInternal(FGameplayTag InContextualTag) override;
@@ -148,8 +148,6 @@ private:
 	UFUNCTION()
 	void OnObjectiveTriggerSatisfied(FQuestObjectiveTriggerContext Context);
 
-	static void UnregisterObjectiveFromQuestStateSubsystem(UQuestObjective* Objective, const UWorld* World);
-	
 	/** Packs this Step's authored UPROPERTYs into the objective's authored-config half. Identical for fresh activation and save restore. */
 	FQuestObjectiveAuthoredConfig BuildAuthoredConfig() const;
 

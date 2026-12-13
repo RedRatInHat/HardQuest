@@ -170,7 +170,11 @@ void USimpleQuestBlueprintLibrary::DeactivateQuest(const UObject* WorldContext, 
 {
     if (USignalSubsystem* SS = GetSignalSubsystem(WorldContext))
     {
-        SS->PublishMessage(Tag_Channel_QuestDeactivateRequest, FQuestDeactivateRequestEvent(QuestTag, EDeactivationSource::External, Payload));
+        auto* Manager = GetQuestManagerSubsystem(WorldContext);
+        if (!Manager) return;
+        FQuestDeactivateRequestEvent Request(QuestTag, EDeactivationSource::External, Payload);
+        Request.Run = Manager->CaptureRun(nullptr);
+        SS->PublishMessage(Tag_Channel_QuestDeactivateRequest, Request);
     }
 }
 

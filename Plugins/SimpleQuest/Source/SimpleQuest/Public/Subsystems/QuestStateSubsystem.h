@@ -392,11 +392,13 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Quest|Source")
 	TArray<FQuestRoleSourceInfo> GetActiveObserversForTag(FGameplayTag QueryTag) const;
 
-	/** Returns the currently-live UQuestObjective for the Step at QueryTag (alias-walked), or nullptr when no Step
-	 *  is currently active under that tag or no Objective is bound. Steps self-register their LiveObjective on
-	 *  activation and unregister on deactivation/completion. */
+	/** Exact placement first. Alias-only requests must identify one placement. */
 	UFUNCTION(BlueprintCallable, Category = "Quest|Source")
 	UQuestObjective* GetActiveObjectiveForTag(FGameplayTag QueryTag) const;
+
+	/** Explicit group query. Does not grant authority to mutate the matching placements. */
+	UFUNCTION(BlueprintPure, Category = "Quest|Source")
+	TArray<FGameplayTag> GetActiveObjectivePlacements(FGameplayTag QueryTag) const;
 
 	// ── Source registry writes (framework infrastructure) ─────────────────────────────────────────────────
 	//
@@ -429,15 +431,6 @@ public:
 	 * (weak-pointer queries already skip dead entries; this trims them up front).
 	 */
 	void UnregisterAllRoleSources(UActorComponent* Component);
-
-	/**
-	 * Registers Objective under each tag in TagSet (canonical + aliases). The latest registration for any given tag
-	 * wins - a Step re-activating under the same tag replaces the prior entry.
-	 */
-	void RegisterActiveObjective(UQuestObjective* Objective, const TArray<FGameplayTag>& TagSet);
-
-	/** Removes every entry pointing at Objective. Called from UQuestStep when LiveObjective transitions to null. */
-	void UnregisterActiveObjective(UQuestObjective* Objective);
 
 	// ── Display data queries ─────────────────────────────────────────────────────────────────────────────
 
@@ -783,13 +776,6 @@ private:
 	TMap<FGameplayTag, TArray<TWeakObjectPtr<UActorComponent>>> TriggerSourcesByTag;
 	TMap<FGameplayTag, TArray<TWeakObjectPtr<UActorComponent>>> GiverSourcesByTag;
 	TMap<FGameplayTag, TArray<TWeakObjectPtr<UActorComponent>>> ObserverSourcesByTag;
-
-	/**
-	 * Live-objective registry - one entry per (canonical or alias) tag pointing at the Step's bound LiveObjective.
-	 * Steps self-register from ActivateInternal and unregister from DeactivateInternal / OnObjectiveComplete /
-	 * ResetTransientState.
-	 */
-	TMap<FGameplayTag, TWeakObjectPtr<UQuestObjective>> ActiveObjectivesByTag;
 
 	/**
 	 * Shared body for the three Get*ForTag query methods. Alias-walks QueryTag, looks up against the per-role map,

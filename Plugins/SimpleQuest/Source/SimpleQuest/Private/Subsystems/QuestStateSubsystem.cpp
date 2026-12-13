@@ -1142,16 +1142,27 @@ TArray<FQuestRoleSourceInfo> UQuestStateSubsystem::GetActiveObserversForTag(FGam
 	return QueryRoleSources(QueryTag, ObserverSourcesByTag);
 }
 
+TArray<FGameplayTag> UQuestStateSubsystem::GetActiveObjectivePlacements(FGameplayTag QueryTag) const
+{
+	TArray<FGameplayTag> Result;
+	const auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+	if (!Manager) return Result;
+	UQuestObjective* Current = nullptr;
+	for (const auto Tag : ResolveCanonicalTags(QueryTag))
+		if (Manager->QueryObjectiveAt(Tag, Current) && Current) Result.AddUnique(Tag);
+	Result.Sort([](FGameplayTag A, FGameplayTag B) { return A.GetTagName().LexicalLess(B.GetTagName()); });
+	return Result;
+}
+
 UQuestObjective* UQuestStateSubsystem::GetActiveObjectiveForTag(FGameplayTag QueryTag) const
 {
-	for (const FGameplayTag& Key : BuildTagSynonymSet(QueryTag))
-	{
-		if (const TWeakObjectPtr<UQuestObjective>* Found = ActiveObjectivesByTag.Find(Key))
-		{
-			if (UQuestObjective* Live = Found->Get()) return Live;
-		}
-	}
-	return nullptr;
+	const auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+	if (!Manager || !QueryTag.IsValid()) return nullptr;
+	UQuestObjective* Current = nullptr;
+	if (Manager->QueryObjectiveAt(QueryTag, Current)) return Current;
+	const auto* Linked = ContextualTagsByAssetScopedTag.Find(QueryTag);
+	if (Linked && Linked->Num() == 1) Manager->QueryObjectiveAt((*Linked)[0], Current);
+	return Current;
 }
 
 // ── Source registry - write ────────────────────────────────────────────────────────────────────────────────
@@ -1202,26 +1213,6 @@ void UQuestStateSubsystem::UnregisterAllRoleSources(UActorComponent* Component)
 	StripFrom(TriggerSourcesByTag);
 	StripFrom(GiverSourcesByTag);
 	StripFrom(ObserverSourcesByTag);
-}
-
-void UQuestStateSubsystem::RegisterActiveObjective(UQuestObjective* Objective, const TArray<FGameplayTag>& TagSet)
-{
-	if (!Objective) return;
-	for (const FGameplayTag& Tag : TagSet)
-	{
-		if (!Tag.IsValid()) continue;
-		ActiveObjectivesByTag.Add(Tag, Objective);
-	}
-}
-
-void UQuestStateSubsystem::UnregisterActiveObjective(UQuestObjective* Objective)
-{
-	if (!Objective) return;
-	for (auto It = ActiveObjectivesByTag.CreateIterator(); It; ++It)
-	{
-		const TWeakObjectPtr<UQuestObjective>& Weak = It.Value();
-		if (!Weak.IsValid() || Weak.Get() == Objective) It.RemoveCurrent();
-	}
 }
 
 // ── Source registry - shared helpers ──────────────────────────────────────────────────────────────────────

@@ -29,6 +29,8 @@ struct FQuestRunToken
 {
     GENERATED_BODY()
 
+    bool HasIssuer() const { return !Issuer.IsExplicitlyNull(); }
+
 private:
     friend class UQuestManagerSubsystem;
 
@@ -42,7 +44,7 @@ private:
     uint64 Session = 0;
 
     UPROPERTY(Transient)
-    bool bCaptured = false;
+    TWeakObjectPtr<UQuestManagerSubsystem> Issuer;
 
     // A giver offer or objective may be replaced without restarting the root.
     UPROPERTY(Transient)

@@ -82,6 +82,10 @@ struct SIMPLEQUEST_API FQuestSavedPlacement
 	UPROPERTY(SaveGame) FName Route;
 	UPROPERTY(SaveGame) FSoftClassPath NodeClass;
 	UPROPERTY(SaveGame) FSoftClassPath ObjectiveClass;
+	// Version 3. This is the accepted input, independent of alias history.
+	UPROPERTY(SaveGame) FQuestObjectiveRuntimeContext Input;
+	UPROPERTY(SaveGame) TSoftObjectPtr<AActor> Instigator;
+	UPROPERTY(SaveGame) bool bGiverGated = false;
 	UPROPERTY(SaveGame) bool bLive = false;
 	UPROPERTY(SaveGame) bool bOffered = false;
 	UPROPERTY(SaveGame) bool bWaiting = false;
@@ -94,8 +98,8 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	GENERATED_BODY()
 
 	/** Current schema version. Bump on incompatible layout changes; ApplySnapshot branches on Version. */
-	static constexpr int32 CurrentVersion = 2;
-	static constexpr bool SupportsVersion(int32 Schema) { return Schema == 1 || Schema == CurrentVersion; }
+	static constexpr int32 CurrentVersion = 3;
+	static constexpr bool SupportsVersion(int32 Schema) { return Schema >= 1 && Schema <= CurrentVersion; }
 	static constexpr int32 InvalidVersion = -1;
 
 	UPROPERTY(SaveGame)
