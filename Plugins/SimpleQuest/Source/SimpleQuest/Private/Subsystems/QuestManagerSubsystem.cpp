@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Subsystems/QuestManagerSubsystem.h"
+#include "Serialization/ArchiveReplaceObjectRef.h"
 #include "GameplayTagsManager.h"
 #include "SimpleQuestLog.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -297,6 +298,7 @@ bool UQuestManagerSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 
 void UQuestManagerSubsystem::Deinitialize()
 {
+    ReleaseRegistrations();
     if (QuestSignalSubsystem)
     {
         QuestSignalSubsystem->UnsubscribeMessage(Tag_Channel_QuestGiven, GivenDelegateHandle);
@@ -335,6 +337,7 @@ void UQuestManagerSubsystem::Deinitialize()
         QuestStateSubsystem->OnSnapshotApplied.Remove(SnapshotAppliedHandle);
     }
     DisarmRestoreOnNextLevelLoad();
+    QuestStateSubsystem = nullptr;
     Super::Deinitialize();
 }
 
@@ -440,6 +443,10 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
     if (!Identity.IsValid() && Graph->GetCompiledNodes().IsEmpty()) return;
 
     // A running game instance keeps the version it registered, even after the editor replaces the compiled asset.
+    // RegisterQuestTag broadcasts synchronously. A listener can replace the entire registry
+    // while metadata is being published. Never resume registration into a different session.
+    const uint64 Session = GetSessionGeneration();
+    RegisteredDefinitions.Add(Graph);
     FQuestlineRegistration& Registration = RegisteredQuestlines.Add(Graph);
     Registration.Identity = Identity;
     Registration.bReplay = Graph->IsCompiledResettableReplay();
@@ -459,7 +466,28 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
 
     const FName RootIdentity = Identity.IsValid() ? Identity.GetTagName() : FName(*Graph->GetPathName());
     const FSoftObjectPath RootPath(Graph);
-    RegisteredQuestlineRewards.Add(RootIdentity).ByIdentity = Graph->GetCompiledQuestlineRewards();
+    auto& Rewards = RegisteredQuestlineRewards.Add(RootIdentity).ByIdentity;
+    Rewards = Graph->GetCompiledQuestlineRewards();
+    // Duplicate the runtime forest only. Nodes own their instanced children, whereas
+    // outcome rewards are siblings under the definition. Rewire references between roots.
+    TMap<UObject*, UObject*> Instances;
+    auto Materialize = [this, &Instances](auto* Template)
+    {
+        using T = std::remove_pointer_t<decltype(Template)>;
+        if (!Template) return static_cast<T*>(nullptr);
+        if (UObject** Found = Instances.Find(Template)) return CastChecked<T>(*Found);
+        auto* Copy = DuplicateObject<T>(Template, this, MakeUniqueObjectName(this, Template->GetClass()));
+        Copy->SetFlags(RF_Transient);
+        Instances.Add(Template, Copy);
+        return Copy;
+    };
+    for (auto& Group : Rewards)
+        for (auto& Outcome : Group.Value.RewardsByOutcome)
+            for (auto& Reward : Outcome.Value.Rewards) Reward = Materialize(Reward.Get());
+    for (const auto& Pair : Graph->GetCompiledNodes())
+        if (!LoadedNodeInstances.Contains(Pair.Key)) Materialize(Pair.Value.Get());
+    for (const auto& Pair : Instances)
+        FArchiveReplaceObjectRef<UObject>(Pair.Value, Instances, EArchiveReplaceObjectFlags::IgnoreOuterRef);
 
     // Build a contextual-FName to alias-FNames lookup from the graph's persisted alias pairs, so each instance can
     // resolve its own AssetScopedAliasTags at registration (the class-channel perspectives it publishes on). This
@@ -475,7 +503,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
     int32 SkippedAlreadyRegistered = 0;
     for (const auto& Pair : Graph->GetCompiledNodes())
     {
-        if (UQuestNodeBase* Instance = Pair.Value)
+        if (UQuestNodeBase* Instance = Cast<UQuestNodeBase>(Instances.FindRef(Pair.Value.Get())))
         {
             // PrereqRule monitors are singleton-per-rule by design - the same RuleTagName key is emitted by every
             // compile context that references the rule (each emits its own Monitor instance with its own
@@ -497,9 +525,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
             // through merged LoadedNodeInstances keys. Util_ keys remain per-context by design.
             const bool bIsUtilityKey = Pair.Key.ToString().StartsWith(TEXT("Util_"));
 
-            // Compiled node instances live on the UQuestlineGraph asset and persist across PIE sessions. Wipe any
-            // state the prior session left on them - subscription handles to a dead SignalSubsystem, deferred
-            // contextual tags, activation scratch, completion snapshots - so this session starts clean.
+            // The template is never registered, reset, or bound to the running world.
             Instance->ResetTransientState();
 
             if (!bIsUtilityKey)
@@ -514,7 +540,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
             RegisteredQuestlines.FindChecked(Graph).NodeKeys.Add(Pair.Key);
             RegisteredNodeOwners.Add(Instance, {RootIdentity, RootPath, Graph});
             Instance->RegisterWithGameInstance(GetGameInstance());
-            Instance->OnRegisteredWithManager();
+            // Subscriptions are installed after indexing the whole placement.
             Instance->OnNodeCompleted.BindDynamic(this, &UQuestManagerSubsystem::HandleOnNodeCompleted);
             Instance->OnNodeStarted.BindDynamic(this, &UQuestManagerSubsystem::HandleOnNodeStarted);
             Instance->OnNodeActivationRefused.BindDynamic(this, &UQuestManagerSubsystem::HandleOnNodeActivationRefused);
@@ -578,6 +604,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
                 // and every AssetScopedAliasTag the instance carries. The helper handles all perspective bookkeeping
                 // so this site doesn't have to mirror it.
                 RegisterAllNodePerspectives(Instance);
+                if (Session != GetSessionGeneration()) return;
             }
             ++NewlyRegistered;
         }
@@ -594,6 +621,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
         if (QuestlineTag.IsValid())
         {
             StateSubsystem->RegisterQuestTag(QuestlineTag, true);
+            if (Session != GetSessionGeneration()) return;
             StateSubsystem->RegisterDisplayData(QuestlineTag, Graph->GetAuthoredDisplayName(), Graph->GetDescription(), Graph->GetDisplayData());
             // No ordering keys: a questline started on its own is nobody's node, so it has no place in anybody's
             // authored walk, and it carries no bias either - two assets that never refer to each other have no
@@ -617,7 +645,14 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
     // Reachability walk: identify listener-graphs reachable from this graph's outward setters and async-load them.
     // Cascade-naturally: each newly-loaded graph's RegisterQuestlineGraph triggers its own WarmReachableGraphs, fan-
     // ning out until the closure is reached. KnownLoadedGraphPaths gates cycles + parallel-fan-in.
-    WarmReachableGraphs(Graph);
+    if (Session != GetSessionGeneration()) return;
+    const auto NodeKeys = RegisteredQuestlines.FindChecked(Graph).NodeKeys;
+    for (FName Key : NodeKeys)
+    {
+        if (Session != GetSessionGeneration()) return;
+        if (auto* Node = LoadedNodeInstances.FindRef(Key).Get()) Node->OnRegisteredWithManager();
+    }
+    if (Session == GetSessionGeneration()) WarmReachableGraphs(Graph);
 }
 
 FGameplayTag UQuestManagerSubsystem::ResolveToCanonicalTag(FGameplayTag InputTag) const
@@ -1047,6 +1082,27 @@ void UQuestManagerSubsystem::HandleSnapshotApplying()
     // A snapshot REPLACES the session. Every live objective, armed node, parked activation, and hold was built from the
     // state about to be swapped out, so end them first; the restore rebuilds whatever the snapshot says is live.
     EndAllQuestlineRuns();
+    ReleaseRegistrations();
+}
+
+void UQuestManagerSubsystem::ReleaseRegistrations()
+{
+    if (QuestSignalSubsystem)
+    {
+        for (const auto& Pair : DeactivationSubscriptionHandles)
+            QuestSignalSubsystem->UnsubscribeMessage(Pair.Key, Pair.Value);
+        for (const auto& Pair : LoadedNodeInstances)
+            if (Pair.Value) QuestSignalSubsystem->UnsubscribeListener(Pair.Value.Get());
+    }
+    DeactivationSubscriptionHandles.Reset();
+    RegisteredNodeOwners.Reset();
+    LoadedNodeInstances.Reset();
+    LiveGraphsByIdentity.Reset();
+    RegisteredQuestlines.Reset();
+    RegisteredDefinitions.Reset();
+    RegisteredQuestlineRewards.Reset();
+    KnownLoadedGraphPaths.Reset();
+    WarmingListenerPaths.Reset();
 }
 
 uint64 UQuestManagerSubsystem::GetSessionGeneration() const
@@ -1278,7 +1334,9 @@ void UQuestManagerSubsystem::RegisterAllNodePerspectives(const UQuestNodeBase* I
     
     // Canonical: register directly as a node instance. RegisterAlias would bail on equal tags so we use RegisterQuestTag
     // explicitly, and this is the site that promotes a preloaded spelling to a node.
+    const uint64 RegistrationSession = GetSessionGeneration();
     StateSubsystem->RegisterQuestTag(Canonical, true);
+    if (RegistrationSession != GetSessionGeneration()) return;
     if (bIsContainer)
     {
         StateSubsystem->RegisterContainerTag(Canonical);
@@ -1301,6 +1359,7 @@ void UQuestManagerSubsystem::RegisterAllNodePerspectives(const UQuestNodeBase* I
     {
         if (!AliasTag.IsValid()) continue;
         StateSubsystem->RegisterAlias(AliasTag, Canonical);
+        if (RegistrationSession != GetSessionGeneration()) return;
         if (bIsContainer)
         {
             StateSubsystem->RegisterContainerTag(AliasTag);
@@ -1804,10 +1863,9 @@ void UQuestManagerSubsystem::RestorePendingGraphs()
 
     for (const FSoftObjectPath& Path : Paths)
     {
-        AsyncLoadAndActivate<UQuestlineGraph>(this, TSoftObjectPtr<UQuestlineGraph>(Path),
+        LoadGraphForSession(Generation, TSoftObjectPtr<UQuestlineGraph>(Path),
             [this, Path, Batch, Generation](UQuestlineGraph* Graph)
             {
-                if (Generation != GetSessionGeneration()) return;
                 if (Graph) Batch->Assets.Emplace(Path, TStrongObjectPtr<UQuestlineGraph>(Graph));
                 else
                 {
@@ -4107,10 +4165,9 @@ void UQuestManagerSubsystem::HandleQuestlineStartRequest(FGameplayTag Channel, c
         if (Start.Outstanding++ == 0) Start.Generation = ++NextStartGeneration;
         StartGeneration = Start.Generation;
     }
-    AsyncLoadAndActivate<UQuestlineGraph>(this, Event.Graph,
+    LoadGraphForSession(Generation, Event.Graph,
         [this, Params = Event.Params, bRestore = Event.bRestoreFromSave, Path, Generation, StartGeneration](UQuestlineGraph* Graph)
         {
-            if (Generation != GetSessionGeneration()) return;
             if (!bRestore)
             {
                 const FPendingQuestlineStart* Start = PendingQuestlineStarts.Find(Path);
@@ -4331,10 +4388,31 @@ void UQuestManagerSubsystem::PreloadCompiledRelations()
         RootAssets, Assets.Num(), AliasPairs, IdentityPairs, Skipped);
 }
 
+void UQuestManagerSubsystem::LoadGraphForSession(uint64 Session, const TSoftObjectPtr<UQuestlineGraph>& Graph,
+    TFunction<void(UQuestlineGraph*)> Complete)
+{
+    if (!QuestStateSubsystem || Session != GetSessionGeneration()) return;
+    UQuestlineGraph* Resident = Graph.Get();
+    if (Resident || Graph.IsNull())
+    {
+        Complete(Resident);
+        return;
+    }
+
+    // A subsystem can outlive its GameInstance shutdown until GC. A weak callback alone cannot
+    // distinguish that period, or a replacement snapshot loaded by the same subsystem.
+    UAssetManager::GetStreamableManager().RequestAsyncLoad(Graph.ToSoftObjectPath(),
+        FStreamableDelegate::CreateWeakLambda(this, [this, Session, Graph, Complete = MoveTemp(Complete)]()
+        {
+            if (QuestStateSubsystem && Session == GetSessionGeneration()) Complete(Graph.Get());
+        }));
+}
+
 void UQuestManagerSubsystem::WarmReachableGraphs(UQuestlineGraph* Graph)
 {
     if (!Graph) return;
 
+    const uint64 Session = GetSessionGeneration();
     KnownLoadedGraphPaths.Add(FSoftObjectPath(Graph));
 
     TArray<FSoftObjectPath> ListenerPaths;
@@ -4344,9 +4422,10 @@ void UQuestManagerSubsystem::WarmReachableGraphs(UQuestlineGraph* Graph)
     }
     for (const FSoftObjectPath& ListenerPath : ListenerPaths)
     {
+        if (Session != GetSessionGeneration()) return;
         if (KnownLoadedGraphPaths.Contains(ListenerPath) || WarmingListenerPaths.Contains(ListenerPath)) continue;
         WarmingListenerPaths.Add(ListenerPath);
-        AsyncLoadAndActivate<UQuestlineGraph>(this, TSoftObjectPtr<UQuestlineGraph>(ListenerPath),
+        LoadGraphForSession(Session, TSoftObjectPtr<UQuestlineGraph>(ListenerPath),
             [this, ListenerPath](UQuestlineGraph* ListenerGraph)
             {
                 WarmingListenerPaths.Remove(ListenerPath);

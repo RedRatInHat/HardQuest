@@ -500,8 +500,13 @@ private:
 	TWeakObjectPtr<UWorld> ArmedFromWorld;
 	
 	/** Node instances from all loaded questline graph assets, keyed by tag. Populated by ActivateQuestlineGraph. */
-	UPROPERTY()
+	UPROPERTY(Transient)
 	TMap<FName, TObjectPtr<UQuestNodeBase>> LoadedNodeInstances;
+
+	// Definitions stay alive while a registration uses them, including after an editor recompile.
+	UPROPERTY(Transient)
+	TSet<TObjectPtr<UQuestlineGraph>> RegisteredDefinitions;
+	void ReleaseRegistrations();
 
 	/** One active advancement hold. Plain struct, not reflected - it holds no UObject references, so GC has no stake. */
 	struct FQuestHoldRecord
@@ -751,45 +756,11 @@ private:
 	UPROPERTY()
 	TMap<FGameplayTag, FQuestResolutionRecord> QuestResolutions;
 	
-	/**
-	 * Async-load a soft asset reference with weak-bound completion callback. Hot path (already-loaded
-	 * asset; SoftPtr.Get() non-null) calls OnComplete synchronously on the same frame. Cold path
-	 * schedules an async load via FStreamableManager and invokes OnComplete on load completion. Null
-	 * SoftPtr fires OnComplete synchronously with nullptr so the contract is uniform regardless of input.
-	 *
-	 * WeakBindContext is the UObject the callback is weakly bound to - if it tears down mid-load,
-	 * OnComplete becomes a no-op rather than a use-after-free - typically `this` when called from a
-	 * UObject method.
-	 *
-	 * Post-load nullptr is tolerated (load failure, deleted-but-still-referenced asset); OnComplete
-	 * receives the result either way and is responsible for any null check.
-	 */
-	template<CSoftLoadable TAsset>
-	static void AsyncLoadAndActivate(UObject* WeakBindContext, const TSoftObjectPtr<TAsset>& SoftPtr, TFunction<void(TAsset*)> OnComplete)
-	{
-		if (SoftPtr.IsNull())
-		{
-			if (OnComplete) OnComplete(nullptr);
-			return;
-		}
-		if (TAsset* HotResult = SoftPtr.Get())
-		{
-			if (OnComplete) OnComplete(HotResult);
-			return;
-		}
-		FStreamableManager& Streamable = UAssetManager::GetStreamableManager();
-		const TSoftObjectPtr<TAsset> SoftCapture = SoftPtr;
-		Streamable.RequestAsyncLoad(
-			SoftPtr.ToSoftObjectPath(),
-			FStreamableDelegate::CreateWeakLambda(WeakBindContext,
-				[SoftCapture, OnCompleteCapture = MoveTemp(OnComplete)]()
-				{
-					if (OnCompleteCapture) OnCompleteCapture(SoftCapture.Get());
-				}));
-	}
+	/** Resolve once in the requesting session. Hot or missing assets complete inline. */
+	void LoadGraphForSession(uint64 Session, const TSoftObjectPtr<UQuestlineGraph>& Graph, TFunction<void(UQuestlineGraph*)> Complete);
 
 	/**
-	 * TSoftClassPtr counterpart of AsyncLoadAndActivate. Same hot/cold path split; OnComplete receives
+	 * Optional class prefetch. Same hot/cold path split; OnComplete receives
 	 * the resolved UClass* (nullptr-tolerant on load failure). Asset-typed return is replaced with
 	 * UClass*; the caller can cast back to TSubclassOf<TClass> if needed.
 	 */

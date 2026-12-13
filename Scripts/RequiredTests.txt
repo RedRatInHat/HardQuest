@@ -362,6 +362,7 @@ SimpleQuest.Runtime.GiveKeepsItsSession.Ordinary
 SimpleQuest.Runtime.GiveKeepsItsSession.ReofferDuringDeactivation
 SimpleQuest.Runtime.GiveKeepsItsSession.ResetBetweenPlacements
 SimpleQuest.Runtime.GiveKeepsItsSession.ResetFromPendingRemoval
+SimpleQuest.Runtime.Instances.SharedDefinition
 SimpleQuest.Runtime.ResetDuringBlock.Blueprint
 SimpleQuest.Runtime.ResetDuringBlock.GraphUtility
 SimpleQuest.Runtime.ResetDuringBlock.Ordinary

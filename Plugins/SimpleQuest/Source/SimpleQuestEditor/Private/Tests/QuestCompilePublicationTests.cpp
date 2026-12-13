@@ -3,6 +3,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Debug/QuestPIEDebugChannel.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Utilities/QuestPublicationFiles.h"
 #include "AssetRegistry/IAssetRegistry.h"
@@ -2518,10 +2519,13 @@ bool FQuestGroupFirstSignalReachesColdListener::RunTest(const FString& Scenario)
 		if (!TestTrue(TEXT("The matching listener begins unloaded in the first game session"),
 			UPackageTools::UnloadPackages(Unload) && ReceiverPath.ResolveObject() == nullptr)) return false;
 	}
+	// Keep the manager UObject reachable after shutdown, as it can be until the next GC.
+	const auto Retired = MakeShared<TArray<TStrongObjectPtr<UQuestManagerSubsystem>>>();
 	const auto CheckDelivery = [&]
 	{
 		const FQuestWorld Game;
 		if (!Game.World) return false;
+		Retired->Emplace(Game.Instance->GetSubsystem<UQuestManagerSubsystem>());
 		TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
 		if (bReset)
 		{
@@ -2549,8 +2553,28 @@ bool FQuestGroupFirstSignalReachesColdListener::RunTest(const FString& Scenario)
 			&& USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Game.World, ReceiverTag) != nullptr
 			&& State->GetEntryCount(ReceiverTag) == 1 && State->GetEntryCount(StepTag(*Source.Graph, TEXT("Second"))) == 1;
 	};
-	return TestTrue(TEXT("First delivery honors the source session with a cold listener"), CheckDelivery())
-		&& TestTrue(TEXT("Delivery honors the same session boundaries with a resident listener"), CheckDelivery());
+	const bool bCold = TestTrue(TEXT("First delivery honors the source session with a cold listener"), CheckDelivery());
+	const bool bResident = TestTrue(TEXT("Delivery honors the same session boundaries with a resident listener"), CheckDelivery());
+	// The listener is now resident, but the streamable manager still owes the warm-up its callback.
+	const auto Instances = [Retired]
+	{
+		TSet<TWeakObjectPtr<UQuestNodeBase>> Nodes;
+		for (const auto& Manager : *Retired)
+			ForEachObjectWithOuter(Manager.Get(), [&Nodes](UObject* Object)
+			{
+				if (auto* Node = Cast<UQuestNodeBase>(Object)) Nodes.Add(Node);
+			}, false);
+		return Nodes;
+	};
+	const auto Previous = Instances();
+	const uint64 Dispatched = GFrameCounter;
+	ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Instances, Previous, Dispatched]
+	{
+		if (GFrameCounter < Dispatched + 2) return false;
+		TestTrue(TEXT("A delayed warm-up cannot repopulate a retired manager"), Instances().Difference(Previous).IsEmpty());
+		return true;
+	}));
+	return bCold && bResident;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestEndDuringLiveFact, "SimpleQuest.Runtime.EndDuringLiveFact",
@@ -3721,6 +3745,83 @@ bool FQuestSaveDuringColdStart::RunTest(const FString&)
 		return true;
 	}));
 	return true;
+}
+
+
+namespace QuestCompilePublicationTests
+{
+	// Reuse the same compiled placement across sessions and restore contracts.
+	struct FCountingGraph
+	{
+		QuestTestFixtures::FCompileFixture Source{*(TEXT("/Temp/") + UniqueName())};
+		FGameplayTag Tag;
+		bool Build()
+		{
+			Source.Graph->SetQuestlineID(UniqueName());
+			auto* First = StartFirst(*Source.Graph);
+			if (!First) return false;
+			First->ObjectiveClass = UCountingQuestObjective::StaticClass();
+			First->QuestGuid = FGuid::NewGuid();
+			First->NumberOfElements = 3;
+			FQuestlineGraphCompiler Compiler;
+			if (!Compiler.Compile(Source.Graph)) return false;
+			Tag = StepTag(*Source.Graph, TEXT("First"));
+			return Tag.IsValid();
+		}
+		UCountingQuestObjective* Get(const FQuestWorld& Game) const
+		{
+			return Cast<UCountingQuestObjective>(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Game.World, Tag));
+		}
+		UCountingQuestObjective* Start(const FQuestWorld& Game) const
+		{
+			USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Source.Graph);
+			return Get(Game);
+		}
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestIndependentWorldsTest, "SimpleQuest.Runtime.Instances.SharedDefinition",
+	QuestCompilePublicationTests::Flags)
+bool FQuestIndependentWorldsTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	TArray<UQuestlineNode_Step*> Steps;
+	Graph.Source.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
+	auto* Selected = Steps.FindByPredicate([&](const auto* Step){ return Step->QuestGuid == Graph.Identity; });
+	if (!Selected) return false;
+	const FQuestWorld A;
+	FQuestPIEDebugChannel Debug;
+	ON_SCOPE_EXIT { Debug.Shutdown(); };
+	UCountingQuestObjective* First = Graph.Start(A);
+	if (!First) return false;
+	First->SetCurrentElements(2);
+	const auto* Definition = Graph.Source.Graph->GetCompiledNodes().FindRef(Graph.Tag.GetTagName()).Get();
+	TestTrue(TEXT("Authoring definition never owns a world"), Definition && !Definition->GetWorld());
+	const FGameplayTag Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	{
+		const FQuestWorld B;
+		auto* Other = Graph.Start(B);
+		if (!TestNotNull(TEXT("Second game has its own objective"), Other)) return false;
+		TestTrue(TEXT("Same definition, independent activations"), First != Other && Graph.Get(A) == First && Other->GetCurrentElements() == 0);
+		TestTrue(TEXT("Second game completes its own step"), Complete(B, *Graph.Source.Graph, TEXT("First"), Solved));
+		TestTrue(TEXT("Select first debug world"), Debug.SelectWorld(A.World));
+		TestTrue(TEXT("Overlay shows live work in the first world"), Debug.QueryNodeState(*Selected) == EQuestNodeDebugState::Live);
+		TestTrue(TEXT("Select second debug world"), Debug.SelectWorld(B.World));
+		TestTrue(TEXT("Same editor node shows completion in the second world"), Debug.QueryNodeState(*Selected) == EQuestNodeDebugState::Completed);
+		TestTrue(TEXT("Select second debug world"), Debug.SelectWorld(B.World));
+		TestEqual(TEXT("Reselecting one world is idempotent"), Debug.GetSessionHistory().Num(), 2);
+		TestTrue(TEXT("Select first debug world"), Debug.SelectWorld(A.World));
+		USimpleQuestBlueprintLibrary::ResetQuestState(B.World);
+		TestNotNull(TEXT("Second game restarts"), Graph.Start(B));
+	}
+
+	TestTrue(TEXT("The overlay remains on the surviving world"), Debug.QueryNodeState(*Selected) == EQuestNodeDebugState::Live);
+	if (!TestTrue(TEXT("First activation survives second world's shutdown"), Graph.Get(A) == First && First->GetCurrentElements() == 2)) return false;
+	TestTrue(TEXT("Third action completes original placement"), Complete(A, *Graph.Source.Graph, TEXT("First"), Solved));
+	TestNull(TEXT("No additional activation"), Graph.Get(A));
+	return !HasAnyErrors();
 }
 
 #endif
