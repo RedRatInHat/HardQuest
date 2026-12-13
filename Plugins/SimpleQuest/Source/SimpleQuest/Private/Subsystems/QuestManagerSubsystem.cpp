@@ -363,6 +363,77 @@ bool UQuestManagerSubsystem::HasOutstandingAdvancement() const
     return !ActiveHolds.IsEmpty() || !ParkedActivations.IsEmpty() || !ReplayingActivations.IsEmpty();
 }
 
+namespace
+{
+    // One definition check, used before replacing any state and again at attachment
+    // (the loaded asset may have changed during travel). No subscriptions or writes.
+    struct FQuestDefinitionIndex
+    {
+        TMap<FGuid, const UQuestNodeBase*> Nodes;
+
+        FString Check(const UQuestlineGraph& Definition, const FSoftObjectPath& Path,
+                      const TMap<FGuid, FQuestSavedPlacement>& Required, const TMap<FGuid, FName>& Legacy)
+        {
+            auto Error = [&](const FGuid& Key, const TCHAR* Reason)
+            {
+                return FString::Printf(TEXT("%s in %s, placement %s"), Reason, *Path.ToString(), *Key.ToString());
+            };
+            for (const auto& Pair : Definition.GetCompiledNodes())
+            {
+                if (!Pair.Value || !Pair.Value->GetQuestGuid().IsValid()) continue;
+                const auto Key = MakeNodeSaveKey(Path, Pair.Value->GetQuestGuid());
+                if (Nodes.Contains(Key) && (Required.Contains(Key) || Legacy.Contains(Key)))
+                    return Error(Key, TEXT("Ambiguous placement"));
+                Nodes.Add(Key, Pair.Value.Get());
+                if (Legacy.Contains(Key) && !Pair.Value->IsA<UQuestStep>())
+                    return Error(Key, TEXT("Incompatible legacy step"));
+            }
+            for (const auto& [Key, Work] : Required)
+            {
+                if (Work.Root != Path) continue;
+                const auto* Node = Nodes.FindRef(Key);
+                if (!Node || Node->GetQuestGuid() != Work.Placement)
+                    return Error(Key, TEXT("Missing required placement"));
+                if (FSoftClassPath(Node->GetClass()) != Work.NodeClass)
+                    return Error(Key, TEXT("Incompatible node type"));
+                if (const auto* Step = Cast<UQuestStep>(Node))
+                {
+                    const auto Type = Step->GetQuestObjective();
+                    if (Work.bLive && !Work.bCompleting && Type.IsNull())
+                        return Error(Key, *FString::Printf(TEXT("Cannot restore live objective '%s'"), *Work.Route.ToString()));
+                    if (Type.ToSoftObjectPath() != Work.ObjectiveClass)
+                        return Error(Key, TEXT("Incompatible objective type"));
+                }
+            }
+            return {};
+        }
+    };
+
+    // The public apply operation is synchronous. Only definitions that own saved work
+    // need to be resident before commit. World-dependent bindings stay in the attach phase.
+    FString PrepareDefinitions(const FSimpleQuestSaveSnapshot& Data,
+                               TArray<TStrongObjectPtr<UQuestlineGraph>>& Pins)
+    {
+        TSet<FSoftObjectPath> Paths;
+        for (const auto& Pair : Data.RequiredPlacements) Paths.Add(Pair.Value.Root);
+        if (!Data.RequiredSteps.IsEmpty()) for (const auto& Path : Data.ActiveGraphs) Paths.Add(Path);
+        TSet<FGuid> Missing;
+        for (const auto& Pair : Data.RequiredSteps) Missing.Add(Pair.Key);
+        for (const auto& Path : Paths)
+        {
+            auto* Graph = TSoftObjectPtr<UQuestlineGraph>(Path).LoadSynchronous();
+            if (!Graph) return TEXT("Missing required definition ") + Path.ToString();
+            Pins.Emplace(Graph);
+            FQuestDefinitionIndex Index;
+            auto Error = Index.Check(*Graph, Path, Data.RequiredPlacements, Data.RequiredSteps);
+            if (!Error.IsEmpty()) return Error;
+            for (const auto& Node : Index.Nodes) Missing.Remove(Node.Key);
+        }
+        if (!Missing.IsEmpty()) return TEXT("Missing legacy placement ") + Missing.CreateConstIterator()->ToString();
+        return {};
+    }
+}
+
 FString UQuestManagerSubsystem::CheckEnvelope(const FSimpleQuestSaveSnapshot& Candidate)
 {
     if (!FSimpleQuestSaveSnapshot::SupportsVersion(Candidate.Version)) return TEXT("Unsupported quest snapshot version");
@@ -382,18 +453,47 @@ FString UQuestManagerSubsystem::CheckEnvelope(const FSimpleQuestSaveSnapshot& Ca
         if (Work.bWaiting != Candidate.DeferredActivations.Contains(Pair.Key) ||
             Work.bCompleting != Candidate.DeferredCompletions.Contains(Pair.Key)) return Missing(TEXT("Inconsistent pending work"));
     }
-    for (const auto& Pair : Candidate.ObjectiveStates)
-        if (!Candidate.RequiredPlacements.Contains(Pair.Key)) return TEXT("Unowned objective progress");
+    // Both ingress and egress use this exact relation. Components can omit optional data,
+    // but no payload can attach to an undeclared placement or to the wrong phase.
+    const auto Unowned = [&Candidate](const auto& Records, auto Phase) -> TOptional<FGuid>
+    {
+        for (const auto& Pair : Records)
+        {
+            const auto* Owner = Candidate.RequiredPlacements.Find(Pair.Key);
+            if (!Owner || !(Owner->*Phase)) return Pair.Key;
+        }
+        return {};
+    };
+    for (const auto& Unexpected : {
+            Unowned(Candidate.ObjectiveStates, &FQuestSavedPlacement::bLive),
+            Unowned(Candidate.DeferredActivations, &FQuestSavedPlacement::bWaiting),
+            Unowned(Candidate.DeferredEntryQueues, &FQuestSavedPlacement::bWaiting),
+            Unowned(Candidate.DeferredCompletions, &FQuestSavedPlacement::bCompleting)})
+    {
+        if (Unexpected.IsSet())
+            return FString::Printf(TEXT("Unowned saved work at placement %s"), *Unexpected.GetValue().ToString());
+    }
     return {};
 }
 
-bool UQuestManagerSubsystem::ApplySession(const FSimpleQuestSaveSnapshot& Snapshot, bool OnTravel)
+bool UQuestManagerSubsystem::ApplySession(const FSimpleQuestSaveSnapshot& Source, bool OnTravel)
 {
     if (!AllowsReplacement() || !QuestStateSubsystem || QuestStateSubsystem->bCapturingSnapshot) return false;
     // Reject malformed work before disarming the live run. Actual bindings remain a world-dependent check.
-    if (const FString Error = CheckEnvelope(Snapshot); !Error.IsEmpty())
+    const uint64 Preparing = GetSessionGeneration();
+    const FSimpleQuestSaveSnapshot Snapshot = Source;
+    TArray<TStrongObjectPtr<UQuestlineGraph>> Definitions;
+    FString Error = CheckEnvelope(Snapshot);
+    if (Error.IsEmpty()) Error = PrepareDefinitions(Snapshot, Definitions);
+    if (!QuestStateSubsystem || Preparing != GetSessionGeneration() || !AllowsReplacement()) return false;
+    if (!Error.IsEmpty())
     {
+        // A failed previous restore has no playable state. Revoke its partial runs
+        // on retry, while leaving a running, healthy session completely intact.
+        if (!Restore.IsBusy() && (!Restore.Failed.IsEmpty() || !Restore.Failure.IsEmpty()))
+            EndAllQuestlineRuns();
         RejectedSnapshot = Error;
+        UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Quest snapshot rejected: %s"), *Error);
         return false;
     }
     if (!QuestStateSubsystem->ReplaceRegistry(Snapshot)) return false;
@@ -459,22 +559,7 @@ EQuestSnapshotCaptureResult UQuestManagerSubsystem::TryCaptureState(FSimpleQuest
     if (const auto Status = SnapshotReadiness(); Status != EResult::Captured) return Status;
     if (Session != GetSessionGeneration() || Revision != StateRevision) return EResult::Busy;
     // A capture hook may supply private data, but cannot invent another placement.
-    const auto Matches = [&Candidate](const auto& Payload, auto Flag, bool Optional)
-    {
-        int32 Count = 0;
-        for (const auto& [Key, Work] : Candidate.RequiredPlacements)
-        {
-            if (!(Work.*Flag)) continue;
-            if (Payload.Contains(Key)) ++Count;
-            else if (!Optional) return false;
-        }
-        return Count == Payload.Num();
-    };
-    for (const auto& Pair : Candidate.RequiredPlacements)
-        if (Pair.Value.bRequiresProgress && !Candidate.ObjectiveStates.Contains(Pair.Key)) return EResult::Unavailable;
-    if (!Matches(Candidate.ObjectiveStates, &FQuestSavedPlacement::bLive, true)
-        || !Matches(Candidate.DeferredActivations, &FQuestSavedPlacement::bWaiting, false)
-        || !Matches(Candidate.DeferredCompletions, &FQuestSavedPlacement::bCompleting, false)) return EResult::Unavailable;
+    if (!CheckEnvelope(Candidate).IsEmpty()) return EResult::Unavailable;
     OutSnapshot = MoveTemp(Candidate);
     return EResult::Captured;
 }
@@ -2107,15 +2192,10 @@ bool UQuestManagerSubsystem::ValidateObligations(const UQuestlineGraph& Definiti
         return false;
     };
 
-    TMap<FGuid, const UQuestNodeBase*> ByPlacement;
-    for (const auto& Pair : Definition.GetCompiledNodes())
-    {
-        if (!Pair.Value || !Pair.Value->GetQuestGuid().IsValid()) continue;
-        const auto Key = MakeNodeSaveKey(Path, Pair.Value->GetQuestGuid());
-        if (ByPlacement.Contains(Key) && (Restore.Required.Contains(Key) || Restore.LegacySteps.Contains(Key)))
-            return Fail(Key, TEXT("Ambiguous placement"));
-        ByPlacement.Add(Key, Pair.Value.Get());
-    }
+    FQuestDefinitionIndex Index;
+    if (const auto Error = Index.Check(Definition, Path, Restore.Required, Restore.LegacySteps); !Error.IsEmpty())
+        return Fail({}, *Error);
+    const auto& ByPlacement = Index.Nodes;
     TMap<FGameplayTag,int32> Contributions;
     // Seed the full domain even when a save lost the final owner of a live fact.
     if (Restore.Schema >= 3)
@@ -2137,13 +2217,6 @@ bool UQuestManagerSubsystem::ValidateObligations(const UQuestlineGraph& Definiti
         const auto& Saved = Item.Value;
         if (Saved.Root != Path) continue;
         const auto* Node = ByPlacement.FindRef(Item.Key);
-        if (!Node || Node->GetQuestGuid() != Saved.Placement)
-            return Fail(Item.Key, TEXT("Missing required placement"));
-        if (FSoftClassPath(Node->GetClass()) != Saved.NodeClass)
-            return Fail(Item.Key, TEXT("Incompatible node type"));
-        const auto* Step = Cast<UQuestStep>(Node);
-        if (Step && !Step->GetQuestObjective().IsNull() && Step->GetQuestObjective().ToSoftObjectPath() != Saved.ObjectiveClass)
-            return Fail(Item.Key, TEXT("Incompatible objective type"));
         if (Saved.bRequiresProgress && !Restore.Objectives.Contains(Item.Key))
             return Fail(Item.Key, TEXT("Missing required objective progress"));
         if ((Saved.bWaiting && !Restore.Activations.Contains(Item.Key)) ||
@@ -2179,7 +2252,6 @@ bool UQuestManagerSubsystem::ValidateObligations(const UQuestlineGraph& Definiti
     for (const auto& Pair : ByPlacement)
     {
         if (!Restore.LegacySteps.Contains(Pair.Key)) continue;
-        if (!Pair.Value->IsA<UQuestStep>()) return Fail(Pair.Key, TEXT("Incompatible legacy step"));
         Restore.LegacySteps.Remove(Pair.Key);
     }
     for (const auto& Pair : Contributions) Restore.Contributions.FindOrAdd(Pair.Key) += Pair.Value;
