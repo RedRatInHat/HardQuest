@@ -9,6 +9,7 @@ SimpleCore.Signal.Dedupe.SubscriptionsSeparatedInTimeDeliverOnce
 SimpleCore.Signal.Delivery.EligibilityAndLifetime
 SimpleCore.Signal.Delivery.FactArrival
 SimpleCore.Signal.Observer.RemoveDuringRegistration
+SimpleCore.Signal.Observer.ReRegister
 SimpleCore.TestSupport.FixtureTags.LiveOnlyInsideTheScope
 SimpleCore.WorldState.CatchUp.CountDoesNotDuplicate
 SimpleCore.WorldState.CatchUp.DescendantsReachAnyDepth
@@ -89,9 +90,9 @@ SimpleQuest.GraphEditor.EndRunStopsFanOut.DeactivatedFanOut
 SimpleQuest.GraphEditor.EndRunStopsFanOut.DeactivatedFanOutControl
 SimpleQuest.GraphEditor.EndRunStopsFanOut.DeactivatedFanOutFromRoot
 SimpleQuest.GraphEditor.EndRunStopsFanOut.DuringObjectiveDeactivation
+SimpleQuest.GraphEditor.EndRunStopsFanOut.EndedEvent
 SimpleQuest.GraphEditor.EndRunStopsFanOut.EndWithEnd
 SimpleQuest.GraphEditor.EndRunStopsFanOut.EndWithRestart
-SimpleQuest.GraphEditor.EndRunStopsFanOut.EndedEvent
 SimpleQuest.GraphEditor.EndRunStopsFanOut.Forward
 SimpleQuest.GraphEditor.EndRunStopsFanOut.InterruptWithEnd
 SimpleQuest.GraphEditor.EndRunStopsFanOut.InterruptWithRestart
@@ -142,6 +143,8 @@ SimpleQuest.Hold.ReportsEveryReachingReason
 SimpleQuest.Observer.Dedupe.CatchUpReportsEachTagOnce
 SimpleQuest.Observer.Dedupe.OverlappingTagsDeliverOnceLive
 SimpleQuest.Observer.Dedupe.SeparateTagsBothReport
+SimpleQuest.Observer.RemoveDuringRegistration
+SimpleQuest.Observer.RestoreProjection
 SimpleQuest.Ordering.AncestorPrecedesDescendant
 SimpleQuest.Ordering.ArrivalOrdersRoots
 SimpleQuest.Ordering.KeysReadAtDivergence
@@ -157,8 +160,8 @@ SimpleQuest.Ordering.UnstartedDoesNotCompareOnArrival
 SimpleQuest.PrerequisiteExpression.AddEntryLeaf
 SimpleQuest.PrerequisiteExpression.AddResolutionLeaf
 SimpleQuest.PrerequisiteExpression.CollectLeavesEntry
-SimpleQuest.Resolver.Apply.CompileRetry
 SimpleQuest.Resolver.Apply.CompiledLabelRejectionKeepsCurrentName
+SimpleQuest.Resolver.Apply.CompileRetry
 SimpleQuest.Resolver.Apply.ConditionShape.And
 SimpleQuest.Resolver.Apply.ConditionShape.Or
 SimpleQuest.Resolver.Apply.CreatesNodes
@@ -281,11 +284,12 @@ SimpleQuest.Resolver.Plan.ResetReference
 SimpleQuest.Resolver.Plan.SelfRow
 SimpleQuest.Resolver.Plan.SilentChildren
 SimpleQuest.Resolver.Plan.SynthesizedSelfRow
-SimpleQuest.Resolver.PublicExportMatchesFolderExport
 SimpleQuest.Resolver.Publication.JSON
 SimpleQuest.Resolver.Publication.TSV
+SimpleQuest.Resolver.PublicExportMatchesFolderExport
 SimpleQuest.Resolver.Read.BlankColumnIsDeclared
 SimpleQuest.Resolver.Read.BlankGateColumnsAreSilent
+SimpleQuest.Resolver.Read.TypedSource
 SimpleQuest.Resolver.Reattach.ChildIndicesSortNumerically
 SimpleQuest.Resolver.Reattach.DeclaredChildrenRebuild
 SimpleQuest.Resolver.Reattach.MixedClassChildrenKeepIndexOrder
@@ -294,9 +298,11 @@ SimpleQuest.Resolver.Report.PlanJsonIsDeterministic
 SimpleQuest.Resolver.RestoreCell.TagCellRejectsForeignStruct
 SimpleQuest.Resolver.RoundTrip.InstancedChildKeys
 SimpleQuest.Resolver.RoundTrip.NestedGraphLevel
+SimpleQuest.Resolver.RoundTrip.RemovedWire
 SimpleQuest.Resolver.RoundTrip.Vocabulary
 SimpleQuest.Resolver.RoundTrip.Wiring
 SimpleQuest.Resolver.RowApplyRefusesWholesale
+SimpleQuest.Resolver.RowApplyReviewedValues
 SimpleQuest.Resolver.RowApplyUndoRestoresTheTable
 SimpleQuest.Resolver.RowApplyWritesOnlyWhatThePlanNames
 SimpleQuest.Resolver.RowPlanClaimsOnlyWhatItKeys
@@ -366,6 +372,7 @@ SimpleQuest.Runtime.GiveAllKeepsItsSession.Reoffer
 SimpleQuest.Runtime.GiveAllKeepsItsSession.ResetAndRestart
 SimpleQuest.Runtime.GiveAllKeepsItsSession.RestartOneRoot
 SimpleQuest.Runtime.GiveAllKeepsItsSession.RestoreBlockedOffer
+SimpleQuest.Runtime.GiveAllKeepsItsSession.RestoreEnabledOffer
 SimpleQuest.Runtime.GiveKeepsItsSession.Cancel
 SimpleQuest.Runtime.GiveKeepsItsSession.CancelOnActivated
 SimpleQuest.Runtime.GiveKeepsItsSession.CancelOtherPlacement
@@ -380,6 +387,7 @@ SimpleQuest.Runtime.ResetDuringBlock.GraphUtility
 SimpleQuest.Runtime.ResetDuringBlock.Ordinary
 SimpleQuest.Runtime.Terminal.ExternalResolution
 SimpleQuest.Runtime.Terminal.ImmediateCycle
+SimpleQuest.Runtime.Trigger.CleanupOwnership
 SimpleQuest.Runtime.Trigger.OriginalRecipients
 SimpleQuest.Runtime.Trigger.PlacementIdentity
 SimpleQuest.Runtime.Trigger.ReactivateOnFactRemoval
@@ -412,6 +420,7 @@ SimpleQuest.Save.Restore.RequiredData
 SimpleQuest.Save.Schema.ActivePlacement
 SimpleQuest.Save.Schema.Continuation
 SimpleQuest.Save.Schema.MutationDuringCapture
+SimpleQuest.Save.Schema.PlacementResume
 SimpleQuest.SaveLoad.ApplySnapshotRebuildsIndices
 SimpleQuest.SaveLoad.CountingObjectiveCaptureRestore
 SimpleQuest.SaveLoad.LegacyFile
@@ -429,6 +438,7 @@ SimpleQuest.TagComposer.StripOutcomePrefix
 SimpleQuest.TagComposer.SwapNamespacePrefix
 SimpleUI.Typewriter.AppendDuringSkip
 SimpleUI.Typewriter.ClearDuringSkip
+SimpleUI.Typewriter.EndIdentity
 SimpleUI.Typewriter.InsertDuringSkip
 SimpleUI.Typewriter.Instant
 SimpleUI.Typewriter.InterruptChar

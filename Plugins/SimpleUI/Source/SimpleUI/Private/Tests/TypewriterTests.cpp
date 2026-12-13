@@ -14,7 +14,7 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FTypewriterQueueContract, "SimpleUI.Typewriter
 void FTypewriterQueueContract::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
     Names = Commands = { TEXT("Instant"), TEXT("AppendDuringSkip"), TEXT("ReplaceDuringSkip"),
-        TEXT("InsertDuringSkip"), TEXT("PauseFromEnd"), TEXT("ClearDuringSkip"), TEXT("InterruptStart"), TEXT("InterruptChar"), TEXT("PauseAndRelease"), TEXT("TimedDwell") };
+        TEXT("InsertDuringSkip"), TEXT("PauseFromEnd"), TEXT("ClearDuringSkip"), TEXT("InterruptStart"), TEXT("InterruptChar"), TEXT("PauseAndRelease"), TEXT("TimedDwell"), TEXT("EndIdentity") };
 }
 bool FTypewriterQueueContract::RunTest(const FString& Mode)
 {
@@ -43,7 +43,38 @@ bool FTypewriterQueueContract::RunTest(const FString& Mode)
     Text->SetDisplayDelayMinMax(Instant ? FVector2D::ZeroVector : FVector2D(1.0,1.0));
     Text->SetNextTextDelay(0);
     const FText Line = FText::FromString(TEXT("Same line"));
-    if (Mode == TEXT("InterruptStart") || Mode == TEXT("InterruptChar"))
+    if (Mode == TEXT("EndIdentity"))
+	{
+		enum class EEdit { Interrupt, Replace, Natural, Clear, Nested, Identical };
+		const auto Head = [&]
+		{
+			TArray<FText> Lines;
+			Text->GetQueuedTexts(Lines);
+			return Lines.IsEmpty() ? FString() : Lines[0].ToString();
+		};
+		for (auto Edit : { EEdit::Interrupt, EEdit::Replace, EEdit::Natural, EEdit::Clear, EEdit::Nested, EEdit::Identical })
+		{
+			const FText Next = Edit == EEdit::Identical ? Line : INVTEXT("Next row");
+			Text->QueueText(Line);
+			const int32 Started = Events->Starts, Ended = Events->Ends;
+			Events->AtEnd = [&]
+			{
+				TestEqual(TEXT("End identifies the interrupted row"), Head(), Edit == EEdit::Clear ? FString() : Line.ToString());
+				if (Edit == EEdit::Nested) Text->QueueText(INVTEXT("Nested row"), true, true);
+			};
+			if (Edit == EEdit::Replace) Text->ReplaceTextAt(Next, 0);
+			else if (Edit == EEdit::Natural) { Text->QueueText(Next); Text->SkipToNextText(); }
+			else if (Edit == EEdit::Clear) Text->ClearTextQueue(true);
+			else Text->QueueText(Next, true, false);
+			Events->AtEnd = nullptr;
+			TestEqual(TEXT("One end per display"), Events->Ends - Ended, 1);
+			TestEqual(TEXT("Only the winning row starts"), Events->Starts - Started, Edit == EEdit::Clear ? 0 : 1);
+			if (Edit != EEdit::Clear) TestEqual(TEXT("New head"), Head(), Edit == EEdit::Nested ? FString(TEXT("Nested row")) : Next.ToString());
+			Text->ClearTextQueue(true);
+		}
+		return !HasAnyErrors();
+	}
+	if (Mode == TEXT("InterruptStart") || Mode == TEXT("InterruptChar"))
     {
         const bool FromStart = Mode == TEXT("InterruptStart");
         const FText Replacement = FText::FromString(TEXT("B"));

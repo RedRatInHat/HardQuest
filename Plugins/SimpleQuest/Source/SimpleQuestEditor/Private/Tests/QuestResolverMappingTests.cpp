@@ -64,6 +64,7 @@
 #include "Resolver/QuestRowPlanner.h"
 #include "Resolver/QuestRowRestore.h"
 #include "Resolver/TsvQuestDataFormat.h"
+#include "Resolver/JsonQuestDataFormat.h"
 #include "Rewards/XPReward.h"
 #include "ScopedTransaction.h"
 #include "Subsystems/AssetEditorSubsystem.h"
@@ -4503,55 +4504,165 @@ bool FQuestResolver_ExportPlansRatherThanWritesIntoATable::RunTest(const FString
 // APPLY WRITES WHAT THE PLAN NAMES AND NOTHING ELSE. The declare-versus-silence contract reaching into an asset we do
 // not own: a field the source never mentioned must survive untouched, and a created row must hold the STRUCT's defaults
 // rather than whatever the allocation contained.
+namespace QuestTestFixtures
+{
+struct FRowWrite
+{
+	TStrongObjectPtr<UDataTable> Table{NewObject<UDataTable>(GetTransientPackage(), NAME_None, RF_Transactional)};
+	FQuestDataBundle Source;
+	UQuestImportMapping* Mapping = MakeMapping();
+	FQuestInPlacePlan Plan;
+	FQuestApplyResult Result;
+
+	FRowWrite()
+	{
+		Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+		FQuestResolverTestRow Boss;
+		Boss.type = TEXT("step");
+		Boss.label = TEXT("Slay the boss");
+		Boss.amount = 7;
+		Table->AddRow(TEXT("kill_boss"), Boss);
+		AddRow(Content(), TEXT("kill_boss"), {{TEXT("type"), TEXT("step")}, {TEXT("label"), TEXT("Kill the boss")}});
+	}
+
+	FQuestDataTable& Content() { return Source.TablesByType.FindOrAdd(TEXT("content")); }
+	void Write()
+	{
+		PlanQuestRowsIntoTable(Source, *Table, *Mapping, Plan);
+		ApplyQuestRowPlan(*Table, Plan, Result);
+	}
+	const FQuestResolverTestRow* Find(FName Id = TEXT("kill_boss")) const
+	{
+		return Table->FindRow<FQuestResolverTestRow>(Id, TEXT("Row check"), false);
+	}
+};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRowReview, "SimpleQuest.Resolver.RowApplyReviewedValues", TestFlags)
+bool FQuestRowReview::RunTest(const FString&)
+{
+	enum class EEdit { Same, Target, Source, Case, Other };
+	for (auto Edit : {EEdit::Same,EEdit::Target,EEdit::Source,EEdit::Case,EEdit::Other})
+	{
+		QuestTestFixtures::FRowWrite Rows;
+		auto* Target = Rows.Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"),TEXT("Author edit"));
+		auto& Source = Rows.Content().Rows[0].Cells;
+		Target->amount = 3;
+		Source.Remove(TEXT("label"));
+		Source.Add(TEXT("amount"),FQuestDataValue::MakeString(TEXT("5")));
+		const auto Preview = [&]
+		{
+			FQuestInPlacePlan Plan;
+			PlanQuestRowsIntoTable(Rows.Source,*Rows.Table,*Rows.Mapping,Plan);
+			return Plan;
+		};
+		auto Reviewed = Preview();
+		if (Edit == EEdit::Other) Target->label = TEXT("unrelated");
+		if (Edit == EEdit::Target) Target->amount = 7;
+		if (Edit == EEdit::Source) Source[TEXT("amount")].StringForm = TEXT("9");
+		if (Edit == EEdit::Case) Source[TEXT("type")].StringForm = TEXT("Step");
+		const auto Apply = [&]
+		{
+			const auto Current = Preview();
+			if (!QuestImport_MatchesPreview(Reviewed,Current)) { Reviewed = Current; return false; }
+			FScopedTransaction Tx(INVTEXT("Apply reviewed data"));
+			FQuestApplyResult Result;
+			ApplyQuestRowPlan(*Rows.Table,Current,Result);
+			return !Result.bRefused && Result.ChangedAnything();
+		};
+		const bool Conflict = Edit != EEdit::Same && Edit != EEdit::Other;
+		const int32 Before = Target->amount;
+		const FString Note = Target->label;
+		TestEqual(TEXT("Only relevant changes require another review"),Apply(),!Conflict);
+		if (Conflict)
+		{
+			TestEqual(TEXT("No stale writes"),Rows.Find()->amount,Before);
+			TestTrue(TEXT("Updated plan is sufficient"),Apply());
+		}
+		TestTrue(TEXT("Only reviewed values applied"),Rows.Find()->amount == (Edit == EEdit::Source ? 9 : 5) && Rows.Find()->label == Note);
+		if (Rows.Find()->amount != Before) TestTrue(TEXT("Undo returns to latest author value"),GEditor->UndoTransaction() && Rows.Find()->amount == Before);
+	}
+	QuestTestFixtures::FRowWrite Rows;
+	PlanQuestRowsIntoTable(Rows.Source,*Rows.Table,*Rows.Mapping,Rows.Plan);
+	auto* Target = Rows.Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"),TEXT("Late edit"));
+	Target->label = TEXT("concurrent");
+	ApplyQuestRowPlan(*Rows.Table,Rows.Plan,Rows.Result);
+	TestTrue(TEXT("Even a late edit is safe"),Rows.Result.bRefused && Rows.Find()->label == TEXT("concurrent"));
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRemovedWire, "SimpleQuest.Resolver.RoundTrip.RemovedWire", TestFlags)
+bool FQuestRemovedWire::RunTest(const FString&)
+{
+	for (const bool Last : {false,true})
+	{
+		QuestTestFixtures::FRowWrite Rows;
+		AddKind(*Rows.Mapping,UQuestlineNode_Step::StaticClass(),{TEXT("step")});
+		auto& Wire = Rows.Mapping->WireBindings.AddDefaulted_GetRef();
+		Wire.SourceColumn = TEXT("label");
+		Wire.EdgeVerb = TEXT("outcome");
+		Wire.Qualifier = TEXT("SimpleQuest.Outcome.Solved");
+		const FString Initial = Last ? TEXT("dest") : TEXT("(dest,other)");
+		auto* Target = Rows.Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"),TEXT("Wire"));
+		Target->label = Initial;
+		FQuestResolverTestRow Extra;
+		Extra.type = TEXT("step");
+		Extra.amount = 9;
+		Rows.Table->AddRow(TEXT("dest"),Extra);
+		Rows.Table->AddRow(TEXT("other"),Extra);
+		FQuestDataEndpoint Endpoint;
+		Endpoint.Kind = EQuestEndpointKind::DataTable;
+		Endpoint.Table = TSoftObjectPtr<UDataTable>(Rows.Table.Get());
+		TArray<FString> Warnings;
+		const auto Read = [&](FQuestDataBundle& Bundle)
+		{
+			FString Error;
+			if (!ReadEndpointBundle(Endpoint,Bundle,Error) || !QuestBundle_ApplyMapping(Bundle,*Rows.Mapping,Warnings)) return false;
+			QuestBundle_ApplyWireBindings(Bundle,*Rows.Mapping,Warnings);
+			return true;
+		};
+		FQuestDataBundle Bundle;
+		if (!Read(Bundle) || !TestEqual(TEXT("Read actual wires"),Bundle.Edges.Num(),Last ? 1 : 2)) return false;
+		Bundle.Edges.RemoveAll([](const auto& Edge){return Edge.To == TEXT("dest");});
+		QuestBundle_ApplyReverseMapping(Bundle,*Rows.Mapping,{}, {},Warnings);
+		PlanQuestRowsIntoTable(Bundle,*Rows.Table,*Rows.Mapping,Rows.Plan);
+		{
+			FScopedTransaction Transaction(INVTEXT("Remove outgoing wire"));
+			ApplyQuestRowPlan(*Rows.Table,Rows.Plan,Rows.Result);
+		}
+		if (!TestTrue(TEXT("Removing an edge writes the mapped cell"),Rows.Result.ChangedAnything())) continue;
+		const FString Expected = Last ? TEXT("") : TEXT("other");
+		TestTrue(TEXT("Exactly one target removed"), Rows.Find()->label == Expected && Rows.Find()->amount == 7 && Rows.Find(TEXT("other"))->amount == 9);
+		TestTrue(TEXT("Undo restores original wire"),GEditor->UndoTransaction() && Rows.Find()->label == Initial);
+		TestTrue(TEXT("Redo confirms removal"),GEditor->RedoTransaction() && Rows.Find()->label == Expected);
+		FQuestDataBundle ReadBack;
+		if (!Read(ReadBack)) return false;
+		TestEqual(TEXT("Deleted edge stays absent"),ReadBack.Edges.Num(),Last ? 0 : 1);
+		FQuestInPlacePlan Repeated;
+		PlanQuestRowsIntoTable(Bundle,*Rows.Table,*Rows.Mapping,Repeated);
+		TestEqual(TEXT("Repeated export is empty"),Repeated.ChangedNodeCount(),0);
+	}
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyWritesOnlyWhatThePlanNames,
 	"SimpleQuest.Resolver.RowApplyWritesOnlyWhatThePlanNames", TestFlags)
-bool FQuestResolver_RowApplyWritesOnlyWhatThePlanNames::RunTest(const FString& Parameters)
+bool FQuestResolver_RowApplyWritesOnlyWhatThePlanNames::RunTest(const FString&)
 {
-	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowApplyProbe"), RF_Transactional);
-	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
-	Table->AddToRoot();
-
-	FQuestResolverTestRow Boss;
-	Boss.type   = TEXT("step");
-	Boss.label  = TEXT("Slay the boss");
-	Boss.amount = 7;                       // never mentioned by the source below - must survive
-	Table->AddRow(TEXT("kill_boss"), Boss);
-
-	FQuestDataBundle Bundle;
-	FQuestDataTable Content;
-	AddRow(Content, TEXT("kill_boss"),  { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Kill the boss") } });
-	AddRow(Content, TEXT("talk_smith"), { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Talk to the smith") } });
-	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
-
-	UQuestImportMapping* Mapping = MakeMapping();
-
-	FQuestInPlacePlan Plan;
-	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
-
-	FQuestApplyResult Result;
-	ApplyQuestRowPlan(*Table, Plan, Result);
-
-	TestFalse(TEXT("A clean plan is not refused"), Result.bRefused);
-	TestEqual(TEXT("One row was created"), Result.EntitiesCreated, 1);
-	TestTrue(TEXT("Something was written"), Result.ChangedAnything());
-
-	FQuestResolverTestRow* Updated = Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"), TEXT("test"), false);
-	if (TestNotNull(TEXT("The updated row is still there"), Updated))
-	{
-		TestEqual(TEXT("The named cell was written"), Updated->label, FString(TEXT("Kill the boss")));
-		// The whole point. A source that says nothing about a field is not asserting that it should be cleared.
-		TestEqual(TEXT("A field the source never mentioned is untouched"), Updated->amount, 7);
-	}
-
-	FQuestResolverTestRow* Created = Table->FindRow<FQuestResolverTestRow>(TEXT("talk_smith"), TEXT("test"), false);
-	if (TestNotNull(TEXT("The created row exists"), Created))
-	{
-		TestEqual(TEXT("...carrying what the source gave it"), Created->label, FString(TEXT("Talk to the smith")));
-		// Seeded from FStructOnScope, so an unmentioned field holds the struct default rather than allocation garbage.
-		TestEqual(TEXT("...and struct defaults for everything else"), Created->amount, 0);
-	}
-
-	Table->RemoveFromRoot();
+	QuestTestFixtures::FRowWrite Rows;
+	AddRow(Rows.Content(), TEXT("talk_smith"), {{TEXT("type"), TEXT("step")}, {TEXT("label"), TEXT("Talk to the smith")}});
+	Rows.Write();
+	TestFalse(TEXT("A clean plan is not refused"), Rows.Result.bRefused);
+	TestEqual(TEXT("One row was created"), Rows.Result.EntitiesCreated, 1);
+	TestTrue(TEXT("Something was written"), Rows.Result.ChangedAnything());
+	const auto* Updated = Rows.Find();
+	const auto* Created = Rows.Find(TEXT("talk_smith"));
+	if (!TestNotNull(TEXT("The updated row is still there"), Updated) ||
+		!TestNotNull(TEXT("The created row exists"), Created)) return false;
+	TestEqual(TEXT("The named cell was written"), Updated->label, FString(TEXT("Kill the boss")));
+	TestEqual(TEXT("A field the source never mentioned is untouched"), Updated->amount, 7);
+	TestEqual(TEXT("The created label matches the source"), Created->label, FString(TEXT("Talk to the smith")));
+	TestEqual(TEXT("The new row keeps defaults"), Created->amount, 0);
 	return true;
 }
 
@@ -4562,53 +4673,20 @@ bool FQuestResolver_RowApplyWritesOnlyWhatThePlanNames::RunTest(const FString& P
 // this file would notice a regression putting it back.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyUndoRestoresTheTable,
 	"SimpleQuest.Resolver.RowApplyUndoRestoresTheTable", TestFlags)
-bool FQuestResolver_RowApplyUndoRestoresTheTable::RunTest(const FString& Parameters)
+bool FQuestResolver_RowApplyUndoRestoresTheTable::RunTest(const FString&)
 {
-	if (!GEditor) { AddError(TEXT("No GEditor - this test cannot verify undo, rather than passing vacuously.")); return false; }
-
-	// RF_Transactional is load-bearing: without it Modify() records nothing and every assertion below would pass for
-	// the wrong reason. MakeTransientQuestlineGraph flags its EdGraph the same way.
-	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowApplyUndoProbe"), RF_Transactional);
-	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
-	Table->AddToRoot();
-
-	FQuestResolverTestRow Boss;
-	Boss.type  = TEXT("step");
-	Boss.label = TEXT("Slay the boss");
-	Table->AddRow(TEXT("kill_boss"), Boss);
-
-	FQuestDataBundle Bundle;
-	FQuestDataTable Content;
-	AddRow(Content, TEXT("kill_boss"), { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Kill the boss") } });
-	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
-
-	UQuestImportMapping* Mapping = MakeMapping();
-	FQuestInPlacePlan Plan;
-	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
-
+	if (!TestNotNull(TEXT("Editor for Undo"), GEditor)) return false;
+	QuestTestFixtures::FRowWrite Rows;
 	{
-		// The CALLER owns the transaction - the applier deliberately opens none, so this mirrors what the toolkit does.
 		FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestTests", "RowApplyUndo", "Write rows"));
-		FQuestApplyResult Result;
-		ApplyQuestRowPlan(*Table, Plan, Result);
-		TestTrue(TEXT("The apply wrote something"), Result.ChangedAnything());
+		Rows.Write();
 	}
-
-	// Asserted BEFORE the undo so the test cannot pass by nothing having happened in the first place.
-	FQuestResolverTestRow* AfterApply = Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"), TEXT("test"), false);
-	if (!TestNotNull(TEXT("The row survives the apply"), AfterApply)) { Table->RemoveFromRoot(); return false; }
-	TestEqual(TEXT("The apply changed the value"), AfterApply->label, FString(TEXT("Kill the boss")));
-
+	TestTrue(TEXT("The apply wrote something"), Rows.Result.ChangedAnything());
+	if (!TestNotNull(TEXT("Row survives apply"), Rows.Find())) return false;
+	TestEqual(TEXT("The apply changed the value"), Rows.Find()->label, FString(TEXT("Kill the boss")));
 	TestTrue(TEXT("The transaction can be undone"), GEditor->UndoTransaction());
-
-	// FindRow again rather than reusing the pointer: undo restores the row map wholesale, so the old allocation is gone.
-	FQuestResolverTestRow* AfterUndo = Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"), TEXT("test"), false);
-	if (TestNotNull(TEXT("The row is back after undo"), AfterUndo))
-	{
-		TestEqual(TEXT("Undo restored the original value"), AfterUndo->label, FString(TEXT("Slay the boss")));
-	}
-
-	Table->RemoveFromRoot();
+	if (!TestNotNull(TEXT("The row is back after undo"), Rows.Find())) return false;
+	TestEqual(TEXT("Undo restored the original value"), Rows.Find()->label, FString(TEXT("Slay the boss")));
 	return true;
 }
 
@@ -4617,45 +4695,18 @@ bool FQuestResolver_RowApplyUndoRestoresTheTable::RunTest(const FString& Paramet
 // outcome that leaves a studio's table in a state no one planned.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyRefusesWholesale,
 	"SimpleQuest.Resolver.RowApplyRefusesWholesale", TestFlags)
-bool FQuestResolver_RowApplyRefusesWholesale::RunTest(const FString& Parameters)
+bool FQuestResolver_RowApplyRefusesWholesale::RunTest(const FString&)
 {
-	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowApplyRefuseProbe"), RF_Transactional);
-	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
-	Table->AddToRoot();
-
-	FQuestResolverTestRow Boss;
-	Boss.type  = TEXT("step");
-	Boss.label = TEXT("Slay the boss");
-	Table->AddRow(TEXT("kill_boss"), Boss);
-
-	// A bound column the destination has no field for - the planner refuses, so the apply must decline everything,
-	// including the perfectly writable 'label' change sitting in the same plan.
-	UQuestImportMapping* Mapping = MakeMapping();
-	AddBinding(*Mapping, TEXT("reward_gold"), TEXT("Amount"));
-
-	FQuestDataBundle Bundle;
-	FQuestDataTable Content;
-	AddRow(Content, TEXT("kill_boss"), { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Kill the boss") },
-										 { TEXT("reward_gold"), TEXT("50") } });
-	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
-
-	FQuestInPlacePlan Plan;
-	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
-	TestFalse(TEXT("The planner did refuse"), Plan.Refusals.IsEmpty());
-
-	FQuestApplyResult Result;
-	ApplyQuestRowPlan(*Table, Plan, Result);
-
-	TestTrue(TEXT("The apply refuses"), Result.bRefused);
-	TestFalse(TEXT("...having written nothing"), Result.ChangedAnything());
-
-	FQuestResolverTestRow* Untouched = Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"), TEXT("test"), false);
-	if (TestNotNull(TEXT("The row is still there"), Untouched))
-	{
-		TestEqual(TEXT("...exactly as it was"), Untouched->label, FString(TEXT("Slay the boss")));
-	}
-
-	Table->RemoveFromRoot();
+	QuestTestFixtures::FRowWrite Rows;
+	AddBinding(*Rows.Mapping, TEXT("reward_gold"), TEXT("Amount"));
+	Rows.Content().Columns.Add(TEXT("reward_gold"));
+	Rows.Content().Rows[0].Cells.Add(TEXT("reward_gold"), FQuestDataValue::MakeString(TEXT("50")));
+	Rows.Write();
+	TestFalse(TEXT("The planner did refuse"), Rows.Plan.Refusals.IsEmpty());
+	TestTrue(TEXT("The apply refuses"), Rows.Result.bRefused);
+	TestFalse(TEXT("There was no write"), Rows.Result.ChangedAnything());
+	if (!TestNotNull(TEXT("The row is still there"), Rows.Find())) return false;
+	TestEqual(TEXT("The other change was not applied"), Rows.Find()->label, FString(TEXT("Slay the boss")));
 	return true;
 }
 
@@ -5266,6 +5317,89 @@ bool FQuestResolver_EnumeratedColumnsUseAuthoredNames::RunTest(const FString& Pa
 
 
 // HQ-PLAN. Applying a typed reset must satisfy the same comparison that planned it.
+namespace QuestTestFixtures
+{
+bool ReadRow(const FString& Field, const FString& Value, FQuestDataBundle& Bundle, bool Tsv = false)
+{
+	if (Tsv)
+	{
+		FTsvQuestDataFormat Reader;
+		return Reader.ReadBundle({{TEXT("content.tsv"), TEXT("key\t") + Field + TEXT("\nprobe\t") + Value + TEXT("\n")}}, Bundle);
+	}
+	FJsonQuestDataFormat Reader;
+	const FString Cell = Value.IsEmpty() ? FString() : TEXT("\"") + Field + TEXT("\":") + Value;
+	const FString Input = TEXT("{\"tablesByType\":{\"content\":{\"columns\":[\"") + Field +
+		TEXT("\"],\"rows\":[{\"key\":\"probe\",\"cells\":{") + Cell + TEXT("}}]}}}");
+	return Reader.ReadBundle({{TEXT("questline.json"), Input}}, Bundle);
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestTypedSource, "SimpleQuest.Resolver.Read.TypedSource", TestFlags)
+bool FQuestTypedSource::RunTest(const FString&)
+{
+	using QuestTestFixtures::ReadRow;
+	auto* Mapping = MakeMapping();
+	const auto Verify = [&](const FString& Field, const FString& Input, bool Tsv, bool Valid)
+	{
+		FQuestDataBundle Source;
+		if (!TestTrue(TEXT("Adapter read ") + Input, ReadRow(Field,Input,Source,Tsv))) return;
+		AddRow(Source.TablesByType.FindChecked(TEXT("content")), TEXT("valid"), {{TEXT("label"),TEXT("edited")}});
+		for (bool Existing : {false,true})
+		{
+			UDataTable* Table = NewObject<UDataTable>();
+			Table->RowStruct = FQuestTagRenameTestRow::StaticStruct();
+			FQuestTagRenameTestRow Row;
+			Row.amount = 3;
+			Row.ReferencedTags.AddTag(FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")));
+			if (Existing) Table->AddRow(TEXT("probe"),Row);
+			FQuestInPlacePlan Plan;
+			PlanQuestRowsIntoTable(Source,*Table,*Mapping,Plan);
+			FQuestApplyResult Result;
+			ApplyQuestRowPlan(*Table,Plan,Result);
+			const auto* Actual = Table->FindRow<FQuestTagRenameTestRow>(TEXT("probe"),TEXT("Typed"),false);
+			if (Valid)
+			{
+				TestTrue(TEXT("Valid ") + Input, Actual && Result.ChangedAnything() &&
+					(Field == TEXT("amount") ? Actual->amount == 82 : Actual->ReferencedTags.IsEmpty()));
+			}
+			else
+			{
+				TestTrue(TEXT("Addressed, atomic refusal for ") + Input, Result.bRefused && !Result.ChangedAnything() &&
+					!Table->GetRowMap().Contains(TEXT("valid")) && (Existing ? Actual && Actual->amount == 3 && Actual->ReferencedTags.Num() == 1 : Actual == nullptr) &&
+					Plan.Refusals.ContainsByPredicate([&](const FString& Why){return Why.Contains(TEXT("probe")) && Why.Contains(Field);}));
+			}
+		}
+	};
+	for (bool Tsv : {false,true})
+	{
+		Verify(TEXT("amount"), TEXT("82"), Tsv, true);
+		Verify(TEXT("amount"), Tsv ? TEXT("82steps") : TEXT("\"82steps\""), Tsv, false);
+		Verify(TEXT("amount"), TEXT("2.7"), Tsv, false);
+		Verify(TEXT("amount"), TEXT("2147483648"), Tsv, false);
+	}
+	Verify(TEXT("ReferencedTags"),TEXT("[\"SimpleQuest.Outcome.Solved\",\"Unknown.Missing.Tag\"]"),false,false);
+	Verify(TEXT("ReferencedTags"),TEXT("[true]"),false,false);
+	Verify(TEXT("ReferencedTags"),TEXT("[]"),false,true);
+	for (bool Complete : {false,true})
+	{
+		FQuestDataBundle Data;
+		if (!ReadRow(TEXT("NodeLabel"), Complete ? TEXT("{\"ns\":\"Demo\",\"key\":\"Id\",\"src\":\"A\"}") : TEXT("{\"ns\":\"Demo\",\"key\":\"Id\"}"),Data)) return false;
+		const auto& Row = Data.TablesByType.FindChecked(TEXT("content")).Rows[0];
+		FQuestNodePlanEntry Entry;
+		FQuestInPlacePlan Plan;
+		auto* Node = NewObject<UQuestlineNode_Step>();
+		DiffQuestObjectAgainstRow(Node,Row,{},Entry,Plan);
+		if (Complete)
+		{
+			TArray<FString> Skipped;
+			ApplyQuestChangesToObject(Node, Row.Key, Entry.Changes, Skipped);
+			TestTrue(TEXT("Localized identity retained"), Node->NodeLabel.IdenticalTo(FText::ChangeKey(TEXT("Demo"), TEXT("Id"), FText::FromString(TEXT("A")))));
+		}
+		else TestTrue(TEXT("Text requires source"), !Plan.Refusals.IsEmpty() && Entry.Changes.IsEmpty());
+	}
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResetReference, "SimpleQuest.Resolver.Plan.ResetReference", TestFlags)
 bool FQuestResetReference::RunTest(const FString&)
 {
@@ -5292,6 +5426,40 @@ bool FQuestResetReference::RunTest(const FString&)
 		TestTrue(TEXT("Reset is permitted"), Plan.Refusals.IsEmpty());
 		return Entry.Changes;
 	};
+	for (const auto Policy : {EQuestAbsentFieldPolicy::Preserve,EQuestAbsentFieldPolicy::Reset,EQuestAbsentFieldPolicy::Require})
+	for (const FString Value : {FString(),FString(TEXT("TSV")),FString(TEXT("null")),FString(TEXT("\"/Game/Other.Other\""))})
+	{
+		const bool Blank = Value.IsEmpty() || Value == TEXT("TSV");
+		FQuestDataBundle Data;
+		if (!QuestTestFixtures::ReadRow(TEXT("ConfigAsset"),Blank ? FString() : Value,Data,Value == TEXT("TSV"))) return false;
+		const auto& Source = Data.TablesByType.FindChecked(TEXT("content")).Rows[0];
+		FQuestAbsentPolicyResolver Rule;
+		Rule.Default = Policy;
+		FQuestNodePlanEntry Entry;
+		FQuestInPlacePlan Plan;
+		DiffQuestObjectAgainstRow(Step,Source,{},Entry,Plan,Rule);
+		const bool Refuse = Blank && Policy == EQuestAbsentFieldPolicy::Require;
+		TestEqual(TEXT("Only a required blank is refused"),!Plan.Refusals.IsEmpty(),Refuse);
+		if (Blank && Policy != EQuestAbsentFieldPolicy::Reset)
+		{
+			TestTrue(TEXT("No mutation for absent cell"), Entry.Changes.IsEmpty());
+			continue;
+		}
+		const auto Before = Slot->ToSoftObjectPath();
+		const auto Expected = Blank || Value == TEXT("null") ? FSoftObjectPath() : FSoftObjectPath(TEXT("/Game/Other.Other"));
+		if (!TestEqual(TEXT("External edit"),Entry.Changes.Num(),1)) continue;
+		{
+			FScopedTransaction Transaction(INVTEXT("Apply external config"));
+			TArray<FString> Skip;
+			ApplyQuestChangesToObject(Step,Source.Key,Entry.Changes,Skip);
+		}
+		FQuestNodePlanEntry Again;
+		DiffQuestObjectAgainstRow(Step,Source,{},Again,Plan,Rule);
+		TestTrue(TEXT("Expected reference and no second edit"), Slot->ToSoftObjectPath()==Expected && Again.Changes.IsEmpty());
+		TestTrue(TEXT("Undo external reference"), GEditor->UndoTransaction() && Slot->ToSoftObjectPath()==Before);
+		TestTrue(TEXT("Redo external reference"), GEditor->RedoTransaction() && Slot->ToSoftObjectPath()==Expected);
+		GEditor->UndoTransaction();
+	}
 	const auto Changes = Diff();
 	if (!TestEqual(TEXT("One reset requested"), Changes.Num(), 1)) return false;
 	const auto Previous = Slot->ToSoftObjectPath();

@@ -54,10 +54,14 @@ public:
 	UFUNCTION()
 	void OnOffersChanged(FGiveAvailabilityChange Change)
 	{
+		++OffersChanged;
 		auto Action = MoveTemp(OnAvailability);
 		if (Action) Action();
 	}
 	int32 Starts = 0;
+	int32 OffersChanged = 0;
+	UFUNCTION()
+	void OnObservedStart(FGameplayTag Tag, FGameplayTag Channel, FQuestEventPayload Payload, AActor* Giver) { ++Starts; RunOnce(); }
 	TArray<FGameplayTag> AddedFacts;
 	TArray<FGameplayTag> RemovedFacts;
 	TArray<TPair<FGameplayTag, TWeakObjectPtr<AActor>>> QuestGives;
