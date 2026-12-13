@@ -105,8 +105,9 @@ void UTypewriterTextBlock::Reveal(bool bInstant)
     if (!Current(Expected) || bIsPaused || Phase != EPhase::Revealing) return;
     if (!bComplete) { Schedule(Delay); return; }
     Phase = EPhase::Dwell;
+    // End observers may pause, replace or advance this line. They must see a complete phase.
+    Schedule(NextTextDelay);
     OnDisplayTextEnd.Broadcast();
-    if (Current(Expected) && Phase == EPhase::Dwell) Schedule(NextTextDelay);
 }
 
 void UTypewriterTextBlock::Advance(bool bInstant)
@@ -141,8 +142,18 @@ void UTypewriterTextBlock::SkipAllRemaining()
     if (bSkipping || Lines.IsEmpty()) return;
     TGuardValue<bool> Skipping(bSkipping, true);
     const uint64 Last = NextId;
-    while (!Lines.IsEmpty() && Lines[0].Id <= Last)
+    while (!Lines.IsEmpty())
     {
+        // Operate on surviving members of the original batch, wherever callbacks inserted new lines.
+        // Move only the line being consumed. Insertions retain their relative order.
+        const int32 Next = Lines.IndexOfByPredicate([Last](const FLine& Line) { return Line.Id <= Last; });
+        if (Next == INDEX_NONE) break;
+        if (Next > 0)
+        {
+            FLine Original = MoveTemp(Lines[Next]);
+            Lines.RemoveAt(Next);
+            Lines.Insert(MoveTemp(Original), 0);
+        }
         const auto Front = Lines[0].Id;
         if (Phase == EPhase::Idle) Start(true);
         if (Lines.IsEmpty() || Lines[0].Id != Front || Phase == EPhase::Idle) return;

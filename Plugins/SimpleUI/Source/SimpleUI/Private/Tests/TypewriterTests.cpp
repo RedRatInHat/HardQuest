@@ -6,7 +6,7 @@
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "Misc/AutomationTest.h"
-#include "Misc/ScopeExit.h"
+#include "CoreGlobals.h"
 #include "TimerManager.h"
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FTypewriterQueueContract, "SimpleUI.Typewriter",
@@ -14,15 +14,24 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FTypewriterQueueContract, "SimpleUI.Typewriter
 void FTypewriterQueueContract::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
     Names = Commands = { TEXT("Instant"), TEXT("AppendDuringSkip"), TEXT("ReplaceDuringSkip"),
-        TEXT("ClearDuringSkip"), TEXT("InterruptStart"), TEXT("InterruptChar"), TEXT("PauseAndRelease"), TEXT("TimedDwell") };
+        TEXT("InsertDuringSkip"), TEXT("PauseFromEnd"), TEXT("ClearDuringSkip"), TEXT("InterruptStart"), TEXT("InterruptChar"), TEXT("PauseAndRelease"), TEXT("TimedDwell") };
 }
 bool FTypewriterQueueContract::RunTest(const FString& Mode)
 {
-    TStrongObjectPtr<UGameInstance> Game(NewObject<UGameInstance>(GEngine));
-    Game->InitializeStandalone();
-    auto* World = Game->GetWorld();
+    struct FTypewriterWorld
+    {
+        TStrongObjectPtr<UGameInstance> Game{NewObject<UGameInstance>(GEngine)};
+        FTypewriterWorld() { Game->InitializeStandalone(); }
+        ~FTypewriterWorld()
+        {
+            UWorld* Created = Game->GetWorld();
+            Game->Shutdown();
+            if (Created) { GEngine->DestroyWorldContext(Created); Created->DestroyWorld(false); }
+        }
+    };
+    auto Fixture = MakeShared<FTypewriterWorld>();
+    auto* World = Fixture->Game->GetWorld();
     if (!World) return false;
-    ON_SCOPE_EXIT { Game->Shutdown(); GEngine->DestroyWorldContext(World); World->DestroyWorld(false); };
     TStrongObjectPtr<UTypewriterTextBlock> Text(NewObject<UTypewriterTextBlock>(World));
     TStrongObjectPtr<UTypewriterProbe> Events(NewObject<UTypewriterProbe>());
     Text->OnCharAdded.AddDynamic(Events.Get(), &UTypewriterProbe::Character);
@@ -45,6 +54,35 @@ bool FTypewriterQueueContract::RunTest(const FString& Mode)
         Text->SkipToNextText();
         TestEqual(TEXT("Only replacement finishes naturally"), Events->Trace,
             FString(FromStart ? TEXT("SESCEF") : TEXT("SCESCEF")));
+        return !HasAnyErrors();
+    }
+    // HQ-PHASE. End is public and can pause before QueueText returns.
+    if (Mode == TEXT("PauseFromEnd"))
+    {
+        Text->SetNextTextDelay(5.f);
+        Events->AtEnd = [&] { Text->PauseTypewriter(); };
+        Text->QueueText(FText::FromString(TEXT("A")));
+        TestTrue(TEXT("End callback paused the dwell"), Text->IsPaused());
+        Text->ResumeTypewriter();
+        World->GetTimerManager().Tick(0.25f);
+        TestTrue(TEXT("A nonzero dwell survives the first resumed tick"), Text->IsInDwell() && Events->Finals == 0);
+        Events->AtEnd = nullptr;
+        // TimerManager accepts one tick per frame. Keep the isolated world alive
+        // and advance simulated time on either side of the five-second boundary.
+        ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Fixture, Text, Events, Frame = GFrameCounter, Early = true]() mutable
+        {
+            if (Frame == GFrameCounter) return false;
+            Frame = GFrameCounter;
+            Fixture->Game->GetWorld()->GetTimerManager().Tick(Early ? 4.6f : 0.5f);
+            if (Early)
+            {
+                TestTrue(TEXT("Almost five seconds still belong to the line"), Text->IsInDwell() && Events->Finals == 0);
+                Early = false;
+                return false;
+            }
+            TestTrue(TEXT("The resumed delay finishes exactly once"), Text->IsIdle() && Events->Finals == 1);
+            return true;
+        }));
         return !HasAnyErrors();
     }
     if (Mode == TEXT("TimedDwell")) Text->SetNextTextDelay(0.4f);
@@ -81,11 +119,17 @@ bool FTypewriterQueueContract::RunTest(const FString& Mode)
     else
     {
         const bool Replace = Mode == TEXT("ReplaceDuringSkip");
-        Events->AtEnd = [&] { if (Events->Ends == 2) Text->QueueText(Line, Replace, Replace); };
+        const bool Insert = Mode == TEXT("InsertDuringSkip");
+        Events->AtEnd = [&]
+        {
+            if (Insert && Events->Ends == 1) Text->InsertTextAt(FText::FromString(TEXT("Inserted")), 1);
+            if (!Insert && Events->Ends == 2) Text->QueueText(Line, Replace, Replace);
+        };
         Text->SkipAllRemaining();
         TArray<FText> Queue;
         Text->GetQueuedTexts(Queue);
         TestEqual(TEXT("New line survives the original skip"), Queue.Num(), 1);
+        if (Insert) TestTrue(TEXT("The inserted line survives"), Queue.Num() == 1 && Queue[0].ToString() == TEXT("Inserted"));
         TestEqual(TEXT("Only initial lines completed"), Events->Ends, 2);
         TestEqual(TEXT("New conversation still open"), Events->Finals, 0);
         Text->ClearTextQueue(true);

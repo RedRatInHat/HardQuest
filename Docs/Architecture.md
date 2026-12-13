@@ -66,6 +66,10 @@ A publication snapshots its candidates and checks each handle again before dispa
 
 Fact subscriptions install their live handle before replaying existing state. Removing it cancels pending catch-up. Bulk registration checks each key again after replay because a handler may have removed or replaced the next subscription. A new publication supersedes a queued replay for that fact.
 
+### Text queues (SimpleUI)
+
+The typewriter starts its dwell timer before notifying end-of-line listeners. A pause inside that notification preserves the remaining delay. `SkipAllRemaining` consumes surviving lines from the batch that existed when the call began. Lines inserted by listeners retain their relative order for subsequent display. Clearing or interrupting the queue supersedes that batch.
+
 ## Two-Plugin Architecture
 
 SimpleQuest is built on SimpleCore. SimpleCore has zero knowledge of quests - it's a standalone coordination layer that any plugin or project system can use.

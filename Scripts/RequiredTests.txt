@@ -429,9 +429,11 @@ SimpleQuest.TagComposer.StripOutcomePrefix
 SimpleQuest.TagComposer.SwapNamespacePrefix
 SimpleUI.Typewriter.AppendDuringSkip
 SimpleUI.Typewriter.ClearDuringSkip
+SimpleUI.Typewriter.InsertDuringSkip
 SimpleUI.Typewriter.Instant
 SimpleUI.Typewriter.InterruptChar
 SimpleUI.Typewriter.InterruptStart
 SimpleUI.Typewriter.PauseAndRelease
+SimpleUI.Typewriter.PauseFromEnd
 SimpleUI.Typewriter.ReplaceDuringSkip
 SimpleUI.Typewriter.TimedDwell
