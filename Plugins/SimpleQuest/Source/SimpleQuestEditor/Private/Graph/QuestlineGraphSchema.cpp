@@ -3,6 +3,7 @@
 
 #include "Graph/QuestlineGraphSchema.h"
 #include "Graph/QuestlineDrawingPolicyMixin.h"
+#include "Toolkit/QuestGraphEditing.h"
 #include "BlueprintConnectionDrawingPolicy.h"
 #include "Nodes/QuestlineNode_Entry.h"
 #include "Nodes/QuestlineNode_Knot.h"
@@ -32,6 +33,8 @@
 #include "Utilities/SimpleQuestEditorUtils.h"
 #include "ConnectionDrawingPolicy.h"
 #include "EdGraphUtilities.h"
+#include "EdGraphNode_Comment.h"
+#include "GraphEditor.h"
 #include "ScopedTransaction.h"
 
 #include "Types/QuestPinRole.h"
@@ -180,7 +183,6 @@ public:
 	
 	virtual void DrawPreviewConnector(const FGeometry& PinGeometry,	const FVector2f& StartPoint, const FVector2f& EndPoint,	UEdGraphPin* Pin) override
 	{
-		UQuestlineGraphSchema::SetActiveDragFromPin(Pin);
 		FConnectionDrawingPolicy::DrawPreviewConnector(PinGeometry, StartPoint, EndPoint, Pin);
 	}
 	
@@ -234,10 +236,12 @@ void UQuestlineGraphSchema::CreateDefaultNodesForGraph(UEdGraph& Graph) const
 
 void UQuestlineGraphSchema::OnPinConnectionDoubleCicked(UEdGraphPin* PinA, UEdGraphPin* PinB, const FVector2f& GraphPosition) const
 {
-	if (!PinA || !PinB) return;
+	if (!PinA || !PinB || PinA->Direction == PinB->Direction || !PinA->LinkedTo.Contains(PinB)) return;
 
 	UEdGraph* Graph = PinA->GetOwningNode()->GetGraph();
-	if (!Graph) return;
+	if (Graph != PinB->GetOwningNode()->GetGraph()
+		|| !UQuestlineNodeBase::CanEditInGraph(PinA->GetOwningNode())
+		|| !UQuestlineNodeBase::CanEditInGraph(PinB->GetOwningNode())) return;
 
 	const FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestEditor", "CreateRerouteNode", "Create Reroute Node"));
 	Graph->Modify();
@@ -963,10 +967,21 @@ FPinConnectionResponse UQuestlineGraphSchema::CheckDownstreamParallelPaths(const
 	return FPinConnectionResponse(CONNECT_RESPONSE_MAKE, FText::GetEmpty());
 }
 
+namespace
+{
+	bool ShareEditableGraph(const UEdGraphPin* A, const UEdGraphPin* B)
+	{
+		const auto* NodeA = A ? A->GetOwningNodeUnchecked() : nullptr;
+		const auto* NodeB = B ? B->GetOwningNodeUnchecked() : nullptr;
+		const auto* Graph = NodeA ? NodeA->GetGraph() : nullptr;
+		return Graph && Graph->bEditable && NodeB && NodeB->GetGraph() == Graph;
+	}
+}
+
 const FPinConnectionResponse UQuestlineGraphSchema::CanCreateConnection(const UEdGraphPin* A, const UEdGraphPin* B) const
 {
-	Super::CanCreateConnection(A, B);
-    if (!A || !B) return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW, NSLOCTEXT("SimpleQuestEditor", "PinNull", "Invalid pin"));
+	if (!ShareEditableGraph(A, B)) return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
+		NSLOCTEXT("SimpleQuestEditor", "DifferentGraphs", "Connect pins within the same editable graph."));
 
     if (A->Direction == B->Direction) return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW, NSLOCTEXT("SimpleQuestEditor", "SameDirection", "Cannot connect two inputs or two outputs"));
 
@@ -1512,19 +1527,52 @@ void UQuestlineGraphSchema::GetGraphContextActions(FGraphContextMenuBuilder& Con
 	// Add Comment — only when no pin is being dragged (comments don't participate in wiring).
 	if (!ContextMenuBuilder.FromPin)
 	{
-		TSharedPtr<FEdGraphSchemaAction_NewNode> Action(new FEdGraphSchemaAction_NewNode(
-			FText::GetEmpty(),
-			NSLOCTEXT("SimpleQuestEditor", "AddComment", "Add Comment..."),
-			NSLOCTEXT("SimpleQuestEditor", "AddCommentTooltip", "Create a comment box to group and annotate nodes"),
-			0));
-		Action->NodeTemplate = NewObject<UEdGraphNode_Comment>(const_cast<UEdGraph*>(ContextMenuBuilder.CurrentGraph));
-		ContextMenuBuilder.AddAction(Action);
+		ContextMenuBuilder.AddAction(GetCreateCommentAction());
 	}
 }
 
 void UQuestlineGraphSchema::GetContextMenuActions(UToolMenu* Menu, UGraphNodeContextMenuContext* Context) const
 {
-	// Node-specific context menu actions go here
+	Super::GetContextMenuActions(Menu, Context);
+	if (Context) FQuestGraphEditing::PopulateMenu(Menu, *Context);
+}
+
+int32 UQuestlineGraphSchema::GetNodeSelectionCount(const UEdGraph* Graph) const
+{
+	const TSharedPtr<SGraphEditor> Editor = Graph ? SGraphEditor::FindGraphEditorForGraph(Graph) : nullptr;
+	return Editor ? Editor->GetNumberOfSelectedNodes() : 0;
+}
+
+namespace
+{
+	struct FQuestlineCommentAction final : FEdGraphSchemaAction
+	{
+		FQuestlineCommentAction()
+			: FEdGraphSchemaAction(FText::GetEmpty(), NSLOCTEXT("SimpleQuestEditor", "AddComment", "Add Comment..."),
+				NSLOCTEXT("SimpleQuestEditor", "AddCommentTooltip", "Create a comment box to group and annotate nodes"), 0)
+		{}
+
+		virtual UEdGraphNode* PerformAction(UEdGraph* Graph, UEdGraphPin* FromPin, const FVector2f& Location, bool bSelectNewNode) override
+		{
+			if (!Graph || !Graph->bEditable || FromPin) return nullptr;
+
+			UEdGraphNode_Comment* Template = NewObject<UEdGraphNode_Comment>();
+			FVector2f Position = Location;
+			const TSharedPtr<SGraphEditor> Editor = SGraphEditor::FindGraphEditorForGraph(Graph);
+			FSlateRect Bounds;
+			if (Editor && Editor->GetBoundsForSelectedNodes(Bounds, 50.0f))
+			{
+				Template->SetBounds(Bounds);
+				Position = FVector2f(Bounds.Left, Bounds.Top);
+			}
+			return FEdGraphSchemaAction_NewNode::SpawnNodeFromTemplate(Graph, Template, Position, bSelectNewNode);
+		}
+	};
+}
+
+TSharedPtr<FEdGraphSchemaAction> UQuestlineGraphSchema::GetCreateCommentAction() const
+{
+	return MakeShared<FQuestlineCommentAction>();
 }
 
 FLinearColor UQuestlineGraphSchema::GetPinTypeColor(const FEdGraphPinType& PinType) const
@@ -1546,6 +1594,7 @@ FLinearColor UQuestlineGraphSchema::GetPinTypeColor(const FEdGraphPinType& PinTy
 
 bool UQuestlineGraphSchema::TryCreateConnection(UEdGraphPin* A, UEdGraphPin* B) const
 {
+    if (!ShareEditableGraph(A, B)) return false;
     UEdGraphPin* OutputPin = (A->Direction == EGPD_Output) ? A : B;
     UEdGraphPin* InputPin  = (A->Direction == EGPD_Input)  ? A : B;
 
@@ -1678,38 +1727,6 @@ void UQuestlineGraphSchema::UnregisterENPolicyFactory()
 bool UQuestlineGraphSchema::IsENPolicyFactoryActive()
 {
 	return static_cast<bool>(GENPolicyFactory);
-}
-
-static TWeakObjectPtr<UEdGraphNode> GActiveDragFromNode;
-static FName GActiveDragFromPinName;
-
-void UQuestlineGraphSchema::SetActiveDragFromPin(UEdGraphPin* Pin)
-{
-	if (Pin)
-	{
-		GActiveDragFromNode = Pin->GetOwningNode();
-		GActiveDragFromPinName = Pin->PinName;
-	}
-	else
-	{
-		GActiveDragFromNode = nullptr;
-		GActiveDragFromPinName = NAME_None;
-	}
-}
-
-UEdGraphPin* UQuestlineGraphSchema::GetActiveDragFromPin()
-{
-	if (UEdGraphNode* Node = GActiveDragFromNode.Get())
-	{
-		return Node->FindPin(GActiveDragFromPinName);
-	}
-	return nullptr;
-}
-
-void UQuestlineGraphSchema::ClearActiveDragFromPin()
-{
-	GActiveDragFromNode = nullptr;
-	GActiveDragFromPinName = NAME_None;
 }
 
 int32 UQuestlineGraphSchema::CurrentCacheRefreshID = 0;
