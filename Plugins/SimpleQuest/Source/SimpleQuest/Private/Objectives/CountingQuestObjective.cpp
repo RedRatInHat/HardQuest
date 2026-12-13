@@ -10,7 +10,6 @@ void UCountingQuestObjective::OnObjectiveActivated_Implementation(const FQuestOb
 {
 	Super::OnObjectiveActivated_Implementation(Authored, Runtime);
 	MaxElements = Authored.NumElementsRequired + Runtime.IncomingParams.Config.NumElementsRequired;
-	ProgressPolicy = EQuestProgressPolicy::Required;
 	CurrentElements = 0;
 }
 

@@ -617,8 +617,7 @@ private:
 		const FOriginatingEventID& OriginatingEventID = {}, FName PublicationScope = NAME_None, bool bWrapperCompletion = false);
 
 	bool TryClaimCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, const FOriginatingEventID& Event);
-	bool TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, double ResolutionTime,
-		EQuestResolutionSource Source, const FOriginatingEventID& Event);
+
 
 	/** Records the originating event identity for a path-mirror fact as it is written. Paired with ClearPathFactWriteEventID. */
 	void StampPathFactWriteEventID(FGameplayTag PathFactTag, const FOriginatingEventID& EventID);

@@ -177,6 +177,7 @@ void UWorldStateSubsystem::RestoreProjection(FGuid Writer, const TMap<FGameplayT
 	for (const auto& Pair : Snapshot)
 		if (CanReplace(Pair.Key)) Candidate.Add(Pair.Key, Pair.Value);
 	++LoadGeneration;
+	PendingProjections.Reset();
 	WorldFacts = MoveTemp(Candidate);
 	OnAnyFactChanged.Broadcast();
 }
@@ -190,22 +191,59 @@ void UWorldStateSubsystem::CommitProjection(FGuid Writer, const TArray<FGameplay
 	// Commit all perspectives before the first callback. A nested change can
 	// supersede a notification, but cannot leave a partially installed alias.
 	const auto Generation = LoadGeneration;
-	TArray<FGameplayTag, TInlineAllocator<4>> Changed;
+	FPendingProjection Immediate;
+	auto* Batch = PendingProjections.Find(Writer);
+	auto& Changes = Batch ? *Batch : Immediate;
 	for (const auto Tag : Tags)
 	{
 		const int32 Before = WorldFacts.FindRef(Tag);
 		const int32 After = FMath::Max(0, Before + Delta);
 		if (After) WorldFacts.Add(Tag, After);
 		else WorldFacts.Remove(Tag);
-		if ((Before == 0) != (After == 0)) Changed.Add(Tag);
+		if ((Before == 0) != (After == 0) && !Changes.Before.Contains(Tag))
+		{
+			Changes.Before.Add(Tag, Before > 0);
+			Changes.Order.Add(Tag);
+		}
 	}
+	if (!Batch) PublishProjection(Changes, Generation);
+}
+
+UWorldStateSubsystem::FProjectionBatch::FProjectionBatch(UWorldStateSubsystem* Owner, FGuid Key)
+{
+	if (!Owner || !Key.IsValid() || !Owner->Projections.FindKey(Key)) return;
+	State = Owner;
+	Writer = Key;
+	Generation = State->LoadGeneration;
+	++State->PendingProjections.FindOrAdd(Writer).Depth;
+}
+
+UWorldStateSubsystem::FProjectionBatch::~FProjectionBatch()
+{
+	Finish();
+}
+
+void UWorldStateSubsystem::FProjectionBatch::Finish()
+{
+	auto* Owner = State;
+	State = nullptr;
+	if (!Owner || Generation != Owner->LoadGeneration) return;
+	auto* Batch = Owner->PendingProjections.Find(Writer);
+	if (!Batch || --Batch->Depth != 0) return;
+	auto Changes = MoveTemp(*Batch);
+	Owner->PendingProjections.Remove(Writer);
+	if (!Changes.Order.IsEmpty()) Owner->PublishProjection(Changes, Generation);
+}
+
+void UWorldStateSubsystem::PublishProjection(const FPendingProjection& Pending, uint64 Generation)
+{
 	if (auto* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
 	{
-		for (const auto Tag : Changed)
+		for (const auto Tag : Pending.Order)
 		{
 			if (Generation != LoadGeneration) return;
-			if (HasFact(Tag) != (Delta > 0)) continue;
-			if (Delta > 0)
+			if (HasFact(Tag) == Pending.Before.FindChecked(Tag)) continue;
+			if (HasFact(Tag))
 			{
 				for (auto& Active : PublishedDuringReplay) Active.Add(Tag);
 				Signals->PublishMessage(Tag, FWorldStateFactAddedEvent(Tag));

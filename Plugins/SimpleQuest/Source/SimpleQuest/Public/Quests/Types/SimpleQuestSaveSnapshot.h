@@ -116,6 +116,10 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FQuestSavedPlacement> RequiredPlacements;
 
+	/** Revocable contributions of individual placements, independent of active work. */
+	UPROPERTY(SaveGame) TSet<FGuid> BlockedPlacements;
+	UPROPERTY(SaveGame) TSet<FGuid> DeactivatedPlacements;
+
 	/**
 	 * Seconds of play at capture, on the quest clock (UQuestStateSubsystem::GetQuestTime): continuous across level changes
 	 * and saved games, pauses excluded. Apply continues the clock from this value. Additive with a zero default, so a

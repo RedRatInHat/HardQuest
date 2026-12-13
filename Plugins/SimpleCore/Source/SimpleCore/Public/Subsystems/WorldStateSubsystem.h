@@ -124,6 +124,21 @@ public:
 	// A derived namespace has one writer. Registration is exclusive even for
 	// nested prefixes; only the registering subsystem retains its key.
 	FGuid ReserveProjection(const FString& Prefix);
+	/** Preserve commit order while deferring projection notifications until history is visible. */
+	class SIMPLECORE_API FProjectionBatch
+	{
+	public:
+		FProjectionBatch(UWorldStateSubsystem* State, FGuid Key);
+		~FProjectionBatch();
+		void Finish();
+		FProjectionBatch(const FProjectionBatch&) = delete;
+		FProjectionBatch& operator=(const FProjectionBatch&) = delete;
+	private:
+		UWorldStateSubsystem* State = nullptr;
+		FGuid Writer;
+		uint64 Generation = 0;
+	};
+
 	void CommitProjection(FGuid Writer, const TArray<FGameplayTag>& Tags, int32 Delta);
 	void RestoreProjection(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot);
 
@@ -215,6 +230,14 @@ private:
 	TMap<FString, FGuid> Projections;
 	FGuid WriterFor(FGameplayTag Key) const;
 	uint64 LoadGeneration = 0;
+	struct FPendingProjection
+	{
+		int32 Depth = 0;
+		TArray<FGameplayTag> Order;
+		TMap<FGameplayTag, bool> Before;
+	};
+	TMap<FGuid, FPendingProjection> PendingProjections;
+	void PublishProjection(const FPendingProjection& Pending, uint64 Generation);
     // Only populated while catch-up callbacks are running. Nested subscriptions have independent snapshots.
     TArray<TSet<FGameplayTag>> PublishedDuringReplay;
 };

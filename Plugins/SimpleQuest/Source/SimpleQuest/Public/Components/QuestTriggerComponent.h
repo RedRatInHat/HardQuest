@@ -185,6 +185,10 @@ protected:
 
 private:	
 	/** Per-step activation tracking - preserves the routing guarantee when multiple watched steps are active simultaneously */
+	friend class UQuestManagerSubsystem;
+	void RebuildProjection(const class UQuestStateSubsystem& Registry);
+	bool WatchPlacement(FGameplayTag Tag);
+
 	TMap<FGameplayTag, FDelegateHandle> ActiveStepEndHandles;
 	
 	/**

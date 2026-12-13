@@ -7,10 +7,18 @@
 #include "Rewards/Modifiers/QuestRewardModifier.h"
 #include "UObject/ObjectSaveContext.h"
 
-void UQuestRewardBase::DispatchTryGrantReward(const FQuestRewardActivationContext& Incoming)
+#include "Subsystems/QuestStateSubsystem.h"
+
+TArray<FQuestRewardContext> UQuestRewardBase::CollectGrants(const FQuestRewardActivationContext& Incoming)
 {
-	// Route through the UFunction thunk so Blueprint overrides of the BlueprintNativeEvent fire.
+	const int32 First = PendingGrants.Num();
+	const TGuardValue<int32> Guard(CollectionDepth, CollectionDepth + 1);
 	TryGrantReward(Incoming);
+	TArray<FQuestRewardContext> Result;
+	for (int32 Index = First; Index < PendingGrants.Num(); ++Index)
+		Result.Add(MoveTemp(PendingGrants[Index]));
+	PendingGrants.SetNum(First, EAllowShrinking::No);
+	return Result;
 }
 
 void UQuestRewardBase::TryGrantReward_Implementation(const FQuestRewardActivationContext& Incoming)
@@ -119,6 +127,7 @@ void UQuestRewardBase::PreSave(FObjectPreSaveContext SaveContext)
 
 void UQuestRewardBase::DeliverReward(FGameplayTag InRewardType, const FInstancedStruct& InPayload, AActor* Recipient)
 {
+	if (CollectionDepth == 0) return;
 	FQuestRewardContext Grant;
 	Grant.RewardType = InRewardType;
 	Grant.CustomData = InPayload;
@@ -131,10 +140,14 @@ void UQuestRewardBase::DeliverReward(FGameplayTag InRewardType, const FInstanced
 	PendingGrants.Add(MoveTemp(Grant));
 }
 
-bool UQuestRewardBase::ApplyModifiers(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming) const
+bool UQuestRewardBase::ApplyModifiers(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming,
+	const UQuestStateSubsystem* State) const
 {
-	for (const TObjectPtr<UQuestRewardModifier>& Modifier : Modifiers)
-	{ 
+	const uint64 Session = State ? State->GetSessionGeneration() : 0;
+	const auto Chain = Modifiers;
+	for (const TObjectPtr<UQuestRewardModifier>& Modifier : Chain)
+	{
+		if (State && State->GetSessionGeneration() != Session) return false;
 		if (!Modifier) continue;
 
 		// THE GATE IS HERE, ONCE, rather than inside each modifier: a modifier that silently did nothing to a payload

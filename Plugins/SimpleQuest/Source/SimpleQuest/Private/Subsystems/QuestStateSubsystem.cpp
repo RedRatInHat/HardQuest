@@ -410,14 +410,6 @@ bool UQuestStateSubsystem::TryClaimCompletion(FGameplayTag QuestTag, FGameplayTa
 	return !bAlreadyPublished;
 }
 
-bool UQuestStateSubsystem::TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope,
-	double ResolutionTime, EQuestResolutionSource Source, const FOriginatingEventID& Event)
-{
-	if (!TryClaimCompletion(QuestTag, Outcome, Scope, Event)) return false;
-	RecordResolution(QuestTag, Outcome, Outcome.GetTagName(), ResolutionTime, Source, Event, Scope);
-	return true;
-}
-
 void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, double ResolutionTime,
 	EQuestResolutionSource Source, const FOriginatingEventID& OriginatingEventID, FName PublicationScope, bool bWrapperCompletion)
 {

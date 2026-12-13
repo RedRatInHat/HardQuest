@@ -23,6 +23,9 @@
 #include "Quests/Types/SimpleQuestSaveSnapshot.h"
 #include "QuestManagerSubsystem.generated.h"
 
+class UQuestRewardRecipientComponent;
+struct FQuestRewardContext;
+
 
 enum class EQuestSnapshotCaptureResult : uint8;
 
@@ -135,6 +138,8 @@ struct FQuestRestoreOperation
     bool bExactPlacements = false;
     TSet<FSoftObjectPath> Validated;
     TMap<FGameplayTag, int32> Contributions;
+	TSet<FGuid> BlockedPlacements;
+	TSet<FGuid> DeactivatedPlacements;
 	TMap<FGuid, FName> LegacySteps;
 	bool HasUnclaimedWork() const
 	{
@@ -203,6 +208,14 @@ class SIMPLEQUEST_API UQuestManagerSubsystem : public UGameInstanceSubsystem
 public:
     /** True if the address exists, including an inactive placement. */
     // Native input adapters issue tickets. BP can only return an existing one.
+    void RegisterRecipient(UQuestRewardRecipientComponent& Component, bool bListening);
+    class FRewardAuthority
+    {
+        friend class UQuestRewardNode;
+        FRewardAuthority() {}
+    };
+    bool DeliverReward(FRewardAuthority, FQuestRewardContext& Grant);
+
     FQuestCommandTicket PrepareRestart(TSoftObjectPtr<UQuestlineGraph> Root);
     FQuestCommandTicket PrepareCancellation(FGameplayTag Address);
     UFUNCTION(BlueprintCallable, Category="Quest|Commands")
@@ -722,6 +735,7 @@ private:
         TSoftObjectPtr<UQuestlineGraph> Restart;
     };
     TMap<FGuid, FIssuedAction> IssuedActions;
+    TSet<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
     FQuestCommandTicket Issue(FIssuedAction Action);
 
 	struct FRegisteredNodeOwner
@@ -731,6 +745,8 @@ private:
 		TWeakObjectPtr<UQuestlineGraph> RunRoot;
         bool bLive = false;
         bool bOffered = false;
+		bool bBlocked = false;
+		bool bDeactivated = false;
 	};
 
 	TMap<TWeakObjectPtr<const UQuestNodeBase>, FRegisteredNodeOwner> RegisteredNodeOwners;

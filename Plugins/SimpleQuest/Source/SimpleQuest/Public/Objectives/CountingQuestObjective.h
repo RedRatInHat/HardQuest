@@ -29,7 +29,8 @@ public:
     UFUNCTION(BlueprintCallable)
     void SetCurrentElements(const int32 NewAmount);
     
-    virtual FSimpleQuestObjectiveSaveState CaptureObjectiveState_Implementation() const override;
+    virtual EQuestProgressPolicy GetProgressPolicy() const override { return EQuestProgressPolicy::Required; }
+	virtual FSimpleQuestObjectiveSaveState CaptureObjectiveState_Implementation() const override;
     virtual void RestoreObjectiveState_Implementation(const FSimpleQuestObjectiveSaveState& State) override;
     
 protected:

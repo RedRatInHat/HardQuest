@@ -216,10 +216,14 @@ public:
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Quest|Objectives")
 	FSimpleQuestObjectiveSaveState CaptureObjectiveState() const;
 
+protected:
 	/** Set on the objective class. A required payload must be present on both sides of a save. */
 	UPROPERTY(EditDefaultsOnly, Category = "Quest|Objectives")
 	EQuestProgressPolicy ProgressPolicy = EQuestProgressPolicy::Stateless;
 
+public:
+	virtual bool IsSatisfiedFor(AActor* Actor) const { return false; }
+	virtual EQuestProgressPolicy GetProgressPolicy() const { return ProgressPolicy; }
 	virtual bool AcceptsProgress(const FSimpleQuestObjectiveSaveState& State) const { return State.bHasState; }
 
 	/** Re-apply progress from a save-state struct after the objective has been rebuilt on load. Base is a no-op. */

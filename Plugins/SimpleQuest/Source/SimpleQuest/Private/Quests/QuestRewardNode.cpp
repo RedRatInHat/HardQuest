@@ -6,6 +6,7 @@
 #include "Rewards/QuestRewardBase.h"
 #include "Events/QuestRewardGrantedEvent.h"
 #include "Subsystems/QuestStateSubsystem.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "Subsystems/SignalSubsystem.h"
 #include "SimpleQuestLog.h"
 
@@ -60,23 +61,25 @@ void UQuestRewardNode::GrantRewardSet(const TArray<TObjectPtr<UQuestRewardBase>>
 		return;
 	}
 	const UGameInstance* Instance = Signals->GetGameInstance();
+	auto* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+	const FQuestStateChange Issuing(Manager);
 	const auto* State = Instance ? Instance->GetSubsystem<UQuestStateSubsystem>() : nullptr;
 	const uint64 Session = State ? State->GetSessionGeneration() : 0;
 	const auto IsCurrent = [State, Session] { return !State || State->GetSessionGeneration() == Session; };
 
-	for (UQuestRewardBase* Reward : Rewards)
+	const auto Attempts = Rewards;
+	for (UQuestRewardBase* Reward : Attempts)
 	{
 		if (!IsCurrent()) return;
 		if (!IsValid(Reward)) continue;
 
-		Reward->DispatchTryGrantReward(Incoming);
-		for (FQuestRewardContext& Grant : Reward->TakePendingGrants())
+		for (FQuestRewardContext& Grant : Reward->CollectGrants(Incoming))
 		{
 			if (!IsCurrent()) return;
 			// Modifiers run BEFORE the validity check and before lineage is stamped. Before the check so one test
 			// covers both what the reward produced and what a modifier turned it into; before the stamp so provenance
 			// is written last and a modifier cannot corrupt it.
-			if (!Reward->ApplyModifiers(Grant, Incoming)) continue;
+			if (!Reward->ApplyModifiers(Grant, Incoming, State)) continue;
 			if (!IsCurrent()) return;
 
 			if (!Grant.RewardType.IsValid())
@@ -96,6 +99,8 @@ void UQuestRewardNode::GrantRewardSet(const TArray<TObjectPtr<UQuestRewardBase>>
 			UE_LOG(LogSimpleQuestActivation, Log, TEXT("GrantRewardSet: granting '%s' (recipient: %s)"),
 				*Grant.RewardType.ToString(), Grant.Recipient.IsValid() ? TEXT("targeted") : TEXT("broadcast / instigator"));
 
+			if (Manager && !Manager->DeliverReward(UQuestManagerSubsystem::FRewardAuthority{}, Grant)) continue;
+			if (!IsCurrent()) return;
 			Signals->PublishMessage(Grant.RewardType, FQuestRewardGrantedEvent(Grant));
 		}
 	}
