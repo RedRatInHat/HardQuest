@@ -59,6 +59,24 @@ public:
 };
 
 UCLASS()
+class UQuestCompileNestedReward : public UXPReward
+{
+	GENERATED_BODY()
+public:
+	TFunction<void()> AfterEmission;
+	void TryGrantReward_Implementation(const FQuestRewardActivationContext& Incoming) override
+	{
+		Amount = 7;
+		Super::TryGrantReward_Implementation(Incoming);
+		if (AfterEmission)
+		{
+			auto Callback = MoveTemp(AfterEmission);
+			Callback();
+		}
+	}
+};
+
+UCLASS()
 class UQuestCompileUnmovableReward : public UXPReward
 {
 	GENERATED_BODY()
