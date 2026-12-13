@@ -246,6 +246,7 @@ protected:
 	 * True once registration has run. Gates the live-versus-deferred branch in AddObservedFact / RemoveObservedFact:
 	 * before registration, mutating the map is enough; after it, the mutation does live subscribe or unsubscribe work.
 	 */
+	uint64 RegistrationGeneration = 0;
 	bool bRegistered = false;
 
 	UPROPERTY(VisibleInstanceOnly, Category="Facts")

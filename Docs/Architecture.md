@@ -39,9 +39,17 @@ Editor-side compilation translates authored graphs into node definitions and com
 
 A manager instantiates the nodes and reward objects for its own game instance. Existing runs keep their registered instances when an asset is compiled again. A new session releases registrations and builds its own instances. A late completion belongs to the activation that initiated it.
 
+### Ownership across callbacks
+
+An operation belongs to a session, a graph run and, for a step, an activation. Completion retires its waits before notifying the registry. If a callback starts the same step again, the old operation cannot publish another outcome or remove the replacement's class filter. Each evaluation of a watched condition owns a revision. After callbacks, the manager looks up that revision again before sending an availability change.
+
+An asset tag represents the combined history of its direct runs and placements. Writes append once per perspective in event order. Read the materialized history directly. When a placement restarts, it releases only its own contributions to a shared path fact. A remaining contributor keeps that path open.
+
 ### Checkpoints
 
 - Use `TryCaptureWithoutAdvancing` for player saves. Only `Captured` returns a writable snapshot. `Busy` preserves narrative holds. Wait until their owners release them before requesting another checkpoint. `Unavailable` requires diagnosis. The legacy `TryCaptureQuestState` deliberately drains advancement holds.
+- A capture spans the registry, world facts and objective serializers. A callback that changes tracked state during this read invalidates the result. Keep serializers read-only. Retry a busy capture from a stable frame.
+- Slot replacement discards the previous slot's listeners. Restoring a slot registers its roots and reachable listeners. An explicit `ResetQuestState` starts a new game in the current environment and reattaches its passive listeners. A registry callback during replacement is too early to resume input.
 - New snapshots use version 2. QuickStart writes `<slot>.v2` and looks for that slot first. Version 1 remains readable for unambiguous placements. An omitted version in a legacy UE archive means 1. An unknown version is rejected before state replacement.
 - `TryApplyQuestSnapshot` confirms acceptance of the data. After reopening the map or calling `RestoreQuestGraphs`, check `IsQuestRestoreComplete` before enabling gameplay. False with an empty reason means work is pending. A failure reason identifies incompatible or missing work. Keep the last usable slot until recovery succeeds.
 - A saved placement belongs to a graph root and a stable GUID. An independent new branch is allowed. Removing a required step or replacing its type requires a content migration or explicit rejection. The loader does not choose a replacement step.
@@ -56,7 +64,7 @@ A manager instantiates the nodes and reward objects for its own game instance. E
 
 A publication snapshots its candidates and checks each handle again before dispatch. Removing a listener takes effect immediately. New subscriptions participate in the next publication, including a nested one. One object and method normally receive one eligible delivery. Use `SubscribeMessageForRole` when the same handler represents independent roles. With `bAllChannels`, this rule applies per unique input channel.
 
-Fact subscriptions install their live handle before replaying existing state. Removing it cancels pending catch-up. A new publication supersedes a queued replay for that fact.
+Fact subscriptions install their live handle before replaying existing state. Removing it cancels pending catch-up. Bulk registration checks each key again after replay because a handler may have removed or replaced the next subscription. A new publication supersedes a queued replay for that fact.
 
 ## Two-Plugin Architecture
 

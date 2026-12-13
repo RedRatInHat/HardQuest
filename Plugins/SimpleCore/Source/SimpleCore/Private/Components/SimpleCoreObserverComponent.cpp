@@ -53,6 +53,7 @@ void USimpleCoreObserverComponent::EndPlay(const EEndPlayReason::Type EndPlayRea
 		SignalSubsystem->UnsubscribeListener(this);
 	}
 	SubscriptionHandlesByFact.Empty();
+	++RegistrationGeneration;
 	bRegistered = false;
 	Super::EndPlay(EndPlayReason);
 }
@@ -68,21 +69,20 @@ void USimpleCoreObserverComponent::RegisterFactObserver()
 
 	// bRegistered flips BEFORE the empty-set early-out, so a component authored with no entries still takes runtime
 	// adds. Starting empty and filling the map from Blueprint is a supported shape, not an oversight.
+	const uint64 Generation = ++RegistrationGeneration;
 	bRegistered = true;
-	if (ObservedFacts.IsEmpty()) return;
-
-	// Snapshot before iterating. Subscribing replays already-true facts straight into owner handlers, and one of
-	// those is free to call AddObservedFact or RemoveObservedFact - which would rehash the map under the loop.
-	TArray<TPair<FGameplayTag, FObservedFactSettings>> Entries;
-	Entries.Reserve(ObservedFacts.Num());
-	for (const TPair<FGameplayTag, FObservedFactSettings>& Entry : ObservedFacts)
+	// Snapshot keys only. Replay can remove a later key, replace it (already subscribed)
+	// or end this registration altogether before the next iteration.
+	TArray<FGameplayTag> Entries;
+	SubscriptionHandlesByFact.GetKeys(Entries);
+	for (const FGameplayTag Key : Entries) UnregisterSingleObservedFact(Key);
+	ObservedFacts.GetKeys(Entries);
+	for (const FGameplayTag Key : Entries)
 	{
-		Entries.Add(Entry);
-	}
-
-	for (const TPair<FGameplayTag, FObservedFactSettings>& Entry : Entries)
-	{
-		RegisterSingleObservedFact(Entry.Key, Entry.Value);
+		if (Generation != RegistrationGeneration || !bRegistered) return;
+		if (SubscriptionHandlesByFact.Contains(Key)) continue;
+		if (const auto* Current = ObservedFacts.Find(Key))
+			RegisterSingleObservedFact(Key, *Current);
 	}
 	UE_LOG(LogSimpleCore, Verbose, TEXT("FactObserver::Register: '%s' watching %d fact entries"), *GetPathName(), Entries.Num());
 }

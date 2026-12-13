@@ -488,11 +488,7 @@ private:
 	bool CaptureObligations(FSimpleQuestSaveSnapshot& Out) const;
 	bool ValidateObligations(const UQuestlineGraph& Definition, const FSoftObjectPath& Path);
 	FString GetRestoreFailure() const;
-	bool IsRestoreComplete() const
-	{
-		return !Restore.IsBusy() && !Restore.HasUnclaimedWork() && Restore.Failed.IsEmpty()
-			&& !bRestoreArmed && Restore.Failure.IsEmpty() && OperationDepth == 0;
-	}
+	bool IsRestoreComplete() const;
 
 	void LoadCompiledDisplayIni() const;
 	
@@ -577,6 +573,7 @@ private:
 	bool bReplayRequested = false;
 	bool bDrainingAdvancementHoldsForCapture = false;
 	int32 OperationDepth = 0;
+	uint64 StateRevision = 0;
 
 	/** Releases pacing before a save, including requests from callbacks during the drain. */
 	int32 DrainAdvancementHoldsForCapture();
@@ -1136,9 +1133,11 @@ private:
 	struct FEnablementWatch
 	{
 		FName NodeTagName;
+		uint64 Revision = 0;
 		bool bLastKnownSatisfied = false;
 	};
 
+	uint64 NextWatchRevision = 0;
 	TMap<FGameplayTag, FEnablementWatch> EnablementWatches;
 	TMap<FGameplayTag, TMap<FGameplayTag, FPrereqLeafSubscription::FPrereqLeafHandles>> EnablementWatchHandles;
 

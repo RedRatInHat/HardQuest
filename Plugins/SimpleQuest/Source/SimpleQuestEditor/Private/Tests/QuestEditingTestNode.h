@@ -76,7 +76,7 @@ public:
 	}
 
 	UFUNCTION()
-	void OnFactAdded(FGameplayTag Fact, bool bCatchUp) { AddedFacts.Add(Fact); }
+	void OnFactAdded(FGameplayTag Fact, bool bCatchUp) { AddedFacts.Add(Fact); RunOnce(); }
 
 	UFUNCTION()
 	void OnFactRemoved(FGameplayTag Fact) { RemovedFacts.Add(Fact); }
@@ -139,6 +139,13 @@ public:
 	virtual TArray<FGameplayTag> GetPossibleOutcomes() const override
 	{
 		return { FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")) };
+	}
+	mutable TFunction<void()> OnCapture;
+	virtual FSimpleQuestObjectiveSaveState CaptureObjectiveState_Implementation() const override
+	{
+		auto Notify = MoveTemp(OnCapture);
+		if (Notify) Notify();
+		return Super::CaptureObjectiveState_Implementation();
 	}
 	static inline TFunction<void()> OnNextRestore;
 	TFunction<void()> OnCompletedDeactivation;

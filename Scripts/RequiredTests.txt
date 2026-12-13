@@ -8,6 +8,7 @@ SimpleCore.Signal.Dedupe.OverlappingSubscriptionsDeliverOnce
 SimpleCore.Signal.Dedupe.SubscriptionsSeparatedInTimeDeliverOnce
 SimpleCore.Signal.Delivery.EligibilityAndLifetime
 SimpleCore.Signal.Delivery.FactArrival
+SimpleCore.Signal.Observer.RemoveDuringRegistration
 SimpleCore.TestSupport.FixtureTags.LiveOnlyInsideTheScope
 SimpleCore.WorldState.CatchUp.CountDoesNotDuplicate
 SimpleCore.WorldState.CatchUp.DescendantsReachAnyDepth
@@ -362,6 +363,7 @@ SimpleQuest.Runtime.GiveAllKeepsItsSession.CaptureDuringNestedDispatch
 SimpleQuest.Runtime.GiveAllKeepsItsSession.Reoffer
 SimpleQuest.Runtime.GiveAllKeepsItsSession.ResetAndRestart
 SimpleQuest.Runtime.GiveAllKeepsItsSession.RestartOneRoot
+SimpleQuest.Runtime.GiveAllKeepsItsSession.RestoreBlockedOffer
 SimpleQuest.Runtime.GiveKeepsItsSession.Cancel
 SimpleQuest.Runtime.GiveKeepsItsSession.CancelOnActivated
 SimpleQuest.Runtime.GiveKeepsItsSession.CancelOtherPlacement
@@ -379,6 +381,7 @@ SimpleQuest.Runtime.Terminal.ImmediateCycle
 SimpleQuest.Runtime.Trigger.OriginalRecipients
 SimpleQuest.Runtime.Trigger.PlacementIdentity
 SimpleQuest.Runtime.Trigger.ReactivateOnFactRemoval
+SimpleQuest.Runtime.Trigger.RestartOnResolution
 SimpleQuest.Runtime.Trigger.SessionBoundary.Complete
 SimpleQuest.Runtime.Trigger.SessionBoundary.ResetOnEnd
 SimpleQuest.Runtime.Trigger.SessionBoundary.ResetOnProgress
@@ -406,6 +409,7 @@ SimpleQuest.Save.Restore.ReplacedFromActivation
 SimpleQuest.Save.Restore.RequiredData
 SimpleQuest.Save.Schema.ActivePlacement
 SimpleQuest.Save.Schema.Continuation
+SimpleQuest.Save.Schema.MutationDuringCapture
 SimpleQuest.SaveLoad.ApplySnapshotRebuildsIndices
 SimpleQuest.SaveLoad.CountingObjectiveCaptureRestore
 SimpleQuest.SaveLoad.LegacyFile

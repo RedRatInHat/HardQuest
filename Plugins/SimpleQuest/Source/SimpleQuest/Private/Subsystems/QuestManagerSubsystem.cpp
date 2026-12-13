@@ -176,12 +176,21 @@ namespace
 
 FQuestStateChange::FQuestStateChange(UQuestManagerSubsystem* InManager) : Manager(InManager)
 {
-    if (Manager) ++Manager->OperationDepth;
+    if (Manager)
+    {
+        ++Manager->OperationDepth;
+        ++Manager->StateRevision;
+    }
 }
 
 FQuestStateChange::~FQuestStateChange()
 {
     if (Manager) --Manager->OperationDepth;
+}
+
+bool UQuestManagerSubsystem::IsRestoreComplete() const
+{
+    return SnapshotReadiness() == EQuestSnapshotCaptureResult::Captured;
 }
 
 EQuestSnapshotCaptureResult UQuestManagerSubsystem::SnapshotReadiness() const
@@ -209,12 +218,26 @@ EQuestSnapshotCaptureResult UQuestManagerSubsystem::TryCaptureState(FSimpleQuest
     if (const auto Status = SnapshotReadiness(); Status != EResult::Captured) return Status;
     if (Session != GetSessionGeneration()) return EResult::Busy;
 
+    // A synchronous objective serializer can mutate a different system and return to the
+    // same session with depth zero. Fence the entire read, after any intentional advancement.
+    const uint64 Revision = StateRevision;
+    auto* Registry = QuestStateSubsystem.Get();
+    auto* Facts = WorldState.Get();
+    auto MarkDirty = [this]() { ++StateRevision; };
+    const auto RegistryHandle = Registry->OnAnyRegistryChanged.AddLambda(MarkDirty);
+    const auto FactHandle = Facts ? Facts->OnAnyFactChanged.AddLambda(MarkDirty) : FDelegateHandle();
+    ON_SCOPE_EXIT
+    {
+        Registry->OnAnyRegistryChanged.Remove(RegistryHandle);
+        if (Facts) Facts->OnAnyFactChanged.Remove(FactHandle);
+    };
+
     auto Candidate = QuestStateSubsystem->CaptureSnapshot();
     if (!CaptureObligations(Candidate)) return EResult::Unavailable;
     CaptureDeferredQuestState(Candidate);
     Candidate.ObjectiveStates = CaptureObjectiveStates();
     if (const auto Status = SnapshotReadiness(); Status != EResult::Captured) return Status;
-    if (Session != GetSessionGeneration()) return EResult::Busy;
+    if (Session != GetSessionGeneration() || Revision != StateRevision) return EResult::Busy;
     OutSnapshot = MoveTemp(Candidate);
     return EResult::Captured;
 }
@@ -1077,8 +1100,16 @@ void UQuestManagerSubsystem::ResetQuestState()
         return;
     }
 
-    // A new game is a load with nothing in it. Applying the empty snapshot ends every run first (HandleSnapshotApplying),
-    // then clears every fact and all history and restarts quest time at zero.
+    // A deliberate New Game keeps the current environment's passive listeners. Loading a
+    // slot instead acquires listeners from that slot's graph roots and reachable groups.
+    if (QuestStateSubsystem->bCapturingSnapshot || QuestStateSubsystem->bApplyingSnapshot) return;
+    RestartListeners.Reset();
+    for (const auto& Pair : LoadedNodeInstances)
+    {
+        if (Pair.Value && (Pair.Value->IsA<UActivationGroupListenerNode>() || Pair.Value->IsA<UQuestPrereqRuleNode>()))
+            if (auto* Graph = GetRunRoot(*Pair.Value)) RestartListeners.AddUnique(Graph);
+    }
+    ON_SCOPE_EXIT { RestartListeners.Reset(); };
     if (!QuestStateSubsystem->ApplySnapshot(FSimpleQuestSaveSnapshot())) return;
 
     // And nothing is left staged to restore over it on the next level load.
@@ -1095,14 +1126,6 @@ void UQuestManagerSubsystem::HandleSnapshotApplying()
     // A snapshot REPLACES the session. Every live objective, armed node, parked activation, and hold was built from the
     // state about to be swapped out, so end them first; the restore rebuilds whatever the snapshot says is live.
     EndAllQuestlineRuns();
-    // Passive listeners survive session replacement, with fresh subscriptions.
-    // Rebuilding a listener does not make its asset a dependency of the next save.
-    RestartListeners.Reset();
-    for (const auto& Pair : LoadedNodeInstances)
-    {
-        if (Pair.Value && (Pair.Value->IsA<UActivationGroupListenerNode>() || Pair.Value->IsA<UQuestPrereqRuleNode>()))
-            if (auto* Graph = GetRunRoot(*Pair.Value)) RestartListeners.AddUnique(Graph);
-    }
     ReleaseRegistrations();
 }
 
@@ -1759,6 +1782,7 @@ bool UQuestManagerSubsystem::ValidateObligations(const UQuestlineGraph& Definiti
 
 FString UQuestManagerSubsystem::GetRestoreFailure() const
 {
+    if (QuestStateSubsystem && QuestStateSubsystem->bApplyingSnapshot) return {};
     if (!Restore.Failure.IsEmpty()) return Restore.Failure;
     if (!Restore.Failed.IsEmpty())
         return TEXT("Could not restore questline ") + Restore.Failed.CreateConstIterator()->ToString();
@@ -2161,9 +2185,12 @@ TMap<FGuid, FSimpleQuestObjectiveSaveState> UQuestManagerSubsystem::CaptureObjec
     TSet<const UQuestNodeBase*> Seen;
     int32 WithObjective = 0;
     int32 SkippedCompleted = 0;
-    for (const TPair<FName, TObjectPtr<UQuestNodeBase>>& Pair : LoadedNodeInstances)
+    const uint64 Revision = StateRevision;
+    TArray<TObjectPtr<UQuestNodeBase>> Instances;
+    LoadedNodeInstances.GenerateValueArray(Instances);
+    for (const auto& Instance : Instances)
     {
-        UQuestStep* Step = Cast<UQuestStep>(Pair.Value);
+        UQuestStep* Step = Cast<UQuestStep>(Instance);
         if (!Step || Seen.Contains(Step)) continue;   // alias-duplicate keys; visit each Step once
         Seen.Add(Step);
 
@@ -2176,6 +2203,7 @@ TMap<FGuid, FSimpleQuestObjectiveSaveState> UQuestManagerSubsystem::CaptureObjec
         if (Objective->HasCompleted()) { ++SkippedCompleted; continue; }
 
         const FSimpleQuestObjectiveSaveState State = Objective->CaptureObjectiveState();
+        if (Revision != StateRevision) return {};
         const FGuid Key = GetNodeSaveKey(*Step);
         if (State.bHasState && Key.IsValid()) Out.Add(Key, State);
     }
@@ -2344,6 +2372,7 @@ void UQuestManagerSubsystem::WireStepTriggerSubscriptions(UQuestStep* Step)
     const FGameplayTag StepTag = Step->GetContextualTag();
     if (!StepTag.IsValid()) return;
 
+    UnwireStepTriggerSubscriptions(StepTag);
     FDelegateHandle Handle = QuestSignalSubsystem->SubscribeRawMessage<FQuestTriggerFiredEvent>(StepTag, this, &UQuestManagerSubsystem::CheckQuestObjectives);
     LiveStepTriggerHandles.Add(StepTag, Handle);
 
@@ -3378,7 +3407,7 @@ void UQuestManagerSubsystem::ChainToNextNodes(UQuestNodeBase* Node, FGameplayTag
 {
     if (!Node) return;
 
-    const FContinuation Operation{*this, CaptureRun(GetRunRoot(*Node))};
+    const FContinuation Operation{*this, CaptureRun(GetRunRoot(*Node), Cast<UQuestStep>(Node))};
 
     TRACE_CPUPROFILER_EVENT_SCOPE(UQuestManagerSubsystem_ChainToNextNodes);
 
@@ -3422,10 +3451,10 @@ void UQuestManagerSubsystem::ChainToNextNodes(UQuestNodeBase* Node, FGameplayTag
 
     if (Node->GetContextualTag().IsValid())
     {
+        // Retire the completing activation before resolution can synchronously start its successor.
+        RetireWaits(Node->GetContextualTag());
         SetQuestResolved(Node->GetContextualTag(), OutcomeTag, ResolvedPath, EQuestResolutionSource::Graph,
             OriginatingEventID, Node->IsContainerNode());
-        if (!Operation.IsCurrent()) return;
-        RetireWaits(Node->GetContextualTag());
     }
 
     if (!Operation.IsCurrent()) return;
@@ -5302,6 +5331,7 @@ void UQuestManagerSubsystem::RegisterEnablementWatch(FGameplayTag QuestTag, FNam
     if (!QuestSignalSubsystem) return;
 
     FEnablementWatch& Watch = EnablementWatches.FindOrAdd(QuestTag);
+    Watch.Revision = ++NextWatchRevision;
     Watch.NodeTagName = NodeTagName;
     Watch.bLastKnownSatisfied = bInitialSatisfied;
 
@@ -5343,13 +5373,13 @@ void UQuestManagerSubsystem::OnEnablementLeafEntryRecorded(FGameplayTag Channel,
 
 void UQuestManagerSubsystem::ReevaluateAllEnablementWatches()
 {
-    // Iterate every active watch; each re-evaluation is cheap and avoids needing an inverse channel-to-watch
-    // map. Called from all three OnEnablementLeaf*** handlers (FactAdded / FactRemoved / ResolutionRecorded).
-    TArray<FGameplayTag> Keys;
-    EnablementWatches.GetKeys(Keys);
-    for (const FGameplayTag& QuestTag : Keys)
+    // A registry notification may remove or replace any watch, including the one being evaluated.
+    const auto Batch = EnablementWatches;
+    for (const auto& Pair : Batch)
     {
-        ReevaluateEnablementWatch(QuestTag);
+        const auto* Current = EnablementWatches.Find(Pair.Key);
+        if (Current && Current->Revision == Pair.Value.Revision)
+            ReevaluateEnablementWatch(Pair.Key);
     }
 }
 
@@ -5360,6 +5390,8 @@ void UQuestManagerSubsystem::ReevaluateEnablementWatch(FGameplayTag QuestTag)
 
     UQuestNodeBase* Instance = LoadedNodeInstances.FindRef(Watch->NodeTagName);
     if (!Instance) return;
+    const uint64 Revision = Watch->Revision = ++NextWatchRevision;
+    const FContinuation Owner{*this, CaptureRun(GetRunRoot(*Instance), Instance)};
 
     // Compute full status (with leaf detail) - we both push it to the state subsystem and use the bSatisfied
     // bit for the transition check.
@@ -5374,6 +5406,8 @@ void UQuestManagerSubsystem::ReevaluateEnablementWatch(FGameplayTag QuestTag)
         StateSubsystem->UpdateQuestPrereqStatus(QuestTag, NewStatus);
     }
 
+    Watch = EnablementWatches.Find(QuestTag);
+    if (!Owner.IsCurrent() || !Watch || Watch->Revision != Revision) return;
     if (NewStatus.bSatisfied == Watch->bLastKnownSatisfied) return;  // no transition
 
     Watch->bLastKnownSatisfied = NewStatus.bSatisfied;
