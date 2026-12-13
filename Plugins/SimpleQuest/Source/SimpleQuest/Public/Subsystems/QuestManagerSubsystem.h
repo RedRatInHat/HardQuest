@@ -1091,6 +1091,8 @@ private:
 	void DeferChainToNextNodes(UQuestStep* Step, FGameplayTag OutcomeTag, FName PathIdentity);
 	void RestoreDeferredCompletion(UQuestStep& Step, FSimpleQuestDeferredCompletionState&& Saved);
 	void OnDeferredCompletionPrereqAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event);
+	void OnDeferredCompletionPrereqRemoved(FGameplayTag Channel, const FWorldStateFactRemovedEvent& Event);
+	FQuestPrereqStatus ObserveOffer(UQuestNodeBase& Node, FGameplayTag Tag);
 	void OnDeferredCompletionPrereqResolutionRecorded(FGameplayTag Channel, const FQuestResolutionRecordedEvent& Event);
 	void OnDeferredCompletionPrereqEntryRecorded(FGameplayTag Channel, const FQuestEntryRecordedEvent& Event);
 	void TryFireDeferredCompletion(FGameplayTag StepTag);

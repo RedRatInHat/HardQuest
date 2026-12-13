@@ -1763,6 +1763,16 @@ void UQuestManagerSubsystem::RestoreQuestlineGraph(UQuestlineGraph* Graph)
         }
 
         // Rebuild the live objective on Steps the restored WorldState marks Live.
+        const auto OfferTag = Node->GetContextualTag();
+        if (OfferTag.IsValid() && WorldState && FQuestLifecycleQuery::IsPendingGiver(WorldState, OfferTag))
+        {
+            Node->bWasGiverGated = true;
+            ++Node->ActivationSerial;
+            ObserveOffer(*Node, OfferTag);
+            if (!IsCurrentRun(Run)) return;
+            continue;
+        }
+
         UQuestStep* Step = Cast<UQuestStep>(Node);
         if (!Step) continue;   // Only Steps own a live objective; container Live derives from inner Step state.
 
@@ -3085,17 +3095,8 @@ void UQuestManagerSubsystem::ActivateNodeByTag(FName NodeTagName, EQuestActivati
         if (QuestSignalSubsystem)
         {
             FQuestEventPayload Attempt = AssembleEventContext(Instance, FQuestObjectiveTriggerContext(), &Context.IncomingParams);
-            const FQuestPrereqStatus PrereqStatus = Instance->PrerequisiteExpression.EvaluateWithLeafStatus(WorldState, QuestStateSubsystem);
-
-            // Push the prereq status to the state subsystem before publishing events. The state subsystem's
-            // QueryQuestActivationBlockers reads this cache; subsequent designer queries (or our own
-            // HandleGiveQuestEvent acceptance gate) will see the correct PrereqUnmet status.
-            if (UQuestStateSubsystem* StateSubsystem = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestStateSubsystem>() : nullptr)
-            {
-                StateSubsystem->UpdateQuestPrereqStatus(CanonicalTag, PrereqStatus);
-                if (!IsCurrentRun(Offer)) return;
-            }
-
+            const auto PrereqStatus = ObserveOffer(*Instance, CanonicalTag);
+            if (!IsCurrentRun(Offer)) return;
             FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Instance, FQuestActivatedEvent(CanonicalTag, Attempt, PrereqStatus));
             if (!IsCurrentRun(Offer)) return;
 
@@ -3103,11 +3104,6 @@ void UQuestManagerSubsystem::ActivateNodeByTag(FName NodeTagName, EQuestActivati
             {
                 FQuestPublish::OnAllNodeTags(QuestSignalSubsystem, Instance, FQuestEnabledEvent(CanonicalTag, Attempt));
                 if (!IsCurrentRun(Offer)) return;
-            }
-
-            if (!Instance->PrerequisiteExpression.IsAlways())
-            {
-                RegisterEnablementWatch(CanonicalTag, CanonicalTagName, Instance->PrerequisiteExpression, PrereqStatus.bSatisfied);
             }
 
             UE_LOG(LogSimpleQuestActivation, Log, TEXT("ActivateNodeByTag: '%s' (canonical '%s') gated by giver - Activated published, prereqs %s"),
@@ -4507,6 +4503,7 @@ void UQuestManagerSubsystem::DeferChainToNextNodes(UQuestStep* Step, FGameplayTa
         Step->PrerequisiteExpression,
         this,
         &UQuestManagerSubsystem::OnDeferredCompletionPrereqAdded,
+        &UQuestManagerSubsystem::OnDeferredCompletionPrereqRemoved,
         &UQuestManagerSubsystem::OnDeferredCompletionPrereqResolutionRecorded,
         &UQuestManagerSubsystem::OnDeferredCompletionPrereqEntryRecorded,
         Handles);
@@ -4516,6 +4513,11 @@ void UQuestManagerSubsystem::DeferChainToNextNodes(UQuestStep* Step, FGameplayTa
         *OutcomeTag.ToString(),
         *PathIdentity.ToString(),
         Handles.Num());
+}
+
+void UQuestManagerSubsystem::OnDeferredCompletionPrereqRemoved(FGameplayTag Channel, const FWorldStateFactRemovedEvent& Event)
+{
+    TryFireAllDeferredCompletions();
 }
 
 void UQuestManagerSubsystem::OnDeferredCompletionPrereqAdded(FGameplayTag Channel, const FWorldStateFactAddedEvent& Event)
@@ -5128,6 +5130,16 @@ void UQuestManagerSubsystem::PublishGraphResolutions(const UQuestNodeBase& Compl
             }
         }
     }
+}
+
+FQuestPrereqStatus UQuestManagerSubsystem::ObserveOffer(UQuestNodeBase& Node, FGameplayTag Tag)
+{
+    const auto& Expression = Node.GetPrerequisiteExpression();
+    const auto Status = Expression.EvaluateWithLeafStatus(WorldState, QuestStateSubsystem);
+    if (!Expression.IsAlways() && !EnablementWatches.Contains(Tag))
+        RegisterEnablementWatch(Tag, Tag.GetTagName(), Expression, Status.bSatisfied);
+    if (QuestStateSubsystem) QuestStateSubsystem->UpdateQuestPrereqStatus(Tag, Status);
+    return Status;
 }
 
 void UQuestManagerSubsystem::RegisterEnablementWatch(FGameplayTag QuestTag, FName NodeTagName, const FPrerequisiteExpression& Expr, bool bInitialSatisfied)

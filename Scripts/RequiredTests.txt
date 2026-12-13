@@ -378,6 +378,7 @@ SimpleQuest.Runtime.Trigger.SessionBoundary.ResetOnEnd
 SimpleQuest.Runtime.Trigger.SessionBoundary.ResetOnProgress
 SimpleQuest.Runtime.Trigger.SessionBoundary.ResetOnTrigger
 SimpleQuest.Runtime.UnblockKeepsItsSession
+SimpleQuest.Runtime.Wait.NegatedCompletion
 SimpleQuest.Save.ColdStartUsesItsOwnSession
 SimpleQuest.Save.Entry.Checkpoint.CancelledEntry
 SimpleQuest.Save.Entry.Checkpoint.CaptureWaitsForBlockAndDeactivate

@@ -45,6 +45,7 @@
 #include "Nodes/Utility/QuestlineNode_Reward.h"
 #include "Nodes/Utility/QuestlineNode_SetBlocked.h"
 #include "Nodes/Prerequisites/QuestlineNode_PrerequisiteFactTag.h"
+#include "Nodes/Prerequisites/QuestlineNode_PrerequisiteNot.h"
 #include "PackageTools.h"
 #include "Quests/QuestNodeBase.h"
 #include "Quests/QuestRewardNode.h"
@@ -3869,6 +3870,43 @@ bool FQuestImmediateCycleTest::RunTest(const FString&)
 	AddExpectedMessagePlain(TEXT("Unconditional forward cycle"), EAutomationExpectedMessageFlags::Contains, 1);
 	TestFalse(TEXT("Unconditional cycle breaks compilation"), Compiler.Compile(Source.Graph));
 	TestTrue(TEXT("Previous definition is intact"), Before.OrderIndependentCompareEqual(Source.Graph->GetCompiledNodes()));
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestNegatedWaitTest, "SimpleQuest.Runtime.Wait.NegatedCompletion", QuestCompilePublicationTests::Flags)
+bool FQuestNegatedWaitTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Temp/") + UniqueName()));
+	Source.Graph->SetQuestlineID(UniqueName());
+	auto& Root = *Source.Graph->QuestlineEdGraph;
+	auto* First = StartFirst(*Source.Graph);
+	if (!First) return false;
+	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	First->ObjectiveClass = UQuestCompileSolvedObjective::StaticClass();
+	First->RefreshOutcomePins();
+	First->PrerequisiteGateMode = EPrerequisiteGateMode::GatesCompletion;
+	auto* Fact = AddNode<UQuestlineNode_PrerequisiteFactTag>(Root);
+	Fact->FactTag = Solved;
+	auto* Not = AddNode<UQuestlineNode_PrerequisiteNot>(Root);
+	auto* Exit = AddNode<UQuestlineNode_Exit>(Root);
+	Exit->OutcomeTag = Solved;
+	if (!Wire(Fact, TEXT("Exit"), Not, TEXT("Condition_0")) || !Wire(Not, TEXT("PrereqOut"), First, TEXT("Prerequisites"))
+		|| !Wire(First, Solved.GetTagName(), Exit, TEXT("Outcome"))) return false;
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Source.Graph)) return false;
+	const FQuestWorld Game;
+	auto* Facts = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+	auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	const auto Identity = Source.Graph->GetIdentityTag();
+	Facts->AddFact(Solved);
+	Facts->AddFact(Solved);
+	USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Source.Graph);
+	if (!TestTrue(TEXT("Step can be played before the condition becomes true"), Complete(Game,*Source.Graph,TEXT("First"),Solved))) return false;
+	Facts->RemoveFact(Solved);
+	TestEqual(TEXT("One reference remains"), State->GetResolutionCount(Identity), 0);
+	Facts->RemoveFact(Solved);
+	TestEqual(TEXT("Final removal resumes immediately"), State->GetResolutionCount(Identity), 1);
 	return !HasAnyErrors();
 }
 
