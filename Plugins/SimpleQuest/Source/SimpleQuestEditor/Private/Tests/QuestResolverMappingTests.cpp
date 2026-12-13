@@ -4360,19 +4360,41 @@ bool FQuestResolver_RowPlanRefusesUnwritableAndAmbiguous::RunTest(const FString&
 	FQuestDataEndpoint Endpoint;
 	Endpoint.Kind = EQuestEndpointKind::DataTable;
 	Endpoint.Table = TSoftObjectPtr<UDataTable>(Source);
+	const FString ExternalId = TEXT("12345678-1234-1234-1234-123456789012");
+	Record.id = FName(*ExternalId);
+	Record.amount = 8;
+	Source->AddRow(TEXT("External"), Record);
+	auto ReadSource = [&](FQuestDataBundle& Imported, TMap<FString, const FQuestDataRow*>& Nodes, FString& Error)
+	{
+		TSet<FString> AllKeys;
+		TArray<FString> Warnings;
+		return QuestImport_ReadAndValidate(Endpoint, Recipe, Imported, Nodes, AllKeys, Warnings, Error);
+	};
 	FQuestDataBundle Imported;
 	TMap<FString, const FQuestDataRow*> Nodes;
-	TSet<FString> AllKeys;
-	TArray<FString> Warnings;
 	FString Error;
-	if (QuestImport_ReadAndValidate(Endpoint, Recipe, Imported, Nodes, AllKeys, Warnings, Error))
+	if (ReadSource(Imported, Nodes, Error))
 	{
-		QuestBundle_ApplyReverseMapping(Imported, *Recipe, {}, {}, Warnings);
-		FQuestInPlacePlan ReturnPlan;
-		PlanQuestRowsIntoTable(Imported, *Source, *Recipe, ReturnPlan);
-		TestTrue(TEXT("Returning unchanged rows matches both original physical destinations"),
-			ReturnPlan.Refusals.IsEmpty() && ReturnPlan.Entries.Num() == 2 && !ReturnPlan.Entries.ContainsByPredicate(
-				[](const auto& Entry) { return Entry.Action != EQuestNodePlanAction::Update || !Entry.Changes.IsEmpty(); }));
+		auto* Graph = MakeTestQuestlineGraph();
+		ClearQuestGraphDefaults(Graph->QuestlineEdGraph);
+		TMap<FString, UEdGraphNode*> ByKey;
+		TSet<FString> Consumed;
+		TArray<FString> Warnings;
+		ImportQuestGraphLevel(Graph->QuestlineEdGraph, TEXT("root"), Imported, Nodes, ByKey, Consumed, Warnings);
+		TestEqual(TEXT("Each semantic key builds one Step"), ByKey.Num(), 3);
+		FQuestExportRequest Request;
+		Request.Graph = Graph;
+		Request.Endpoint = Endpoint;
+		Request.Mapping = Recipe;
+		FQuestExportOutcome Out;
+		if (!QuestExport_Run(Request, Out)) AddError(Out.Error);
+		TestTrue(TEXT("Export must propose exactly the original physical rows without changing any amount"),
+			Out.bPlanned && Out.RowPlan.Refusals.IsEmpty() && Out.RowPlan.Entries.Num() == 3
+			&& !Out.RowPlan.Entries.ContainsByPredicate([](const auto& Entry)
+				{ return Entry.Action != EQuestNodePlanAction::Update || !Entry.Changes.IsEmpty(); }));
+		TestTrue(TEXT("A GUID-shaped studio key survives node creation and export with its original spelling"),
+			Out.RowPlan.Entries.ContainsByPredicate([&](const auto& Entry)
+				{ return Entry.Key == ExternalId && Entry.DestinationRowName == TEXT("External"); }));
 	}
 	else AddError(Error);
 	Record.id = TEXT("Boss");
@@ -4382,7 +4404,15 @@ bool FQuestResolver_RowPlanRefusesUnwritableAndAmbiguous::RunTest(const FString&
 	FQuestInPlacePlan NamePlan;
 	PlanQuestRowsIntoTable(Lower, *Source, *Recipe, NamePlan);
 	TestTrue(TEXT("FName identity resolves a case variant to its existing row"),
-		NamePlan.Entries.Num() == 1 && NamePlan.Entries[0].DestinationRowName == TEXT("Row_7") && NamePlan.UnclaimedRowCount == 2);
+		NamePlan.Entries.Num() == 1 && NamePlan.Entries[0].DestinationRowName == TEXT("Row_7") && NamePlan.UnclaimedRowCount == 3);
+
+	Record.id = TEXT("Chapter/Bonus");
+	Source->AddRow(TEXT("Reserved"), Record);
+	Imported = {};
+	Nodes.Reset();
+	Error.Reset();
+	TestTrue(TEXT("A semantic key using the child separator is diagnosed before building a partial graph"),
+		!ReadSource(Imported, Nodes, Error) && Error.Contains(TEXT("Chapter/Bonus")) && Nodes.IsEmpty());
 
 	// A table with no row struct has no layout to write into at all - refused before any row is examined.
 	UDataTable* NoStruct = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanNoStruct"));

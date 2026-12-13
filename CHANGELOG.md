@@ -39,6 +39,15 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - In-place import now reports whether it wrote anything, skipped a field or failed to compile.
   Inspect the returned plan's Execution after ApplyInPlaceImport. Preview and Apply both
   flag QuestlineID changes for an explicit rename.
+- A cancelled giver offer expires before listeners run. Offers can belong to a step or a quest.
+  A new offer from a listener is a separate activation.
+- **Data Table identity.** Import and export use the same Key Column. Leave it empty to use
+  physical row names. With a column set, the original key survives the graph round trip,
+  including GUID-shaped IDs. A slash is reserved for child paths. Import reports the offending
+  key before constructing nodes. Check existing graphs imported by row name before enabling
+  a different key column. Preview the plan against the original table before applying changes.
+- During automation the editor publishes generated tags to an isolated directory. Recovery
+  after saving a partially undone rename chain now includes earlier names of the same placement.
 
 ### Documentation
 

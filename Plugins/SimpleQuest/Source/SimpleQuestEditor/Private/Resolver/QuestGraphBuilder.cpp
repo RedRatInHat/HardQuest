@@ -35,16 +35,15 @@ UEdGraphNode* SpawnQuestNodeFromRow(UEdGraph* TargetGraph, const FQuestDataRow& 
 	Node->PostPlacedNewNode();
 	Node->AllocateDefaultPins();
 
-	// Adopt identity AFTER the placement hooks (which regenerate GUID + sweep the label). Dual-key contract: a row
-	// key that parses as a GUID is one of OUR exports - preserve it verbatim (round-trip identity). A key that does
-	// NOT parse is a fresh-authoring semantic id (a studio's "kill_boss") - mint a DETERMINISTIC GUID from it so the
-	// identity is stable across re-imports (save data + cross-asset refs + in-place round-trip don't churn).
+	// The provider can declare a semantic key independently of its spelling. Only an untyped row
+	// can use an exported GUID as the editor identity. Preserve other keys as authored and mint
+	// a deterministic node GUID so re-imports and cross-asset references are stable.
 	// NewDeterministicGuid is a pure name-based hash (no process/build state), so the same id always mints the same
 	// GUID. Edge wiring is unaffected: NodeByKey is keyed by the row-key STRING, never this GUID.
 	if (UQuestlineNodeBase* QNode = Cast<UQuestlineNodeBase>(Node))
 	{
 		FGuid ParsedGuid;
-		if (FGuid::Parse(Row.Key, ParsedGuid))
+		if (!Row.bSemanticKey && FGuid::Parse(Row.Key, ParsedGuid))
 		{
 			QNode->QuestGuid = ParsedGuid;   // round-trip: preserve our exported GUID verbatim
 			// (A GUID key came from our own export; there's no studio-semantic key to preserve - leave ImportSourceKey empty.)

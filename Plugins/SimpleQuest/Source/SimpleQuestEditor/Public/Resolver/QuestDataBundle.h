@@ -22,6 +22,9 @@ struct FQuestDataRow
 	FString Key;
 	TMap<FString, FQuestDataValue> Cells;
 
+	// Declared external identities have their own spelling and namespace, even if they parse as a GUID.
+	bool bSemanticKey = false;
+
 	// Structural-column string accessor (class / graph / QuestlineID - always plain-string cells). Reads Scalar, the
 	// string field every provider populates for a string-valued cell.
 	FString Get(const FString& Col) const

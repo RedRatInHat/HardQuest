@@ -339,6 +339,7 @@ namespace
 
 			FQuestDataRow Row;
 			Row.Key = *Keys.KeyFor(RowPair.Key);
+			Row.bSemanticKey = !OutContent.KeyColumn.IsEmpty();
 			for (TFieldIterator<FProperty> It(&RowStruct); It; ++It)
 			{
 				const void* ValuePtr   = It->ContainerPtrToValuePtr<void>(RowPair.Value);
@@ -494,12 +495,21 @@ bool ReadEndpointBundle(const FQuestDataEndpoint& Endpoint, FQuestDataBundle& Ou
 	if (!Keys.Index(*Table, KeyColumn, OutError, Ambiguous)) return false;
 	for (const auto& [Row, Data] : Table->GetRowMap())
 	{
-		if (Data && !Keys.KeyFor(Row))
+		if (!Data) continue;
+		const FString* Key = Keys.KeyFor(Row);
+		if (!Key)
 		{
 			OutError = FString::Printf(TEXT("Row '%s' has no value for key '%s'."), *Row.ToString(), *KeyColumn.ToString());
 			return false;
 		}
+		// Slash denotes a nested object in a bundle. Every physical row here is a node.
+		if (Key->Contains(TEXT("/")))
+		{
+			OutError = FString::Printf(TEXT("Row '%s' uses key '%s'. Choose a node key without the reserved child separator '/'."), *Row.ToString(), **Key);
+			return false;
+		}
 	}
+	if (!KeyColumn.IsNone()) Content.KeyColumn = KeyColumn.ToString();
 	BuildDataTableContent(*Table, *RowStruct, Keys, Content);
 	if (Content.Rows.Num() == 0)
 	{
