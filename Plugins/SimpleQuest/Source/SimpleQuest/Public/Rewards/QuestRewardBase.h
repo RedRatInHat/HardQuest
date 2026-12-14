@@ -34,18 +34,10 @@ class SIMPLEQUEST_API UQuestRewardBase : public UObject
 	friend class FQuestRewardModifierTestAccess;
 
 public:
-	/**
-	 * Node-facing entry point. Thin C++ forwarder to the protected BlueprintNativeEvent TryGrantReward - routes through
-	 * the engine's UFunction thunk so Blueprint overrides fire. The reward node calls this on activation, then drains
-	 * the queued deliveries via TakePendingGrants.
-	 */
-	void DispatchTryGrantReward(const FQuestRewardActivationContext& Incoming);
-	
-	/** Public C++ forwarder (thunk-routes to the BP-native event so subclass overrides fire). Mirrors DispatchTryGrantReward. */
-	TArray<FQuestRewardPreview> DispatchDescribeReward(AActor* Viewer, FGameplayTag ResolvingQuestTag) const;
+	/** Produces the deliveries of one invocation, including a reentrant invocation on the same instance. */
+	TArray<FQuestRewardContext> CollectGrants(const FQuestRewardActivationContext& Incoming);
 
-	/** Drains the grants queued by DeliverReward during the last TryGrantReward. The reward node finalizes + publishes each. */
-	TArray<FQuestRewardContext> TakePendingGrants() { return MoveTemp(PendingGrants); }
+		TArray<FQuestRewardPreview> DispatchDescribeReward(AActor* Viewer, FGameplayTag ResolvingQuestTag) const;
 
 	/**
 	 * Runs this reward's modifiers over one drained grant, in array order. Returns FALSE when a modifier dropped it, in
@@ -55,7 +47,8 @@ public:
 	 * declares them - and because both grant paths (the node, and the manager for questline-level rewards) go through
 	 * one implementation rather than two that can drift.
 	 */
-	bool ApplyModifiers(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming) const;
+	bool ApplyModifiers(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming,
+		const class UQuestStateSubsystem* State = nullptr) const;
 
 #if WITH_EDITOR
 	/**
@@ -103,7 +96,7 @@ protected:
 	 * Declining (delivering nothing) is legal and never affects graph flow. The base is a no-op; every concrete reward
 	 * overrides this (or uses UGenericReward's configured auto-deliver).
 	 *
-	 * BlueprintProtected: call via the public DispatchTryGrantReward from C++; subclass BPs override normally.
+	 * BlueprintProtected: call via the public CollectGrants from C++; subclass BPs override normally.
 	 */
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, meta = (BlueprintProtected = "true"), Category = "Reward")
 	void TryGrantReward(const FQuestRewardActivationContext& Incoming);
@@ -139,7 +132,8 @@ private:
 	void ApplyModifiersToPreview(FQuestRewardPreview& Preview,
 	                             const FQuestRewardActivationContext& AsIfActivating) const;
 	
-	/** Grants queued by DeliverReward during TryGrantReward; drained by the reward node via TakePendingGrants. */
+	/** Grants queued by DeliverReward during TryGrantReward; owned by the innermost CollectGrants invocation. */
 	UPROPERTY()
 	TArray<FQuestRewardContext> PendingGrants;
+	int32 CollectionDepth = 0;
 };

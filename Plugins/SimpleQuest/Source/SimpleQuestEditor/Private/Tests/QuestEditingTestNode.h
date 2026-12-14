@@ -54,10 +54,17 @@ public:
 	UFUNCTION()
 	void OnOffersChanged(FGiveAvailabilityChange Change)
 	{
+		++OffersChanged;
 		auto Action = MoveTemp(OnAvailability);
 		if (Action) Action();
 	}
+	UFUNCTION()
+	void OnObservedActivation(FGameplayTag Tag, FGameplayTag Channel, FQuestEventPayload Payload, FQuestPrereqStatus Status) { RunOnce(); }
+
 	int32 Starts = 0;
+	int32 OffersChanged = 0;
+	UFUNCTION()
+	void OnObservedStart(FGameplayTag Tag, FGameplayTag Channel, FQuestEventPayload Payload, AActor* Giver) { ++Starts; RunOnce(); }
 	TArray<FGameplayTag> AddedFacts;
 	TArray<FGameplayTag> RemovedFacts;
 	TArray<TPair<FGameplayTag, TWeakObjectPtr<AActor>>> QuestGives;
@@ -76,13 +83,15 @@ public:
 	}
 
 	UFUNCTION()
-	void OnFactAdded(FGameplayTag Fact, bool bCatchUp) { AddedFacts.Add(Fact); }
+	void OnFactAdded(FGameplayTag Fact, bool bCatchUp) { AddedFacts.Add(Fact); RunOnce(); }
 
 	UFUNCTION()
 	void OnFactRemoved(FGameplayTag Fact) { RemovedFacts.Add(Fact); }
 
-	void Observe(FGameplayTag, const FQuestStartedEvent&)
+	FQuestEventPayload LastStarted;
+	void Observe(FGameplayTag, const FQuestStartedEvent& Event)
 	{
+		LastStarted = Event.Payload;
 		++Starts;
 		RunOnce();
 	}
@@ -136,6 +145,18 @@ class UQuestEditingObjectiveProbe : public UCountingQuestObjective
 	GENERATED_BODY()
 public:
 	static inline int32 Activations = 0;
+	int32 ReceivedCount = INDEX_NONE;
+	virtual TArray<FGameplayTag> GetPossibleOutcomes() const override
+	{
+		return { FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")) };
+	}
+	mutable TFunction<void()> OnCapture;
+	virtual FSimpleQuestObjectiveSaveState CaptureObjectiveState_Implementation() const override
+	{
+		auto Notify = MoveTemp(OnCapture);
+		if (Notify) Notify();
+		return Super::CaptureObjectiveState_Implementation();
+	}
 	static inline TFunction<void()> OnNextRestore;
 	TFunction<void()> OnCompletedDeactivation;
 	TFunction<void()> OnInterruptedDeactivation;
@@ -153,6 +174,7 @@ public:
 		const FQuestObjectiveRuntimeContext& Runtime) override
 	{
 		++Activations;
+		ReceivedCount = Runtime.IncomingParams.Config.NumElementsRequired;
 		Super::OnObjectiveActivated_Implementation(Authored, Runtime);
 		if (Runtime.Provenance == EQuestActivationProvenance::Restored)
 		{

@@ -6,6 +6,7 @@
 #include "Containers/Ticker.h"
 #include "CoreMinimal.h"
 #include "ISimpleQuestEditorModule.h"
+#include "Utilities/QuestlineGraphTraversalPolicy.h"
 #include "Modules/ModuleInterface.h"
 #include "NativeGameplayTags.h"
 
@@ -25,6 +26,9 @@ public:
 	virtual void StartupModule() override;
 	virtual void ShutdownModule() override;
 
+	virtual void RegisterTraversalPolicyFactory(FQuestTraversalFactory Factory) override;
+	virtual void UnregisterTraversalPolicyFactory() override;
+	virtual const FQuestlineGraphTraversalPolicy& GetTraversalPolicy() const override;
 	virtual void RegisterCompilerFactory(FQuestlineCompilerFactoryDelegate InFactory) override;
 	virtual void UnregisterCompilerFactory() override;
 	virtual TUniquePtr<FQuestlineGraphCompiler> CreateCompiler() const override;
@@ -152,6 +156,8 @@ private:
 	TSharedPtr<FSlateStyleSet> StyleSet;
 	
 	FQuestlineCompilerFactoryDelegate CompilerFactory;
+	FQuestTraversalFactory TraversalFactory;
+	mutable TUniquePtr<FQuestlineGraphTraversalPolicy> Traversal;
 	
 	TArray<TUniquePtr<FNativeGameplayTag>> CompiledNativeTags;
 

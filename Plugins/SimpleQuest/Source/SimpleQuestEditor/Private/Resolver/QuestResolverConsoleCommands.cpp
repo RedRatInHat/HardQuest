@@ -425,16 +425,10 @@ void ExportQuestlineCmd(const TArray<FString>& Args)
 			return;
 		}
 
-		TMap<FString, const FQuestDataRow*> RowsByKey;
-		if (const FQuestDataTable* Content = Out.PlannedBundle.TablesByType.Find(TEXT("content")))
-		{
-			for (const FQuestDataRow& R : Content->Rows) { RowsByKey.Add(R.Key, &R); }
-		}
-
 		// The CALLER owns the transaction - the applier opens none, so an apply and anything around it undo as one unit.
 		FScopedTransaction Transaction(NSLOCTEXT("SimpleQuest", "ExportRowsApply", "Write questline rows into a data table"));
 		FQuestApplyResult Result;
-		ApplyQuestRowPlan(*Destination, Out.RowPlan, RowsByKey, Result);
+		ApplyQuestRowPlan(*Destination, Out.RowPlan, Result);
 
 		for (const FString& S : Result.Skipped)
 		{

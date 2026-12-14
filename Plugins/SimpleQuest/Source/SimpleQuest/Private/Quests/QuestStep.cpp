@@ -9,7 +9,6 @@
 #include "Objectives/QuestObjective.h"
 #include "Quests/Types/QuestObjectiveActivationParams.h"
 #include "Quests/Types/QuestObjectiveAuthoredConfig.h"
-#include "Subsystems/QuestStateSubsystem.h"
 #include "UObject/StrongObjectPtr.h"
 
 void UQuestStep::Activate(FGameplayTag InContextualTag)
@@ -77,35 +76,14 @@ void UQuestStep::InstantiateLiveObjective(const FQuestObjectiveAuthoredConfig& A
 	LiveObjective->OnQuestObjectiveTriggerDeactivation.AddDynamic(this, &UQuestStep::OnObjectiveTriggerDeactivation);
 	LiveObjective->OnQuestObjectiveTriggerSatisfied.AddDynamic(this, &UQuestStep::OnObjectiveTriggerSatisfied);
 
-	if (const UGameInstance* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr)
-	{
-		if (UQuestStateSubsystem* StateSubsystem = GI->GetSubsystem<UQuestStateSubsystem>())
-		{
-			TArray<FGameplayTag> ObjectiveKeys;
-			ObjectiveKeys.Add(InContextualTag);
-			for (const FGameplayTag& Alias : AssetScopedAliasTags)
-			{
-				if (Alias.IsValid()) ObjectiveKeys.AddUnique(Alias);
-			}
-			StateSubsystem->RegisterActiveObjective(LiveObjective, ObjectiveKeys);
-		}
-	}
-
 	LiveObjective->DispatchOnObjectiveActivated(Authored, Runtime, InContextualTag);
 }
 
-bool UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag)
+bool UQuestStep::RestoreObjective(const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InContextualTag)
 {
 	const uint64 Run = ++ActivationSerial;
 	// Rebuild the runtime context from the saved snapshot: the caller's incoming half, plus a Restored provenance stamp
 	// so the objective can suppress first-activation side effects. The authored half re-derives from this Step.
-	FQuestObjectiveRuntimeContext Runtime;
-	Runtime.IncomingParams = IncomingParams;
-	Runtime.Provenance = EQuestActivationProvenance::Restored;
-
-	// Mirror onto the Step so post-restore reads (completion chaining, AssembleEventContext) see the context a live
-	// activation would have left behind. No Super::ActivateInternal here - SetQuestLive / lifecycle events / the entry
-	// record all fired at the original start and were restored in bulk; re-firing them would double-count.
 	ReceivedRuntimeContext = Runtime;
 
 	InstantiateLiveObjective(BuildAuthoredConfig(), Runtime, InContextualTag);
@@ -133,9 +111,7 @@ void UQuestStep::ResetTransientState()
 	Super::ResetTransientState();
 	
 	// LiveObjective was a weak tie to the prior PIE's world - don't touch it (GC cleaned up the UObject), just
-	// drop the reference. CompletionContext + params are pure value types; reset to empty. QSS unregister:
-	// ActiveObjectivesByTag uses TWeakObjectPtr - stale entries become invalid on dereference and queries skip them.
-	// Explicit cleanup belongs in the manager's PIE-reset path if/when needed.
+	// Drop the reference. Lookups read the current step directly.
 	LiveObjective = nullptr;
 	CompletionContext = FQuestObjectiveTriggerContext{};
 	ReceivedRuntimeContext = FQuestObjectiveRuntimeContext{};
@@ -147,7 +123,6 @@ void UQuestStep::EndRun()
 	const uint64 Run = ++ActivationSerial;
 	if (LiveObjective && LiveObjective->HasCompleted())
 	{
-		UnregisterObjectiveFromQuestStateSubsystem(LiveObjective, GetWorld());
 		ReleaseLiveObjective();
 	}
 	else InterruptLiveObjective();
@@ -169,7 +144,6 @@ void UQuestStep::OnObjectiveComplete(FGameplayTag OutcomeTag, FName PathIdentity
 	CompletingObjective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Completed);
 	if (LiveObjective != CompletingObjective) return;
 
-	UnregisterObjectiveFromQuestStateSubsystem(CompletingObjective, GetWorld());
 	const bool bCurrentRun = Run == ActivationSerial;
 	if (bCurrentRun)
 	{
@@ -230,7 +204,6 @@ void UQuestStep::InterruptLiveObjective()
 	LiveObjective = nullptr;
 	UnbindObjective(*Objective);
 	Objective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Interrupted);
-	UnregisterObjectiveFromQuestStateSubsystem(Objective.Get(), GetWorld());
 	Objective->MarkReleased();
 }
 
@@ -264,16 +237,4 @@ void UQuestStep::ScheduleCompletedObjectiveRelease()
 			Step->ReleaseLiveObjective();
 		}
 	});
-}
-
-void UQuestStep::UnregisterObjectiveFromQuestStateSubsystem(UQuestObjective* Objective, const UWorld* World)
-{
-	if (!Objective || !World) return;
-	if (const UGameInstance* GI = World->GetGameInstance())
-	{
-		if (UQuestStateSubsystem* StateSubsystem = GI->GetSubsystem<UQuestStateSubsystem>())
-		{
-			StateSubsystem->UnregisterActiveObjective(Objective);
-		}
-	}
 }

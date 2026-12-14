@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestGraphBuilder.h"
+#include "Graph/QuestTopology.h"
 #include "Resolver/QuestBundleTransforms.h"
 
 #include "EdGraph/EdGraph.h"
@@ -212,7 +213,7 @@ UEdGraphPin* ResolveQuestInput(const UEdGraphNode& Node, FName SourceCategory, c
 		if (!Pin || Pin->Direction != EGPD_Input || Pin->bOrphanedPin) continue;
 		if (Use == EQuestInputUse::Disconnect && (!Source || !Source->LinkedTo.Contains(Pin))) continue;
 		// Numbered conditions are interchangeable in legacy data. Only creation consumes a free slot.
-		if (Pin->PinType.PinCategory == Prerequisite && Pin->PinName.ToString().StartsWith(TEXT("Condition_")))
+		if (QuestTopology::IsConditionSlot(*Pin))
 		{
 			if ((Explicit.IsNone() || Explicit == Prerequisite) && (Use != EQuestInputUse::Connect || Pin->LinkedTo.IsEmpty()))
 				return Pin;
@@ -227,8 +228,8 @@ UEdGraphPin* ResolveQuestDestPin(UEdGraphNode* Node, FName SourceCategory, const
 	return Node ? ResolveQuestInput(*Node, SourceCategory, EdgeType, EQuestInputUse::Connect) : nullptr;
 }
 
-void WireQuestEdges(const FQuestDataBundle& Bundle, const TMap<FString, UEdGraphNode*>& NodeByKey,
-               const TSet<FString>& ConsumedChildKeys, TArray<FString>& Warnings)
+bool WireQuestEdges(const FQuestDataBundle& Bundle, const TMap<FString, UEdGraphNode*>& NodeByKey,
+               const TSet<FString>& ConsumedChildKeys, TArray<FString>& Warnings, FString& Error)
 {
 	for (const FQuestDataEdge& E : Bundle.Edges)
 	{
@@ -249,17 +250,14 @@ void WireQuestEdges(const FQuestDataBundle& Bundle, const TMap<FString, UEdGraph
 
 		UEdGraphNode* const* FromNode = NodeByKey.Find(E.From);
 		UEdGraphNode* const* ToNode = NodeByKey.Find(E.To);
-		if (!FromNode || !ToNode)
+		UEdGraphPin* SourcePin = FromNode ? ResolveQuestSourcePin(*FromNode, E.Type) : nullptr;
+		UEdGraphPin* DestPin = SourcePin && ToNode ? ResolveQuestDestPin(*ToNode, SourcePin->PinType.PinCategory, E.Type) : nullptr;
+		FString Reason;
+		if (!QuestTopology::Connect(SourcePin, DestPin, Reason))
 		{
-			Warnings.Add(FString::Printf(TEXT("edge endpoint not spawned: %s -> %s"), *E.From, *E.To));
-			continue;
+			Error = FString::Printf(TEXT("Cannot connect %s %s %s: %s"), *E.From, *E.Type, *E.To, *Reason);
+			return false;
 		}
-		UEdGraphPin* SourcePin = ResolveQuestSourcePin(*FromNode, E.Type);
-		if (!SourcePin) { Warnings.Add(FString::Printf(TEXT("no source pin for edge %s %s"), *E.From, *E.Type)); continue; }
-		UEdGraphPin* DestPin = ResolveQuestDestPin(*ToNode, SourcePin->PinType.PinCategory, E.Type);
-		if (!DestPin) { Warnings.Add(FString::Printf(TEXT("no dest pin for edge -> %s (cat %s)"), *E.To, *SourcePin->PinType.PinCategory.ToString())); continue; }
-
-		SourcePin->MakeLinkTo(DestPin);   // raw link - reconstruct-known-topology, no schema side effects
 		UE_LOG(LogSimpleQuestResolver, Verbose, TEXT("ImportQuestline: wired [%s] %s(%s) -> [%s] %s(%s)"),
 			*E.From,
 			*SourcePin->PinName.ToString(),
@@ -268,5 +266,6 @@ void WireQuestEdges(const FQuestDataBundle& Bundle, const TMap<FString, UEdGraph
 			*DestPin->PinName.ToString(),
 			*DestPin->PinType.PinCategory.ToString());
 	}
+	return true;
 }
 

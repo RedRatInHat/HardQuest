@@ -61,9 +61,27 @@ The pipeline is complete and exercised end to end, driven by console commands - 
 | `SimpleQuest.ImportQuestline <folder> --in-place=<asset>`       | Plan against an existing asset; add `--apply` to perform it |
 | `SimpleQuest.ImportQuestline <destpackage> --datatable=<asset>` | Use an in-engine DataTable as the source                    |
 | `SimpleQuest.EnumerateSourceColumns <folder>`                   | List the columns a source exposes                           |
-| `SimpleQuest.RoundTrip <asset> <destpackage>`                   | Export, import, re-export and diff - proves a format's symmetry |
+| `SimpleQuest.RoundTrip <asset> <destpackage>`                   | Compare a fresh export and a transient reconstruction in the requested format. The legacy destination argument remains accepted. No content package is written. |
 
 Add `--format=<name>` to select a registered format - otherwise the project's **Default Import Format** applies (Project Settings > Plugins > SimpleQuest; TSV out of the box) - and `--mapping=<asset>` to apply a mapping. Everything above is also reachable from the editor: Export and Import on the questline graph editor toolbar, and a dockable **Source Data** panel showing the same plan the console prints - hover a row to highlight the node it describes, double-click to navigate to it.
+
+RoundTrip logs its evidence directory. Each invocation has its own source and copy under `Verification`. Compare both author data and the compiled model for that run. A failed stage invalidates the comparison.
+
+Folder exports only replace files listed by the same source and format. After an interrupted export a reader checks both staged images and reads the previous committed files without changing disk state. Only a writer can roll back the pending publication. A missing backup or a live file that matches neither image blocks recovery before any file is restored. Keep the journal and its companion folder together. Preserve any manual edits separately and resolve the reported conflict before retrying.
+
+The review fingerprint includes case-sensitive file names and contents. A case-only edit requires a fresh preview. Import checks values against reflected types, including nested object and struct rows. A missing cell uses the mapping policy. An explicit null soft reference clears the value. Data table creation starts with struct defaults and updates start with the existing row. Both use the typed changes in the reviewed plan. All affected rows are prepared before the table is modified.
+
+An in-place graph preview includes the root, its owned rewards and the editable graph. The preview must satisfy the requested edits when planned again. Verification treats external linked assets as read-only.
+
+
+### Typed edits and review scope (HQ-PLAN)
+
+- A missing managed cell uses the binding's Preserve, Reset or Refuse policy. A JSON `null` explicitly clears a soft reference even when its default is populated. An empty tag array clears the container. An empty TSV cell follows the absent-field policy. A localized text object requires a string `src` and retains its namespace and key.
+- Validate the whole value against the target property before applying any row. An integer accepts `82` and `"82"`. A suffix, fractional value or overflow is an error. Reject a mixed invalid tag list as a unit. Check the diagnostic for the row, property and offending element. This also applies to owned children such as rewards.
+- Reverse export uses output pins and the mapping to identify owned wire columns. Deleting the final connection writes an empty target to the owned column. Unmapped columns, child rows and outputs belonging to other node types remain outside that operation.
+- A table preview records the destination, schema, mapping, source rows and relevant destination values. Apply regenerates the plan before confirmation and again after the dialog. A changed input or destination cell requires review of the refreshed plan, even if the counts match. Editing an unrelated note preserves the review and the note. Undo restores the table as it stood at the actual write.
+
+These contracts run under `SimpleQuest.Resolver` as `Read.TypedSource`, `Plan.ResetReference`, `RoundTrip.RemovedWire` and `RowApplyReviewedValues`.
 
 ## Gating it in CI
 

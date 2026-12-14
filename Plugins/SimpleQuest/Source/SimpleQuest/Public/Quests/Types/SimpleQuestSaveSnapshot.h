@@ -73,17 +73,52 @@ struct SIMPLEQUEST_API FSimpleQuestDeferredCompletionState
  * including each entry's ActivationParamsSnapshot. The parallel lookup indices (ResolvedOutcomesByQuest, etc.)
  * are NOT stored - they rebuild from the histories on apply.
  */
+USTRUCT()
+struct SIMPLEQUEST_API FQuestSavedPlacement
+{
+	GENERATED_BODY()
+	UPROPERTY(SaveGame) FSoftObjectPath Root;
+	UPROPERTY(SaveGame) FGuid Placement;
+	UPROPERTY(SaveGame) FName Route;
+	UPROPERTY(SaveGame) FSoftClassPath NodeClass;
+	UPROPERTY(SaveGame) FSoftClassPath ObjectiveClass;
+	// Version 3. This is the accepted input, independent of alias history.
+	UPROPERTY(SaveGame) FQuestObjectiveRuntimeContext Input;
+	UPROPERTY(SaveGame) TSoftObjectPtr<AActor> Instigator;
+	UPROPERTY(SaveGame) bool bGiverGated = false;
+	UPROPERTY(SaveGame) bool bRequiresProgress = false;
+	UPROPERTY(SaveGame) bool bLive = false;
+	UPROPERTY(SaveGame) bool bOffered = false;
+	UPROPERTY(SaveGame) bool bWaiting = false;
+	UPROPERTY(SaveGame) bool bCompleting = false;
+};
+
 USTRUCT(BlueprintType)
 struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 {
 	GENERATED_BODY()
 
 	/** Current schema version. Bump on incompatible layout changes; ApplySnapshot branches on Version. */
-	static constexpr int32 CurrentVersion = 1;
+	static constexpr int32 CurrentVersion = 3;
+	static constexpr bool SupportsVersion(int32 Schema) { return Schema >= 1 && Schema <= CurrentVersion; }
 	static constexpr int32 InvalidVersion = -1;
 
 	UPROPERTY(SaveGame)
-	int32 Version = CurrentVersion;
+	// UE omits properties equal to the save object's defaults. Original v1 files
+	// may contain no Version tag. CaptureSnapshot explicitly stamps CurrentVersion.
+	int32 Version = 1;
+
+	/** Extended v1 saved by existing game integrations. Read only. */
+	UPROPERTY(SaveGame)
+	TMap<FGuid, FName> RequiredSteps;
+
+	/** v2 obligations include stateless live steps, offers and pending work. */
+	UPROPERTY(SaveGame)
+	TMap<FGuid, FQuestSavedPlacement> RequiredPlacements;
+
+	/** Revocable contributions of individual placements, independent of active work. */
+	UPROPERTY(SaveGame) TSet<FGuid> BlockedPlacements;
+	UPROPERTY(SaveGame) TSet<FGuid> DeactivatedPlacements;
 
 	/**
 	 * Seconds of play at capture, on the quest clock (UQuestStateSubsystem::GetQuestTime): continuous across level changes

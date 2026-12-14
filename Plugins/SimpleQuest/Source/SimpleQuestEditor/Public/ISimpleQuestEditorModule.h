@@ -11,6 +11,8 @@
 class UQuestImportMapping;
 class UQuestlineGraph;
 class FQuestlineGraphCompiler;
+class FQuestlineGraphTraversalPolicy;
+DECLARE_DELEGATE_RetVal(TUniquePtr<FQuestlineGraphTraversalPolicy>, FQuestTraversalFactory);
 
 // Factory delegate type. Must return a valid non-null compiler instance.
 DECLARE_DELEGATE_RetVal(TUniquePtr<FQuestlineGraphCompiler>, FQuestlineCompilerFactoryDelegate);
@@ -56,6 +58,12 @@ public:
 
     /** Creates a compiler instance using the registered factory if one exists, otherwise returns the default FQuestlineGraphCompiler. */
     virtual TUniquePtr<FQuestlineGraphCompiler> CreateCompiler() const = 0;
+
+    // Module-owned. Do not retain a reference beyond the current operation.
+    virtual void RegisterTraversalPolicyFactory(FQuestTraversalFactory Factory) = 0;
+    virtual void UnregisterTraversalPolicyFactory() = 0;
+    virtual const FQuestlineGraphTraversalPolicy& GetTraversalPolicy() const = 0;
+
     
     /**
      * Begin / End a compile batch. Inside a batch, RegisterCompiledTags defers WriteCompiledTagsIni and the native-tag tree

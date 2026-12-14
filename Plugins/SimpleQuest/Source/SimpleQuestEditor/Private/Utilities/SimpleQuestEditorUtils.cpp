@@ -2665,7 +2665,7 @@ void FSimpleQuestEditorUtilities::CollectActivationGroupTopology(const FGameplay
 	TArray<FAssetData> QuestlineAssets;
 	AR.GetAssetsByClass(UQuestlineGraph::StaticClass()->GetClassPathName(), QuestlineAssets);
 
-	FQuestlineGraphTraversalPolicy TraversalPolicy;
+	const auto& TraversalPolicy = ISimpleQuestEditorModule::Get().GetTraversalPolicy();
 
 	for (const FAssetData& AssetData : QuestlineAssets)
 	{

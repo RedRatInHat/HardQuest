@@ -67,7 +67,7 @@ void DiffQuestContainerAgainstRow(const UStruct* Layout, const void* Container, 
 		const FString& Column = Cell.Key;
 		// Structural - describes the row, not a property. "index" is the child's position in its owner's array: real
 		// meaning, but not a property OF the child, and diffing it as one would report a reorder as a value edit.
-		if (Column == TEXT("class") || Column == TEXT("graph") || Column == TEXT("index")) continue;
+		if (Column == TEXT("class") || Column == TEXT("struct") || Column == TEXT("graph") || Column == TEXT("index")) continue;
 
 		FProperty* Prop = PropByAuthoredName.FindRef(Column);
 		if (!Prop)
@@ -121,7 +121,15 @@ void DiffQuestContainerAgainstRow(const UStruct* Layout, const void* Container, 
 		void* Scratch = FMemory::Malloc(Prop->GetSize(), Prop->GetMinAlignment());
 		Prop->InitializeValue(Scratch);
 		Prop->CopyCompleteValue(Scratch, SeedPtr);
-		RestoreQuestCell(Prop, Scratch, Cell.Value);
+		FString Issue;
+		if (!bAbsent && !RestoreQuestCell(Prop, Scratch, Cell.Value, &Issue))
+		{
+			Prop->DestroyValue(Scratch);
+			FMemory::Free(Scratch);
+			OutPlan.Refusals.Add(FString::Printf(TEXT("row '%s' column '%s' cannot be read as %s (value '%s')"),
+				*Row.Key, *Column, *Prop->GetCPPType(), *(DescribeValue(Cell.Value) + (Issue.IsEmpty() ? FString() : TEXT(": ") + Issue))));
+			continue;
+		}
 		const bool bIdentical = Prop->Identical(Scratch, LivePtr, PPF_None);
 		const FQuestDataValue Incoming = BuildQuestDataValue(Prop, Scratch, nullptr);
 		Prop->DestroyValue(Scratch);
@@ -276,3 +284,33 @@ void DiffQuestInstancedChildren(const UObject* Owner, const FString& OwnerKey, c
 	DiffQuestInstancedChildren(Owner->GetClass(), Owner, OwnerKey, FString(), Bundle, Entry, OutPlan, Policies);
 }
 
+void ValidateQuestChildRows(const FQuestDataBundle& Bundle, const TMap<FString, const FQuestDataRow*>& NodeRows,
+	FQuestInPlacePlan& Plan, const FQuestAbsentPolicyResolver& Policies)
+{
+	for (const auto& Table : Bundle.TablesByType)
+	{
+		if (Table.Key == TEXT("questline_graph")) continue;
+		for (const FQuestDataRow& Row : Table.Value.Rows)
+		{
+			if (NodeRows.Contains(Row.Key)) continue;
+			const FString ClassName = Row.Get(TEXT("class"));
+			const FString StructName = Row.Get(TEXT("struct"));
+			if (ClassName.IsEmpty() && StructName.IsEmpty()) continue;
+			FQuestNodePlanEntry Scratch;
+			if (UClass* Class = ResolveQuestBundleClass(ClassName))
+			{
+				DiffQuestObjectAgainstRow(Class->GetDefaultObject(), Row, {}, Scratch, Plan, Policies);
+			}
+			else if (const UScriptStruct* Type = ResolveQuestBundleStruct(StructName))
+			{
+				FStructOnScope Defaults(Type);
+				DiffQuestContainerAgainstRow(Type, Defaults.GetStructMemory(), Row, {}, Scratch, Plan, Policies);
+			}
+			else
+			{
+				Plan.Refusals.Add(FString::Printf(TEXT("Unknown child type '%s' in row '%s'."),
+					*(ClassName.IsEmpty() ? StructName : ClassName), *Row.Key));
+			}
+		}
+	}
+}

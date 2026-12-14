@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Nodes/QuestlineNode_Entry.h"
+#include "ISimpleQuestEditorModule.h"
 #include "Quests/QuestlineGraph.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Framework/Notifications/NotificationManager.h"
@@ -526,7 +527,7 @@ void UQuestlineNode_Entry::ImportOutcomePinsFromParent()
 	const UQuestlineGraph* OwnAsset = FQuestlineGraphTraversalPolicy::ResolveContainingAsset(GetGraph());
 
 	// Walk parent assets for outcome pins routing into this Entry.
-	FQuestlineGraphTraversalPolicy TraversalPolicy;
+	const auto& TraversalPolicy = ISimpleQuestEditorModule::Get().GetTraversalPolicy();
 	TSet<FQuestEffectiveSource> ReachingSources;
 	TraversalPolicy.CollectEntryReachingSources(GetGraph(), ReachingSources);
 

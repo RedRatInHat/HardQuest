@@ -186,10 +186,12 @@ public:
      */
     DECLARE_DYNAMIC_DELEGATE_TwoParams(FOnNodeActivationRefused, UQuestNodeBase*, Node, FGameplayTag, InContextualTag);
 
+protected:
     FOnNodeStarted OnNodeStarted;
     FOnNodeCompleted OnNodeCompleted;
     FOnNodeActivationRefused OnNodeActivationRefused;
 
+public:
     virtual UWorld* GetWorld() const override;
     
     /**
@@ -221,6 +223,7 @@ public:
      * Fired by utility nodes (SetBlocked, ClearBlocked, GroupSignalSetter, GroupSignalGetter) instead of OnNodeStarted/OnNodeCompleted.
      * Manager chains NextNodesOnForward without writing any lifecycle facts.
      */
+protected:
     FOnNodeForwardActivated OnNodeForwardActivated;
 
     /**
@@ -231,6 +234,7 @@ public:
     virtual void Activate(FGameplayTag InContextualTag);
     
     /** Resolve a raw, editor-time FName tag created by the graph compiler into the registered runtime FGameplayTag */
+public:
     void ResolveContextualTag(FName TagName);
 
     /**
@@ -263,7 +267,7 @@ protected:
      * satisfied condition flips false again (e.g., UPrereqGateNode under the Path-vs-Fact ontology - Facts are
      * reversible state; Paths are append-only history).
      */
-    virtual bool UseSymmetricPrereqSubscription() const { return false; }
+    virtual bool UseSymmetricPrereqSubscription() const { return true; }
     
     /**
      * Called by utility nodes instead of the normal activation/completion lifecycle. Default implementation fires OnNodeForwardActivated
@@ -403,6 +407,16 @@ protected:
     // generation when its objective starts or ends without replacing the root.
     uint64 ActivationSerial = 0;
     bool IsActivationCurrent() const;
+
+    template<class Range, class Callback>
+    void VisitActivationEffects(const Range& Targets, Callback&& Apply)
+    {
+        for (const auto& Target : Targets)
+        {
+            if (!IsActivationCurrent()) return;
+            Apply(Target);
+        }
+    }
     void ExecuteActivation(FGameplayTag InContextualTag);
     EPrereqTriState EvaluateActivationPrerequisites() const;
 
@@ -621,6 +635,8 @@ public:
     FORCEINLINE const TArray<FName>& GetNextNodesOnAnyOutcome() const { return NextNodesOnAnyOutcome; }
     FORCEINLINE const TSet<FName>& GetNextNodesOnDeactivation() const { return NextNodesOnDeactivation; }
     FORCEINLINE const TSet<FName>& GetNextNodesToDeactivateOnDeactivation() const { return NextNodesToDeactivateOnDeactivation; }
+    // A compiler proof is possible only for nodes that always synchronously forward.
+    virtual bool ForwardsImmediately() const { return false; }
     FORCEINLINE const TSet<FName>& GetNextNodesOnForward() const { return NextNodesOnForward; }
     FORCEINLINE const TSet<FName>& GetNextNodesToDeactivateOnForward() const { return NextNodesToDeactivateOnForward; }
     FORCEINLINE bool DoesCompleteParentGraph() const { return bCompletesParentGraph; }

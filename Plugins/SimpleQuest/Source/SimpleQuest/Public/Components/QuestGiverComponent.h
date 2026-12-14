@@ -72,6 +72,7 @@ enum class EGiveAvailabilityChangeReason : uint8
 	 * containers may be non-empty if pre-existing quests were caught up.
 	 */
 	InitialCatchUp,
+	Restored,
 };
 
 
@@ -378,6 +379,7 @@ private:
 	 * OnQuestStartedEventReceived to attribute the give to this giver.
 	 */
 	TMap<FGameplayTag, FDelegateHandle> PendingGiveBlockedHandles;
+	TMap<FGameplayTag, FGuid> PendingGiveRequests;
 
 	void UnsubscribePendingGiveBlocked(FGameplayTag QuestTag);
 

@@ -9,6 +9,10 @@
 #include "GameplayTagsManager.h"
 #include "SimpleQuestLog.h"
 #include "Events/QuestEntryRecordedEvent.h"
+#include "Events/QuestlineStartRequestEvent.h"
+#include "Events/QuestActivationGroupTriggeredEvent.h"
+#include "Events/QuestTriggerFiredEvent.h"
+#include "Events/QuestRewardGrantedEvent.h"
 #include "Events/QuestResolutionRecordedEvent.h"
 #include "Quests/QuestNodeBase.h"
 #include "Quests/Types/QuestDisplayDataRecord.h"
@@ -68,6 +72,18 @@ namespace
 void UQuestStateSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+	Collection.InitializeDependency<UWorldStateSubsystem>();
+	Collection.InitializeDependency<USignalSubsystem>();
+	Delivery = MakeShared<FSignalDeliveryDomain>();
+	if (auto* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
+	{
+		for (auto* Type : {FQuestEventBase::StaticStruct(), FQuestlineStartRequestEvent::StaticStruct(),
+			FQuestActivationGroupTriggeredEvent::StaticStruct(), FQuestTriggerFiredEvent::StaticStruct(),
+			FQuestRewardGrantedEvent::StaticStruct(), FWorldStateFactAddedEvent::StaticStruct(), FWorldStateFactRemovedEvent::StaticStruct()})
+			Signals->BindLifetime(Type, Delivery.ToSharedRef());
+	}
+	if (auto* State = GetGameInstance()->GetSubsystem<UWorldStateSubsystem>())
+		ProjectionKey = State->ReserveProjection(FQuestTagComposer::StateNamespace);
 	WorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddUObject(this, &UQuestStateSubsystem::HandleWorldCleanup);
 }
 
@@ -159,28 +175,15 @@ bool UQuestStateSubsystem::HasAnyQuestResolvedWith(FGameplayTag OutcomeTag) cons
 
 int32 UQuestStateSubsystem::GetResolutionCount(FGameplayTag QuestTag) const
 {
-	int32 Total = 0;
-	for (const FGameplayTag& Tag : ResolveCanonicalTags(QuestTag))
-	{
-		if (const FQuestResolutionRecord* Record = QuestResolutions.Find(Tag))
-		{
-			Total += Record->GetCount();
-		}
-	}
-	return Total;
+    // ForEachPerspective already materializes events in arrival order, including direct use of the asset.
+    const auto* Record = QuestResolutions.Find(QuestTag);
+    return Record ? Record->GetCount() : 0;
 }
 
 TArray<FQuestResolutionEntry> UQuestStateSubsystem::GetResolutionHistory(FGameplayTag QuestTag) const
 {
-	TArray<FQuestResolutionEntry> Result;
-	for (const FGameplayTag& Tag : ResolveCanonicalTags(QuestTag))
-	{
-		if (const FQuestResolutionRecord* Record = QuestResolutions.Find(Tag))
-		{
-			Result.Append(Record->History);
-		}
-	}
-	return Result;
+    const auto* Record = QuestResolutions.Find(QuestTag);
+    return Record ? Record->History : TArray<FQuestResolutionEntry>();
 }
 
 void UQuestStateSubsystem::RecordActivationRefusal(FGameplayTag QuestTag, EQuestActivationBlocker Reason, double RefusalTime)
@@ -263,28 +266,15 @@ bool UQuestStateSubsystem::HasEnteredFrom(FGameplayTag QuestTag, FName EntrySour
 
 int32 UQuestStateSubsystem::GetEntryCount(FGameplayTag QuestTag) const
 {
-	int32 Total = 0;
-	for (const FGameplayTag& Tag : ResolveCanonicalTags(QuestTag))
-	{
-		if (const FQuestEntryRecord* Record = QuestEntries.Find(Tag))
-		{
-			Total += Record->GetCount();
-		}
-	}
-	return Total;
+    // ForEachPerspective already materializes events in arrival order, including direct use of the asset.
+    const auto* Record = QuestEntries.Find(QuestTag);
+    return Record ? Record->GetCount() : 0;
 }
 
 TArray<FQuestEntryArrival> UQuestStateSubsystem::GetEntryHistory(FGameplayTag QuestTag) const
 {
-	TArray<FQuestEntryArrival> Result;
-	for (const FGameplayTag& Tag : ResolveCanonicalTags(QuestTag))
-	{
-		if (const FQuestEntryRecord* Record = QuestEntries.Find(Tag))
-		{
-			Result.Append(Record->History);
-		}
-	}
-	return Result;
+    const auto* Record = QuestEntries.Find(QuestTag);
+    return Record ? Record->History : TArray<FQuestEntryArrival>();
 }
 
 FQuestEntryArrival UQuestStateSubsystem::GetLatestEntry(FGameplayTag QuestTag) const
@@ -397,11 +387,19 @@ TArray<FQuestActivationBlocker> UQuestStateSubsystem::QueryQuestActivationBlocke
 
 FQuestPrereqStatus UQuestStateSubsystem::GetQuestPrereqStatus(FGameplayTag QuestTag) const
 {
-	if (const FQuestPrereqStatus* Cached = CachedPrereqStatus.Find(QuestTag))
+	const FQuestPrereqStatus* First = nullptr;
+	for (const auto Address : ResolveCanonicalTags(QuestTag))
 	{
-		return *Cached;
+		if (const auto* Prepared = CachedPrereqStatus.Find(Address))
+		{
+			if (Prepared->bSatisfied) return *Prepared;
+			if (!First) First = Prepared;
+		}
 	}
-	return FQuestPrereqStatus();
+	if (First) return *First;
+	FQuestPrereqStatus Unknown;
+	Unknown.bSatisfied = false;
+	return Unknown;
 }
 
 bool UQuestStateSubsystem::TryClaimCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, const FOriginatingEventID& Event)
@@ -410,14 +408,6 @@ bool UQuestStateSubsystem::TryClaimCompletion(FGameplayTag QuestTag, FGameplayTa
 	bool bAlreadyPublished = false;
 	PublishedGraphCompletions.Add({QuestTag, Outcome, Scope, Event.CompletionGuid}, &bAlreadyPublished);
 	return !bAlreadyPublished;
-}
-
-bool UQuestStateSubsystem::TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope,
-	double ResolutionTime, EQuestResolutionSource Source, const FOriginatingEventID& Event)
-{
-	if (!TryClaimCompletion(QuestTag, Outcome, Scope, Event)) return false;
-	RecordResolution(QuestTag, Outcome, Outcome.GetTagName(), ResolutionTime, Source, Event, Scope);
-	return true;
 }
 
 void UQuestStateSubsystem::RecordResolution(FGameplayTag QuestTag, FGameplayTag OutcomeTag, FName PathIdentity, double ResolutionTime,
@@ -515,7 +505,7 @@ void UQuestStateSubsystem::RecordEntry(
 	EQuestActivationProvenance Provenance,
 	const FQuestObjectiveActivationParams& ActivationParamsSnapshot,
 	FName PathIdentity,
-	const FOriginatingEventID& OriginatingEventID)
+	const FOriginatingEventID& OriginatingEventID, AActor* Giver)
 {
 	if (!QuestTag.IsValid()) return;
 
@@ -535,6 +525,7 @@ void UQuestStateSubsystem::RecordEntry(
 		Entry.EntrySequence = Sequence;
 		Entry.Provenance = Provenance;
 		Entry.ActivationParamsSnapshot = ActivationParamsSnapshot;
+		Entry.GiverRef = Giver;
 		Entry.InstigatorRef = ActivationParamsSnapshot.Instigator.Get();   // save-stable soft form of the live giver/instigator
 		Entry.PathIdentity = PathIdentity;
 
@@ -544,7 +535,7 @@ void UQuestStateSubsystem::RecordEntry(
 		}
 	});
 
-	const AActor* GiverActor = ActivationParamsSnapshot.Instigator.Get();
+	const AActor* GiverActor = Giver;
 	UE_LOG(LogSimpleQuestState, Log,
 	// t is printed to microseconds rather than hundredths because EntryTime is an ORDERING KEY, not just a
 	// readout: two entries in the same tick carry the bitwise-identical GetQuestTime stamp, and at two decimals
@@ -701,7 +692,7 @@ AActor* UQuestStateSubsystem::GetLastGiverActor(FGameplayTag QuestTag) const
 		{
 			if (Latest->Provenance == EQuestActivationProvenance::GiverGate)
 			{
-				return Latest->InstigatorRef.Get();
+				return Latest->GiverRef.IsNull() ? Latest->InstigatorRef.Get() : Latest->GiverRef.Get();
 			}
 			UE_LOG(LogSimpleQuestState, VeryVerbose, TEXT("GetLastGiverActor: '%s' - last start was %s, not a give; no giver"),
 				*QuestTag.ToString(), *UEnum::GetValueAsString(Latest->Provenance));
@@ -791,10 +782,7 @@ void UQuestStateSubsystem::UpdateQuestPrereqStatus(FGameplayTag QuestTag, const 
 {
 	if (!QuestTag.IsValid()) return;
 
-	ForEachPerspective(QuestTag, [&](FGameplayTag Perspective)
-	{
-		CachedPrereqStatus.Add(Perspective, Status);
-	});
+	CachedPrereqStatus.Add(QuestTag, Status);
 	UE_LOG(LogSimpleQuestState, Verbose, TEXT("UQuestStateSubsystem::UpdateQuestPrereqStatus : '%s' bSatisfied=%d (leaves=%d)"),
 		*QuestTag.ToString(),
 		Status.bSatisfied ? 1 : 0,
@@ -806,10 +794,7 @@ void UQuestStateSubsystem::ClearQuestPrereqStatus(FGameplayTag QuestTag)
 {
 	if (!QuestTag.IsValid()) return;
 
-	ForEachPerspective(QuestTag, [&](FGameplayTag Perspective)
-	{
-		CachedPrereqStatus.Remove(Perspective);
-	});
+	CachedPrereqStatus.Remove(QuestTag);
 
 	OnAnyRegistryChanged.Broadcast();
 }
@@ -970,6 +955,18 @@ UQuestDisplayData* UQuestStateSubsystem::GetDisplayData(FGameplayTag Tag) const
 
 FSimpleQuestSaveSnapshot UQuestStateSubsystem::CaptureSnapshot() const
 {
+	if (auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
+	{
+		FSimpleQuestSaveSnapshot Snapshot;
+		Snapshot.Version = FSimpleQuestSaveSnapshot::InvalidVersion;
+		Manager->TryCaptureState(Snapshot, false);
+		return Snapshot;
+	}
+	return ReadRegistry();
+}
+
+FSimpleQuestSaveSnapshot UQuestStateSubsystem::ReadRegistry() const
+{
 	FSimpleQuestSaveSnapshot Snapshot;
 	Snapshot.Version = FSimpleQuestSaveSnapshot::CurrentVersion;
 
@@ -994,38 +991,26 @@ FSimpleQuestSaveSnapshot UQuestStateSubsystem::CaptureSnapshot() const
 
 bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapshot)
 {
-	if (Snapshot.Version == FSimpleQuestSaveSnapshot::InvalidVersion || bApplyingSnapshot || bCapturingSnapshot) return false;
+	if (auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
+		return Manager->ApplySession(Snapshot, false);
+	// Detached indices (editor tooling) have no game instance services to restore.
+	return ReplaceRegistry(Snapshot);
+}
+
+bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot)
+{
+	if (!FSimpleQuestSaveSnapshot::SupportsVersion(Snapshot.Version) || bApplyingSnapshot || bCapturingSnapshot) return false;
 	const TGuardValue<bool> Applying(bApplyingSnapshot, true);
 
-	if (Snapshot.Version != FSimpleQuestSaveSnapshot::CurrentVersion)
-	{
-		// Session A is single-version; future versions migrate here. Best-effort restore for now.
-		UE_LOG(LogSimpleQuestState, Warning, TEXT("ApplySnapshot: snapshot version %d != current %d - restoring best-effort"),
-			Snapshot.Version,
-			FSimpleQuestSaveSnapshot::CurrentVersion);
-	}
-	
-	// Applying a snapshot REPLACES the session rather than merging into it. The manager ends every live run here, while the
-	// facts those runs were built from are still in place, so nothing armed against the old state outlives it.
+	// Unsupported layouts must be rejected before replacing the current world.
+	if (Delivery && Delivery->bCleanupOnly) return false;
 	++SessionGeneration;
+	if (Delivery) Delivery->Generation = SessionGeneration;
 	OnSnapshotApplying.Broadcast();
 
-	if (UGameInstance* GI = GetGameInstance())
-	{
-		if (UWorldStateSubsystem* WorldState = GI->GetSubsystem<UWorldStateSubsystem>())
-		{
-			// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
-			TMap<FGameplayTag, int32> Facts;
-			Facts.Reserve(Snapshot.WorldFacts.Num());
-			for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
-			{
-				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
-				RestoredCount = FMath::Max(RestoredCount, Count);
-			}
-			WorldState->RestoreFacts(Facts);   // Layer 1 - fires OnAnyFactChanged
-		}
-	}
-
+	QuestRefusals.Reset();
+	PathFactWriteEventIDs.Reset();
+	CachedPrereqStatus.Reset();
 	QuestResolutions = Snapshot.Resolutions;   // Layer 2 - direct overwrite of the histories
 	QuestEntries = Snapshot.Entries;
 	GateForwardHistory = Snapshot.GateForwardHistory;
@@ -1049,6 +1034,22 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 	
 	// The facts arrived in one bulk swap, which publishes no per-fact events. Anything keeping a standing claim about them
 	// re-checks now (the manager forwards this to its prerequisite rules).
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (UWorldStateSubsystem* WorldState = GI->GetSubsystem<UWorldStateSubsystem>())
+		{
+			// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
+			TMap<FGameplayTag, int32> Facts;
+			Facts.Reserve(Snapshot.WorldFacts.Num());
+			for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
+			{
+				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
+				RestoredCount = FMath::Max(RestoredCount, Count);
+			}
+			WorldState->RestoreProjection(ProjectionKey, Facts);   // Layer 1 - fires OnAnyFactChanged
+		}
+	}
+
 	OnSnapshotApplied.Broadcast();
 
 	OnAnyRegistryChanged.Broadcast();           // the "registry mutated, refresh" signal
@@ -1175,16 +1176,27 @@ TArray<FQuestRoleSourceInfo> UQuestStateSubsystem::GetActiveObserversForTag(FGam
 	return QueryRoleSources(QueryTag, ObserverSourcesByTag);
 }
 
+TArray<FGameplayTag> UQuestStateSubsystem::GetActiveObjectivePlacements(FGameplayTag QueryTag) const
+{
+	TArray<FGameplayTag> Result;
+	const auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+	if (!Manager) return Result;
+	UQuestObjective* Current = nullptr;
+	for (const auto Tag : ResolveCanonicalTags(QueryTag))
+		if (Manager->QueryObjectiveAt(Tag, Current) && Current) Result.AddUnique(Tag);
+	Result.Sort([](FGameplayTag A, FGameplayTag B) { return A.GetTagName().LexicalLess(B.GetTagName()); });
+	return Result;
+}
+
 UQuestObjective* UQuestStateSubsystem::GetActiveObjectiveForTag(FGameplayTag QueryTag) const
 {
-	for (const FGameplayTag& Key : BuildTagSynonymSet(QueryTag))
-	{
-		if (const TWeakObjectPtr<UQuestObjective>* Found = ActiveObjectivesByTag.Find(Key))
-		{
-			if (UQuestObjective* Live = Found->Get()) return Live;
-		}
-	}
-	return nullptr;
+	const auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+	if (!Manager || !QueryTag.IsValid()) return nullptr;
+	UQuestObjective* Current = nullptr;
+	if (Manager->QueryObjectiveAt(QueryTag, Current)) return Current;
+	const auto* Linked = ContextualTagsByAssetScopedTag.Find(QueryTag);
+	if (Linked && Linked->Num() == 1) Manager->QueryObjectiveAt((*Linked)[0], Current);
+	return Current;
 }
 
 // ── Source registry - write ────────────────────────────────────────────────────────────────────────────────
@@ -1235,26 +1247,6 @@ void UQuestStateSubsystem::UnregisterAllRoleSources(UActorComponent* Component)
 	StripFrom(TriggerSourcesByTag);
 	StripFrom(GiverSourcesByTag);
 	StripFrom(ObserverSourcesByTag);
-}
-
-void UQuestStateSubsystem::RegisterActiveObjective(UQuestObjective* Objective, const TArray<FGameplayTag>& TagSet)
-{
-	if (!Objective) return;
-	for (const FGameplayTag& Tag : TagSet)
-	{
-		if (!Tag.IsValid()) continue;
-		ActiveObjectivesByTag.Add(Tag, Objective);
-	}
-}
-
-void UQuestStateSubsystem::UnregisterActiveObjective(UQuestObjective* Objective)
-{
-	if (!Objective) return;
-	for (auto It = ActiveObjectivesByTag.CreateIterator(); It; ++It)
-	{
-		const TWeakObjectPtr<UQuestObjective>& Weak = It.Value();
-		if (!Weak.IsValid() || Weak.Get() == Objective) It.RemoveCurrent();
-	}
 }
 
 // ── Source registry - shared helpers ──────────────────────────────────────────────────────────────────────

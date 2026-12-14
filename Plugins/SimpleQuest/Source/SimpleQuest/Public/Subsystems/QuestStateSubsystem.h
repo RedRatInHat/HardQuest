@@ -345,7 +345,7 @@ public:
 	 * Pointer-returning APIs (GetQuestResolution, GetQuestEntry) and "latest" / "single instance" APIs
 	 * (GetLatestResolution, GetLastGiverActor, etc.) intentionally stay direct-only - cross-asset semantics for
 	 * "the single record" are ambiguous with multiple placements. Callers wanting cross-asset visibility use the
-	 * predicate / aggregate APIs (HasResolvedWith, GetResolutionHistory, etc.).
+	 * predicate APIs. Histories are already materialized per perspective and must be read directly.
 	 */
 	TArray<FGameplayTag> ResolveCanonicalTags(FGameplayTag InputTag) const;
 	
@@ -392,11 +392,13 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Quest|Source")
 	TArray<FQuestRoleSourceInfo> GetActiveObserversForTag(FGameplayTag QueryTag) const;
 
-	/** Returns the currently-live UQuestObjective for the Step at QueryTag (alias-walked), or nullptr when no Step
-	 *  is currently active under that tag or no Objective is bound. Steps self-register their LiveObjective on
-	 *  activation and unregister on deactivation/completion. */
+	/** Exact placement first. Alias-only requests must identify one placement. */
 	UFUNCTION(BlueprintCallable, Category = "Quest|Source")
 	UQuestObjective* GetActiveObjectiveForTag(FGameplayTag QueryTag) const;
+
+	/** Explicit group query. Does not grant authority to mutate the matching placements. */
+	UFUNCTION(BlueprintPure, Category = "Quest|Source")
+	TArray<FGameplayTag> GetActiveObjectivePlacements(FGameplayTag QueryTag) const;
 
 	// ── Source registry writes (framework infrastructure) ─────────────────────────────────────────────────
 	//
@@ -429,15 +431,6 @@ public:
 	 * (weak-pointer queries already skip dead entries; this trims them up front).
 	 */
 	void UnregisterAllRoleSources(UActorComponent* Component);
-
-	/**
-	 * Registers Objective under each tag in TagSet (canonical + aliases). The latest registration for any given tag
-	 * wins - a Step re-activating under the same tag replaces the prior entry.
-	 */
-	void RegisterActiveObjective(UQuestObjective* Objective, const TArray<FGameplayTag>& TagSet);
-
-	/** Removes every entry pointing at Objective. Called from UQuestStep when LiveObjective transitions to null. */
-	void UnregisterActiveObjective(UQuestObjective* Objective);
 
 	// ── Display data queries ─────────────────────────────────────────────────────────────────────────────
 
@@ -519,7 +512,8 @@ public:
 
 private:
 	friend class UQuestManagerSubsystem;
-	friend class USimpleQuestBlueprintLibrary;
+	FSimpleQuestSaveSnapshot ReadRegistry() const;
+	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot);
 	/** Test-only: lets a fixture populate KnownQuests without standing up a manager and a compiled graph. */
 	friend class FQuestObserverDedupeTestAccess;
 	
@@ -531,6 +525,9 @@ private:
 	FSimpleMulticastDelegate OnSnapshotApplied;
 	bool bApplyingSnapshot = false;
 	uint64 SessionGeneration = 0;
+	FGuid ProjectionKey;
+	friend class UQuestObjective;
+	TSharedPtr<struct FSignalDeliveryDomain> Delivery;
 	bool bCapturingSnapshot = false;
 	
 	/**
@@ -620,8 +617,7 @@ private:
 		const FOriginatingEventID& OriginatingEventID = {}, FName PublicationScope = NAME_None, bool bWrapperCompletion = false);
 
 	bool TryClaimCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, const FOriginatingEventID& Event);
-	bool TryRecordGraphCompletion(FGameplayTag QuestTag, FGameplayTag Outcome, FName Scope, double ResolutionTime,
-		EQuestResolutionSource Source, const FOriginatingEventID& Event);
+
 
 	/** Records the originating event identity for a path-mirror fact as it is written. Paired with ClearPathFactWriteEventID. */
 	void StampPathFactWriteEventID(FGameplayTag PathFactTag, const FOriginatingEventID& EventID);
@@ -639,7 +635,7 @@ private:
 	    EQuestActivationProvenance Provenance,
 	    const FQuestObjectiveActivationParams& ActivationParamsSnapshot,
 	    FName PathIdentity,
-	    const FOriginatingEventID& OriginatingEventID = {});
+	    const FOriginatingEventID& OriginatingEventID = {}, AActor* Giver = nullptr);
 
 	void RecordActivationRefusal(FGameplayTag QuestTag, EQuestActivationBlocker Reason, double RefusalTime);
 
@@ -783,13 +779,6 @@ private:
 	TMap<FGameplayTag, TArray<TWeakObjectPtr<UActorComponent>>> TriggerSourcesByTag;
 	TMap<FGameplayTag, TArray<TWeakObjectPtr<UActorComponent>>> GiverSourcesByTag;
 	TMap<FGameplayTag, TArray<TWeakObjectPtr<UActorComponent>>> ObserverSourcesByTag;
-
-	/**
-	 * Live-objective registry - one entry per (canonical or alias) tag pointing at the Step's bound LiveObjective.
-	 * Steps self-register from ActivateInternal and unregister from DeactivateInternal / OnObjectiveComplete /
-	 * ResetTransientState.
-	 */
-	TMap<FGameplayTag, TWeakObjectPtr<UQuestObjective>> ActiveObjectivesByTag;
 
 	/**
 	 * Shared body for the three Get*ForTag query methods. Alias-walks QueryTag, looks up against the per-role map,

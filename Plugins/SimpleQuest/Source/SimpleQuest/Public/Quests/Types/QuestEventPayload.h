@@ -8,6 +8,7 @@
 #include "Quests/Types/QuestObjectiveTriggerContext.h"
 #include "Quests/Types/QuestNodeInfo.h"
 #include "Quests/Types/QuestEventDelivery.h"
+#include "Quests/Types/QuestRunToken.h"
 #include "QuestEventPayload.generated.h"
 
 /**
@@ -25,6 +26,10 @@ struct SIMPLEQUEST_API FQuestEventPayload : public FQuestContextBase
 	/** Compile-time display metadata for the originating node. Always populated from the node instance. */
 	UPROPERTY(BlueprintReadOnly)
 	FQuestNodeInfo NodeInfo;
+
+	/** One live Step start, one specific cancellation. Never serialized, reminted or redirected. */
+	UPROPERTY(Transient, BlueprintReadOnly)
+	FQuestCommandTicket Cancellation;
 
 	/**
 	 * The trigger that caused this event, when applicable. For completion events, populated with the trigger

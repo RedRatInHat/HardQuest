@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "SimpleQuestEditor.h"
+#include "Utilities/QuestCompilation.h"
 #include "Misc/AutomationTest.h"
 #include "Utilities/QuestPublicationFiles.h"
 #include "Misc/ITransaction.h"
@@ -787,6 +788,49 @@ void FSimpleQuestEditor::ShutdownModule()
 	QuestlineGraphAssetTypeActions.Reset();
 }
 
+void FSimpleQuestEditor::RegisterTraversalPolicyFactory(FQuestTraversalFactory Factory)
+{
+	Traversal.Reset();
+	TraversalFactory = MoveTemp(Factory);
+}
+
+void FSimpleQuestEditor::UnregisterTraversalPolicyFactory()
+{
+	Traversal.Reset();
+	TraversalFactory.Unbind();
+}
+
+const FQuestlineGraphTraversalPolicy& FSimpleQuestEditor::GetTraversalPolicy() const
+{
+	if (!Traversal && TraversalFactory.IsBound()) Traversal = TraversalFactory.Execute();
+	if (!Traversal) Traversal = MakeUnique<FQuestlineGraphTraversalPolicy>();
+	return *Traversal;
+}
+
+FQuestCompilation::FQuestCompilation(UQuestlineGraph& InGraph, EQuestCompilationMode InMode)
+	: Compiler(ISimpleQuestEditorModule::Get().CreateCompiler()), Graph(InGraph), Mode(InMode)
+{
+	// Newly imported identities must be installed before the second pass resolves their tag references.
+	if (Mode == EQuestCompilationMode::Create && !Compiler->Compile(&Graph)) return;
+	bPublished = Compiler->Compile(&Graph);
+	if (!bPublished) return;
+
+	auto& Module = ISimpleQuestEditorModule::Get();
+	Module.RecordCompiledTagRenames(Graph, Compiler->GetDetectedRenames());
+	if (Mode == EQuestCompilationMode::Edit) Module.AccumulateCompiledDisplay(&Graph);
+}
+
+void FQuestCompilation::Finish(TOptional<bool> Saved)
+{
+	if (!ensure(!bFinished)) return;
+	bFinished = true;
+	const FString Package = Graph.GetOutermost()->GetName();
+	UE_LOG(LogSimpleQuestCompiler, Display, TEXT("Questline result: package=%s created=%d compiled=%d published=%d saved=%s"),
+		*Package, Mode == EQuestCompilationMode::Create, bPublished, bPublished,
+		!Saved.IsSet() ? TEXT("not-requested") : Saved.GetValue() ? TEXT("yes") : TEXT("no"));
+	ISimpleQuestEditorModule::Get().OnQuestlineCompiled().Broadcast(Package, bPublished && Saved.Get(true));
+}
+
 void FSimpleQuestEditor::RegisterCompilerFactory(FQuestlineCompilerFactoryDelegate InFactory)
 {
 	CompilerFactory = MoveTemp(InFactory);
@@ -1387,14 +1431,14 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 
 			UPackage* Package = Graph->GetOutermost();
 			const FString PackageName = Package->GetName();
-			TUniquePtr<FQuestlineGraphCompiler> Compiler = CreateCompiler();
-			const bool bSuccess = Compiler->Compile(Graph);
+			FQuestCompilation Compilation(*Graph, EQuestCompilationMode::Save);
+			const auto& Compiler = Compilation.Compiler;
+			const bool bSuccess = Compilation.bPublished;
 
 			if (bSuccess)
 			{
 				++SuccessCount;
 
-				RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames());
 				Package->MarkPackageDirty();
 
 				// SAVE_NoError is load-bearing, not defensive dressing. Without it SavePackage calls appError on any
@@ -1409,7 +1453,7 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 				if (bSaved)
 				{
 					FAssetRegistryModule::AssetsSaved({FAssetData(Graph)});
-					QuestlineCompiledDelegate.Broadcast(Package->GetName(), true);
+					Compilation.Finish(true);
 				}
 				else
 				{
@@ -1422,13 +1466,13 @@ void FSimpleQuestEditor::CompileAllQuestlineGraphs()
 						NSLOCTEXT("SimpleQuestEditor", "CompileAll_SaveFailed",
 							"'{0}' compiled but could not be saved. It may be read-only, checked in to source control, or open in another program."),
 						FText::FromName(AssetData.AssetName)));
-					QuestlineCompiledDelegate.Broadcast(Package->GetName(), false);
+					Compilation.Finish(false);
 				}
 			}
 			else
 			{
 				++FailCount;
-				QuestlineCompiledDelegate.Broadcast(Graph->GetOutermost()->GetName(), false);
+				Compilation.Finish();
 			}
 
 			if (Compiler->GetMessages().Num() > 0)
@@ -1585,13 +1629,9 @@ bool FSimpleQuestEditor::CompileQuestlineAndNeighborhood(UQuestlineGraph* Primar
 	auto CompileOne = [&](UQuestlineGraph* Graph)
 	{
 		if (!Graph) { return; }
-		TUniquePtr<FQuestlineGraphCompiler> Compiler = CreateCompiler();
-		if (Compiler->Compile(Graph))
-		{
-			RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames());
-			AccumulateCompiledDisplay(Graph);
-		}
-		else { bAllSucceeded = false; }
+		FQuestCompilation Compilation(*Graph, EQuestCompilationMode::Edit);
+		if (!Compilation.bPublished) bAllSucceeded = false;
+		Compilation.Finish();
 		++OutCompiledCount;
 	};
 

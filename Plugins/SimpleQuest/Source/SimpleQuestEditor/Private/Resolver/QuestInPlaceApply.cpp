@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "Resolver/QuestInPlaceApply.h"
+#include "Resolver/QuestGraphStaging.h"
+#include "Graph/QuestTopology.h"
 
 #include "CoreGlobals.h"
 #include "EdGraph/EdGraph.h"
@@ -517,7 +519,8 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 		if (!Object)
 		{
 			OutResult.Skipped.Add(FString::Printf(TEXT("entry '%s' no longer resolves to an object"), *Entry.Key));
-			continue;
+			OutResult.bRefused = true;
+			return;
 		}
 
 		// CHILD TOPOLOGY BEFORE VALUES. ApplyQuestChangesToObject writes into objects that already exist; a change whose
@@ -549,11 +552,23 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 		// passing it here asks ApplyQuestChangesToObject to resolve a path naming a child the rebuild just created or
 		// destroyed - which it correctly cannot, and reports as "names no property reachable". The change is not
 		// unreachable; it was never a property write in the first place.
-		TArray<FQuestPropertyChange> ValueChanges = Entry.Changes.FilterByPredicate([](const FQuestPropertyChange& C)
+		// A protected field is a reported difference, never a promised write.
+		TArray<FQuestPropertyChange> ValueChanges = Entry.Changes.FilterByPredicate([&](const FQuestPropertyChange& C)
 		{
-			return C.Kind == EQuestPropertyChangeKind::Edit;
+			if (C.Kind != EQuestPropertyChangeKind::Edit) return false;
+			if (const auto* Reason = FQuestPropertyChange::WriteRestriction(Entry.bIsQuestlineSelf, C.Property))
+			{
+				OutResult.Skipped.AddUnique(Reason);
+				return false;
+			}
+			return true;
 		});
 		const int32 Written = ApplyQuestChangesToObject(Object, Entry.Key, ValueChanges, OutResult.Skipped, CompiledSource);
+		if (Written != ValueChanges.Num())
+		{
+			OutResult.bRefused = true;
+			return;
+		}
 		OutResult.PropertiesWritten += Written;
 		if (Written || bChildTopologyChanged)
 			if (auto* Node = Cast<UEdGraphNode>(Object)) ChangedNodes.Add(Entry.Key, Node);
@@ -620,13 +635,12 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			}
 			if (SourcePin->LinkedTo.Contains(DestPin)) continue;
 
-			const UEdGraphSchema* Schema = (*FromNode)->GetSchema();
-			const FPinConnectionResponse Response = Schema->CanCreateConnection(SourcePin, DestPin);
-			if (Response.Response != CONNECT_RESPONSE_MAKE || !Schema->TryCreateConnection(SourcePin, DestPin))
+			FString Reason;
+			if (!QuestTopology::Connect(SourcePin, DestPin, Reason))
 			{
 				OutResult.bRefused = true;
 				OutResult.Skipped.Add(FString::Printf(TEXT("Cannot connect %s %s %s: %s"),
-					*Edge.From, *Edge.Type, *Edge.To, *Response.Message.ToString()));
+					*Edge.From, *Edge.Type, *Edge.To, *Reason));
 				return;
 			}
 			++OutResult.EdgesChanged;
@@ -656,23 +670,13 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 
 	if (bChangesGraph && Target.QuestlineEdGraph && Plan.Refusals.IsEmpty() && Plan.AmbiguousKeys.IsEmpty())
 	{
-		// Stage the edit on a transient graph using the same duplication pattern as FEdGraphUtilities::CloneGraph.
-		// A copied node normally receives a new QuestGuid. The staging graph must keep the source's keys for the plan.
-		const TStrongObjectPtr<UQuestlineGraph> Preview(NewObject<UQuestlineGraph>(GetTransientPackage(), NAME_None, RF_Transient));
-		FObjectDuplicationParameters Params(Target.QuestlineEdGraph, Preview.Get());
-		Params.ApplyFlags |= RF_Transient;
-		Params.FlagMask &= ~(RF_Transactional | RF_Public | RF_Standalone);
-		TMap<UObject*, UObject*> Copies;
-		Params.CreatedObjects = &Copies;
-		Preview->QuestlineEdGraph = CastChecked<UEdGraph>(StaticDuplicateObjectEx(Params));
-		for (const auto& [Original, Copy] : Copies)
+		const TStrongObjectPtr<UQuestlineGraph> Preview(QuestGraphStaging::Copy(Target));
+		if (!Preview.IsValid() || !Preview->QuestlineEdGraph)
 		{
-			if (const auto* OriginalNode = Cast<UQuestlineNodeBase>(Original))
-			{
-				CastChecked<UQuestlineNodeBase>(Copy)->QuestGuid = OriginalNode->QuestGuid;
-			}
+			OutResult.bRefused = true;
+			OutResult.Skipped.Add(TEXT("Cannot stage this graph for validation."));
+			return;
 		}
-
 		FQuestApplyResult Simulated;
 		{
 			TGuardValue<ITransaction*> SuppressTransactions(GUndo, nullptr);
@@ -722,10 +726,24 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 		}
 		for (const FQuestNodePlanEntry& Entry : Remaining.Entries)
 		{
-			if (Entry.Changes.ContainsByPredicate([](const FQuestPropertyChange& Change)
-				{ return Change.Property == GET_MEMBER_NAME_STRING_CHECKED(UQuestlineNode_ContentBase, NodeLabel); }))
+			// Playing the plan twice must be a no-op for every promised edit. A partial
+			// import can legitimately leave unrelated fields of the preview at defaults.
+			const auto* Requested = Plan.Entries.FindByPredicate([&Entry](const auto& Item)
 			{
-				OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would reject the label for '%s'."), *Entry.Label));
+				return Item.Key == Entry.Key;
+			});
+			if (Requested)
+			{
+				for (const auto& RemainingChange : Entry.Changes)
+				{
+					if (FQuestPropertyChange::WriteRestriction(Requested->bIsQuestlineSelf, RemainingChange.Property)) continue;
+					if (Requested->Action == EQuestNodePlanAction::Create ||
+						Requested->Changes.ContainsByPredicate([&](const auto& Edit) { return Edit.Property == RemainingChange.Property; }))
+					{
+						OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would not apply '%s' on '%s'."),
+							*RemainingChange.Property, *Entry.Key));
+					}
+				}
 			}
 			if (Entry.Action != EQuestNodePlanAction::Create && !Entry.bMoved) continue;
 			OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would not contain '%s' in '%s'."), *Entry.Key, *Entry.GraphCell));

@@ -227,7 +227,7 @@ private:
 	 * what runs is what you reviewed, so it re-runs the RECORD's source rather than the current selection, and the two
 	 * can legitimately differ once a designer edits a field after building a plan.
 	 */
-	void ApplyRowPlan(const FQuestPlanEndpoint& Source);
+	void ApplyRowPlan(FQuestPlanEndpoint Source, FQuestInPlacePlan Reviewed);
 	
 	/**
 	 * Per-user, per-project memory of this questline's source, so a session resumes where the last one ended. Restored

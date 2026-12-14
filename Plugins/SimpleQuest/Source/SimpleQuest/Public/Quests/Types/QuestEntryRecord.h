@@ -75,6 +75,9 @@ struct SIMPLEQUEST_API FQuestEntryArrival
 	UPROPERTY(BlueprintReadOnly, SaveGame)
 	TSoftObjectPtr<AActor> InstigatorRef;
 
+	/** Separate from the player instigating the action. v1/v2 had only InstigatorRef. */
+	UPROPERTY(SaveGame) TSoftObjectPtr<AActor> GiverRef;
+
 	/**
 	 * Per-source routing identity: the IncomingSourceTag arg threaded through ActivateNodeByTag for duplicate-path disambiguation
 	 * on Quest entry filtering. NAME_None for entry-tag fires and any start that didn't carry per-source routing.

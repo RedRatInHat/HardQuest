@@ -29,6 +29,11 @@ struct SIMPLEQUEST_API FQuestAdvancementHold
 	/** True when this handle refers to a hold that was actually issued. Does not mean the hold is still active. */
 	bool IsValid() const { return Id != 0; }
 
-	bool operator==(const FQuestAdvancementHold& Other) const { return Id == Other.Id; }
+	bool operator==(const FQuestAdvancementHold& Other) const { return Id == Other.Id && Authority == Other.Authority; }
+
+private:
+	friend class UQuestManagerSubsystem;
+	UPROPERTY(Transient) FGuid Authority;
+
 };
 

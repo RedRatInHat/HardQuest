@@ -11,6 +11,17 @@ class UQuestlineGraph;
 class UQuestManagerSubsystem;
 class UQuestNodeBase;
 
+/** A reply identifies one admitted action. It contains no mutable quest data. */
+USTRUCT(BlueprintType)
+struct SIMPLEQUEST_API FQuestCommandTicket
+{
+    GENERATED_BODY()
+    bool IsValid() const { return Id.IsValid(); }
+private:
+    friend class UQuestManagerSubsystem;
+    UPROPERTY(Transient) FGuid Id;
+};
+
 /** The entire synchronous operation, including listeners and nested actions, blocks a partial snapshot. */
 class SIMPLEQUEST_API FQuestStateChange
 {
@@ -29,6 +40,8 @@ struct FQuestRunToken
 {
     GENERATED_BODY()
 
+    bool HasIssuer() const { return !Issuer.IsExplicitlyNull(); }
+
 private:
     friend class UQuestManagerSubsystem;
 
@@ -42,7 +55,7 @@ private:
     uint64 Session = 0;
 
     UPROPERTY(Transient)
-    bool bCaptured = false;
+    TWeakObjectPtr<UQuestManagerSubsystem> Issuer;
 
     // A giver offer or objective may be replaced without restarting the root.
     UPROPERTY(Transient)

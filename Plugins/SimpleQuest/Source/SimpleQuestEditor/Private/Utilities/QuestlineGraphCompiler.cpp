@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Utilities/QuestlineGraphCompiler.h"
+#include "Graph/QuestTopology.h"
 
 #include "GameplayTagsManager.h"
 #include "ISimpleQuestEditorModule.h"
@@ -517,7 +518,6 @@ uint32 FQuestlineGraphCompiler::ComputeSourceHash(UQuestlineGraph* Root)
 }
 
 FQuestlineGraphCompiler::FQuestlineGraphCompiler()
-    : TraversalPolicy(MakeUnique<FQuestlineGraphTraversalPolicy>())
 {
 }
 
@@ -595,6 +595,16 @@ FSoftObjectPath FQuestlineGraphCompiler::FindLegacyPlacementSource(const UQuestl
 	return Visit(Parent.QuestlineEdGraph, FGuid());
 }
 
+bool FQuestlineGraphCompiler::CompileForVerification(UQuestlineGraph& Copy, const UQuestlineGraph& Author)
+{
+	if (!Copy.GetOutermost()->HasAnyFlags(RF_Transient) || &Copy == &Author ||
+		Copy.GetEffectiveID() != Author.GetEffectiveID()) return false;
+	TGuardValue<ITransaction*> SuppressTransactions(GUndo, nullptr);
+	TGuardValue<const UQuestlineGraph*> ScopedCopy(VerificationCopy, &Copy);
+	TGuardValue<const UQuestlineGraph*> ScopedAuthor(VerificationAuthor, &Author);
+	return Compile(&Copy);
+}
+
 bool FQuestlineGraphCompiler::ValidateIdentityOwner(const UQuestlineGraph& Source, const FString& Prefix,
 	const UEdGraphNode* Placement)
 {
@@ -603,6 +613,7 @@ bool FQuestlineGraphCompiler::ValidateIdentityOwner(const UQuestlineGraph& Sourc
 		AddError(FString::Printf(TEXT("Questline '%s' has an empty effective ID after sanitizing it."), *Source.GetPathName()), Placement);
 		return false;
 	}
+	if (&Source == VerificationCopy) return ValidateIdentityOwner(*VerificationAuthor, Prefix, Placement);
 	const FName Identity = FQuestTagComposer::MakeIdentityTag(Prefix, {});
 	const FSoftObjectPath SourcePath(&Source);
 	auto Reject = [&](const FSoftObjectPath& Other)
@@ -1016,6 +1027,29 @@ bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
 	Pending->OutwardSetterGroupTags = CompiledSetterGroupTags.Array();
 	Pending->ListenerGroupTags = CompiledListenerGroupTags.Array();
 
+	// Walk compiled placements after inline expansion. Only unconditional
+	// synchronous paths are errors. Conditional edges remain runtime decisions.
+	TSet<FName> Visited;
+	TArray<FName> Active;
+	const auto& Definitions = Pending->GetCompiledNodes();
+	auto Walk = [&](auto&& Self, FName Key) -> bool
+	{
+		if (Visited.Contains(Key)) return true;
+		const auto* Node = Definitions.FindRef(Key).Get();
+		if (!Node || !Node->ForwardsImmediately() || !Node->GetPrerequisiteExpression().IsAlways()) return true;
+		if (Active.Contains(Key))
+		{
+			Active.Add(Key);
+			AddError(TEXT("Unconditional forward cycle: ") + FString::JoinBy(Active, TEXT(" -> "), [](FName K){ return K.ToString(); }));
+			return false;
+		}
+		Active.Add(Key);
+		for (FName Next : Node->GetNextNodesOnForward()) if (!Self(Self, Next)) return false;
+		Active.Pop(EAllowShrinking::No);
+		Visited.Add(Key);
+		return true;
+	};
+	for (const auto& Pair : Definitions) if (!Walk(Walk, Pair.Key)) return false;
 	RefuseOverlappingExitAttribution(Pending.Get());
 	if (bHasErrors) return false;
 	DetectAndRecordTagRenames(Pending.Get(), OldTagsByGuid);
@@ -1247,7 +1281,19 @@ TArray<FName> FQuestlineGraphCompiler::CompileGraph(
 {
     if (!Graph) return {};
 
-	const auto* AssetRoot = Cast<UQuestlineGraph>(Graph->GetOuter());
+    for (UEdGraphNode* Node : Graph->Nodes)
+    {
+        if (!Node) continue;
+        for (UEdGraphPin* Pin : Node->Pins)
+        {
+            if (!Pin || !QuestTopology::OverCapacity(*Pin, Pin->LinkedTo.Num())) continue;
+            AddError(FString::Printf(TEXT("Multiple prerequisite sources on %s.%s (%s)"),
+                *Node->GetPathName(), *Pin->PinName.ToString(), *TagPrefix), Node);
+            return {};
+        }
+    }
+
+    const auto* AssetRoot = Cast<UQuestlineGraph>(Graph->GetOuter());
 	if (AssetRoot) ActivePlacementPrefixes.Add(AssetRoot, TagPrefix);
 	ON_SCOPE_EXIT { if (AssetRoot) ActivePlacementPrefixes.Remove(AssetRoot); };
 
@@ -1511,7 +1557,9 @@ void FQuestlineGraphCompiler::CompileNodeRegistration(
 				// Refresh outcome pins before reading them - the linked graph's Exit tags may have changed since this node
 				// was last edited or loaded, without triggering PostLoad/PostEditChangeProperty on the parent. Runs once
 				// per compile, per placement, which is cheap.
-				LinkedNode->RebuildOutcomePinsFromLinkedGraph();
+				// HQ-TX. Verification owns only its transient copy. Nested linked assets are read-only.
+				if (!VerificationCopy || LinkedNode->GetTypedOuter<UQuestlineGraph>() == VerificationCopy)
+					LinkedNode->RebuildOutcomePinsFromLinkedGraph();
 
 				const FString LinkedPath = LinkedGraph->GetPathName();
 				if (VisitedAssetPaths.Contains(LinkedPath))
@@ -2194,7 +2242,7 @@ void FQuestlineGraphCompiler::CompileOutputWiring(
             auto CheckExit = [this](UEdGraphPin* Pin) -> bool
             {
                 TSet<const UEdGraphNode*> V;
-                return TraversalPolicy->HasDownstreamExit(Pin, V);
+                return ISimpleQuestEditorModule::Get().GetTraversalPolicy().HasDownstreamExit(Pin, V);
             };
             bool bCompletesParent = false;
             for (UEdGraphPin* Pin : ContentNode->Pins)
@@ -2268,7 +2316,7 @@ TArray<FName> FQuestlineGraphCompiler::ResolveEntryTags(
 			if (UQuestlineNodeBase::GetPinRoleOf(Pin) == EQuestPinRole::AnyOutcomeOut && PinDests.Num() > 0)
 		    {
 		        TSet<FQuestEffectiveSource> ReachingSources;
-		        FQuestlineGraphTraversalPolicy GraphTraversalPolicy;
+		        const auto& GraphTraversalPolicy = ISimpleQuestEditorModule::Get().GetTraversalPolicy();
 		        GraphTraversalPolicy.CollectEntryReachingSources(Graph, ReachingSources);
 
 		        for (const FQuestEffectiveSource& Source : ReachingSources)
@@ -2654,7 +2702,7 @@ void FQuestlineGraphCompiler::CollectTransitiveParentSources(UEdGraph* InGraph, 
 	VisitedGraphs.Add(InGraph);
 
 	TSet<FQuestEffectiveSource> LocalSources;
-	TraversalPolicy->CollectEntryReachingSources(InGraph, LocalSources);
+	ISimpleQuestEditorModule::Get().GetTraversalPolicy().CollectEntryReachingSources(InGraph, LocalSources);
 
 	for (const FQuestEffectiveSource& Source : LocalSources)
 	{
@@ -3459,7 +3507,7 @@ void FQuestlineGraphCompiler::CollectActivationGroupMetadata(UEdGraph* Graph, co
 			TSet<const UEdGraphNode*> VisitedNodes;
 			for (const UEdGraphPin* Linked : ActivatePin->LinkedTo)
 			{
-				TraversalPolicy->CollectEffectiveSources(Linked, SourcePins, VisitedNodes);
+				ISimpleQuestEditorModule::Get().GetTraversalPolicy().CollectEffectiveSources(Linked, SourcePins, VisitedNodes);
 			}
 
 			for (const UEdGraphPin* SourcePin : SourcePins)
@@ -3503,7 +3551,7 @@ void FQuestlineGraphCompiler::CollectActivationGroupMetadata(UEdGraph* Graph, co
 
 			TSet<const UEdGraphPin*> Terminals;
 			TSet<const UEdGraphNode*> VisitedNodes;
-			TraversalPolicy->CollectActivationTerminals(ForwardPin, Terminals, VisitedNodes);
+			ISimpleQuestEditorModule::Get().GetTraversalPolicy().CollectActivationTerminals(ForwardPin, Terminals, VisitedNodes);
 
 			for (const UEdGraphPin* Terminal : Terminals)
 			{

@@ -210,6 +210,9 @@ struct FQuestInPlacePlan
 
 	EQuestPlanDirection Direction = EQuestPlanDirection::IntoGraph;
 
+	// Immutable input and write dependencies of a reviewed export. No references to table row memory.
+	TSharedPtr<const struct FQuestRowReview> RowReview;
+
 	/**
 	 * Rows in the destination table this graph holds no claim on. Counted, never entered - a graph describing some rows
 	 * says nothing about the rest of someone else's table. Deliberately NOT UntouchedNodeCount: "outside every level the

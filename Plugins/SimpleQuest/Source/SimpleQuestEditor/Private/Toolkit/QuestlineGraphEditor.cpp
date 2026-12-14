@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Toolkit/QuestlineGraphEditor.h"
+#include "Utilities/QuestCompilation.h"
 #include "Misc/ScopeExit.h"
 
 #include "DesktopPlatformModule.h"
@@ -586,16 +587,10 @@ void FQuestlineGraphEditor::CompileQuestlineGraphForEdit(bool bDeferTagRenamesUn
     {
         if (!Graph) return;
 
-        TUniquePtr<FQuestlineGraphCompiler> Compiler = ISimpleQuestEditorModule::Get().CreateCompiler();
-        const bool bSuccess = Compiler->Compile(Graph);
-
-        if (bSuccess)
-        {
-            auto& Module = ISimpleQuestEditorModule::Get();
-            Module.RecordCompiledTagRenames(*Graph, Compiler->GetDetectedRenames());
-            if (!bDeferTagRenamesUntilSave) Module.AccumulateCompiledDisplay(Graph);
-            if (!bIsPrimary) ++NeighborSuccessCount;
-        }
+        FQuestCompilation Compilation(*Graph, bDeferTagRenamesUntilSave ? EQuestCompilationMode::Save : EQuestCompilationMode::Edit);
+        const auto& Compiler = Compilation.Compiler;
+        const bool bSuccess = Compilation.bPublished;
+        if (bSuccess && !bIsPrimary) ++NeighborSuccessCount;
         TotalErrors += Compiler->GetNumErrors();
         TotalWarnings += Compiler->GetNumWarnings();
 
@@ -605,7 +600,7 @@ void FQuestlineGraphEditor::CompileQuestlineGraphForEdit(bool bDeferTagRenamesUn
             CompilerLog.AddMessages(Compiler->GetMessages());
         }
 
-        ISimpleQuestEditorModule::Get().OnQuestlineCompiled().Broadcast(Graph->GetOutermost()->GetName(), bSuccess);
+        Compilation.Finish();
     };
 
     // Compile linked graphs in the same batch. A Save publishes only the packages Unreal writes successfully.
@@ -1450,7 +1445,7 @@ void FQuestlineGraphEditor::ApplyImportPlan()
     // LastImportSource, for the same reason.
     if (Record->Plan.Direction == EQuestPlanDirection::IntoTable)
     {
-        ApplyRowPlan(Record->Provenance);
+        ApplyRowPlan(Record->Provenance, Record->Plan);
         return;
     }
     const FQuestPlanEndpoint Source = Record->Provenance;
@@ -1469,7 +1464,7 @@ static bool ConfirmMutation(const FText& Title, const FText& Message)
         == EAppReturnType::Yes;
 }
 
-void FQuestlineGraphEditor::ApplyRowPlan(const FQuestPlanEndpoint& Source)
+void FQuestlineGraphEditor::ApplyRowPlan(FQuestPlanEndpoint Source, FQuestInPlacePlan Reviewed)
 {
     if (!QuestlineGraph) { return; }
 
@@ -1478,28 +1473,27 @@ void FQuestlineGraphEditor::ApplyRowPlan(const FQuestPlanEndpoint& Source)
     Request.Endpoint = QuestEndpointFromPlanSource(Source);
     Request.Mapping = Cast<UQuestImportMapping>(Source.Mapping.TryLoad());
 
-    // Re-planned rather than replayed. The destination is an asset we do not own and nothing watches it, so the plan
-    // reviewed a moment ago may already describe a table that has moved on - recomputing is the only honest way to
-    // write what the CURRENT comparison says rather than what an old one did.
-    FQuestExportOutcome Out;
-    if (!QuestExport_Run(Request, Out) || !Out.bPlanned)
+    auto Revalidate = [&](FQuestExportOutcome& Out)
     {
-        UE_LOG(LogSimpleQuestResolver, Error, TEXT("Apply: %s"),
-            Out.Error.IsEmpty() ? TEXT("the plan could not be recomputed. Nothing was written.") : *Out.Error);
-        return;
-    }
+        if (!QuestExport_Run(Request, Out) || !Out.bPlanned)
+        {
+            UE_LOG(LogSimpleQuestResolver, Error, TEXT("Cannot recompute export: %s"), *Out.Error);
+            return false;
+        }
+        if (QuestExport_ConfirmReview(Reviewed, Out.RowPlan)) return true;
+
+        FQuestPlanBroker::Get().Publish(QuestlineGraph->GetPathName(), Reviewed, Source);
+        UE_LOG(LogSimpleQuestResolver, Warning, TEXT("Export changed. Review the refreshed plan before applying."));
+        return false;
+    };
+    FQuestExportOutcome Out;
+    if (!Revalidate(Out)) return;
 
     UDataTable* Destination = Request.Endpoint.Table.LoadSynchronous();
     if (!Destination)
     {
         UE_LOG(LogSimpleQuestResolver, Error, TEXT("Apply: the destination data table could not be loaded. Nothing written."));
         return;
-    }
-
-    TMap<FString, const FQuestDataRow*> RowsByKey;
-    if (const FQuestDataTable* Content = Out.PlannedBundle.TablesByType.Find(TEXT("content")))
-    {
-        for (const FQuestDataRow& R : Content->Rows) { RowsByKey.Add(R.Key, &R); }
     }
 
     // Asked AFTER the re-plan, so the numbers are the ones about to happen rather than the ones last reviewed. A no-op
@@ -1527,9 +1521,12 @@ void FQuestlineGraphEditor::ApplyRowPlan(const FQuestPlanEndpoint& Source)
     }
 
     // The CALLER owns the transaction, so the write and everything around it undo as one unit.
+    // Confirmation pumps the editor event loop, including other authors' edits.
+    FQuestExportOutcome Confirmed;
+    if (!Revalidate(Confirmed) || Request.Endpoint.Table.Get() != Destination) return;
     FScopedTransaction Transaction(NSLOCTEXT("SimpleQuest", "ApplyRowPlan", "Write questline rows into a data table"));
     FQuestApplyResult Result;
-    ApplyQuestRowPlan(*Destination, Out.RowPlan, RowsByKey, Result);
+    ApplyQuestRowPlan(*Destination, Confirmed.RowPlan, Result);
 
     for (const FString& S : Result.Skipped)
     {

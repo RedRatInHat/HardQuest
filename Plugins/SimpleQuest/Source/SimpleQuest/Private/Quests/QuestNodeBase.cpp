@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Quests/QuestNodeBase.h"
+#include "Misc/ScopeExit.h"
 #include "GameplayTagsManager.h"
 #include "SimpleQuestLog.h"
 #include "Quests/Types/PrereqLeafSubscription.h"
@@ -52,7 +53,17 @@ void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
     const UGameInstance* Instance = CachedGameInstance.Get();
     UQuestManagerSubsystem* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
     const FQuestStateChange Updating(Manager);
-    const TGuardValue<FQuestRunToken> Run(ExecutingRun, Manager ? Manager->CaptureRun(Manager->GetRunRoot(*this)) : FQuestRunToken{});
+    // Track the synchronous call path only. Sibling paths and later ticks are independent.
+    static thread_local TArray<const UQuestNodeBase*> Path;
+    if (Path.Num() >= 192 || (ForwardsImmediately() && Path.Contains(this)))
+    {
+        UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Synchronous transition stopped at %s (%s), depth %d"),
+            *GetQuestGuid().ToString(), *GetName(), Path.Num());
+        return;
+    }
+    Path.Add(this);
+    ON_SCOPE_EXIT { Path.Pop(EAllowShrinking::No); };
+    const TGuardValue<FQuestRunToken> Run(ExecutingRun, Manager ? Manager->ReadExecution(this) : FQuestRunToken{});
     CancelDeferredActivation();
     const FQuestObjectiveRuntimeContext Context = PendingActivationContext;
     TGuardValue<const FQuestObjectiveRuntimeContext*> ActiveContext(ExecutingActivation, &Context);

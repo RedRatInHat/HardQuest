@@ -2,7 +2,7 @@
 REM ============================================================================
 REM Automation Tests — Windows helper script
 REM
-REM Runs every SimpleQuest and SimpleCore automation test headlessly: no editor
+REM Runs all SimpleQuest, SimpleCore and SimpleUI tests headlessly with no editor
 REM window and no rendering. Intended for pre-release sweeps and CI gating, and
 REM just as useful by hand after a change.
 REM
@@ -64,7 +64,7 @@ if exist "%REPORT_DIR%" rmdir /s /q "%REPORT_DIR%"
 
 REM Prefix matches on the test name, joined with "+". "StartsWith:SimpleQuest" matches names beginning "SimpleQuest.",
 REM so a test elsewhere that merely mentions SimpleQuest in its name is never swept in.
-set "TEST_FILTER=StartsWith:SimpleQuest+StartsWith:SimpleCore"
+set "TEST_FILTER=StartsWith:SimpleQuest+StartsWith:SimpleCore+StartsWith:SimpleUI"
 
 echo Running automation tests
 echo   UE:      %UE_EXE%
@@ -74,7 +74,7 @@ echo   Report:  %REPORT_DIR%
 echo   Args:    %*
 echo.
 
-"%UE_EXE%" "%PROJECT_FILE%" -ExecCmds="Automation RunTests %TEST_FILTER%;Quit" -ReportExportPath="%REPORT_DIR%" -unattended -nopause -nosplash -NullRHI -stdout %*
+"%UE_EXE%" "%PROJECT_FILE%" -ExecCmds="Quest.WriteTestInventory,Automation RunTests %TEST_FILTER%;Quit" -ReportExportPath="%REPORT_DIR%" -unattended -nopause -nosplash -NullRHI -stdout %*
 set "UE_EXIT=%ERRORLEVEL%"
 
 REM The editor's own codes, turned into this script's. The engine logs "EXIT CODE: -1" when a test fails, when no test

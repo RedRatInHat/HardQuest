@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Components/QuestTriggerComponent.h"
+#include "Objectives/QuestObjective.h"
 #include "SimpleQuestLog.h"
 #include "Events/QuestDeactivatedEvent.h"
 #include "Events/QuestStartedEvent.h"
@@ -129,8 +130,18 @@ void UQuestTriggerComponent::OnTriggerActivated(FGameplayTag Channel, const FQue
         ? Event.Payload.NodeInfo.QuestTag
         : Channel;
 
+	if (!WatchPlacement(CanonicalTag)) return;
+
+    UE_LOG(LogSimpleQuestSubscription, VeryVerbose, TEXT("UQuestTriggerComponent::OnTriggerActivated : Channel: %s, Canonical: %s : Owner: %s"),
+        *Channel.ToString(), *CanonicalTag.ToString(), *GetOwner()->GetClass()->GetFName().ToString());
+
+    if (OnQuestTriggerActivated.IsBound()) OnQuestTriggerActivated.Broadcast(Event.QuestTag, Channel, Event);
+}
+
+bool UQuestTriggerComponent::WatchPlacement(FGameplayTag CanonicalTag)
+{
     // Guard against duplicate activation for the same step
-    if (ActiveStepEndHandles.Contains(CanonicalTag)) return;
+    if (!SignalSubsystem || ActiveStepEndHandles.Contains(CanonicalTag)) return false;
 
     // Subscribe to BOTH end-event types - completion and deactivation are independent signal paths and either
     // should end the target's active state. ActiveStepEndHandles tracks the completion-side handle (one slot
@@ -141,10 +152,22 @@ void UQuestTriggerComponent::OnTriggerActivated(FGameplayTag Channel, const FQue
     ActiveStepEndHandles.Add(CanonicalTag, EndedHandle);
     ActiveStepDeactivatedHandles.Add(CanonicalTag, DeactivatedHandle);
 
-    UE_LOG(LogSimpleQuestSubscription, VeryVerbose, TEXT("UQuestTriggerComponent::OnTriggerActivated : Channel: %s, Canonical: %s : Owner: %s"),
-        *Channel.ToString(), *CanonicalTag.ToString(), *GetOwner()->GetClass()->GetFName().ToString());
+	return true;
+}
 
-    if (OnQuestTriggerActivated.IsBound()) OnQuestTriggerActivated.Broadcast(Event.QuestTag, Channel, Event);
+void UQuestTriggerComponent::RebuildProjection(const UQuestStateSubsystem& Registry)
+{
+	TArray<FGameplayTag> Old;
+	ActiveStepEndHandles.GetKeys(Old);
+	for (const auto Tag : Old) OnTriggerStepEnded(Tag);
+	SatisfiedStepChannels.Reset();
+	for (const auto Watched : StepTagsToTrigger)
+		for (const auto Tag : Registry.GetActiveObjectivePlacements(Watched))
+		{
+			WatchPlacement(Tag);
+			const auto* Objective = Registry.GetActiveObjectiveForTag(Tag);
+			if (Objective && Objective->IsSatisfiedFor(GetOwner())) SatisfiedStepChannels.Add(Tag);
+		}
 }
 
 void UQuestTriggerComponent::OnTriggerStepCompleted(FGameplayTag Channel, const FQuestEndedEvent& Event)
@@ -296,7 +319,7 @@ void UQuestTriggerComponent::SendTriggerEvent(const FQuestObjectiveTriggerContex
     if (!LiveChannels.IsEmpty())
     {
         const FQuestTriggerFiredEvent Event(TriggeredActor, Instigator, Context.CustomData, this, Context.CustomTag);
-        if (Manager) Manager->PublishTriggerToLiveSteps(MoveTemp(LiveChannels), FInstancedStruct::Make<FQuestTriggerFiredEvent>(Event));
+        if (Manager) Manager->Trigger(UQuestManagerSubsystem::FRoleCommand{}, MoveTemp(LiveChannels), FInstancedStruct::Make<FQuestTriggerFiredEvent>(Event));
         else SignalSubsystem->PublishMessageOnChannels(MoveTemp(LiveChannels), Event);
     }
     for (FStepDispatch& Dispatch : Dispatches)

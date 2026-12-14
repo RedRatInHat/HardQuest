@@ -59,6 +59,9 @@ private:
 	 */
 	UPROPERTY()
 	TObjectPtr<UQuickStartSaveGame> PendingRestore;
+	uint64 PendingSession = 0;
+	TWeakObjectPtr<UWorld> ReceivingWorld;
+	TSet<TWeakObjectPtr<UObject>> DeliveredTargets;
 
 	/** Weak, per the framework's own reference convention, so a destroyed target simply drops out of the walk. */
 	TArray<TWeakObjectPtr<UObject>> SaveTargets;

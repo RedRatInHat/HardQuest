@@ -14,6 +14,14 @@
 #include "Quests/Types/QuestRunToken.h"
 #include "QuestObjective.generated.h"
 
+UENUM(BlueprintType)
+enum class EQuestProgressPolicy : uint8
+{
+	Stateless,
+	Required,
+	BlockCapture
+};
+
 
 /**
  * Base class with functions intended to be overridden to provide logic for the completion of a given quest step.
@@ -31,6 +39,8 @@ public:
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnEnableTarget, UObject*, InTargetObject, bool, bNewIsEnabled);
 	FOnEnableTarget OnEnableTarget;
 
+private:
+	friend class UQuestStep;
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FQuestObjectiveComplete, FGameplayTag, OutcomeTag, FName, PathIdentity);
 	FQuestObjectiveComplete OnQuestObjectiveComplete;
 	
@@ -66,6 +76,8 @@ public:
 	 * event and filter by own-actor to react per-target.
 	 */
 	FOnQuestObjectiveTriggerSatisfied OnQuestObjectiveTriggerSatisfied;
+
+public:
 	
 	/**
 	 * Outcome Tag Discovery																						<br>
@@ -170,6 +182,15 @@ public:
 	 */
 	void DispatchTryCompleteObjective(const FQuestObjectiveTriggerContext& InContext);
 
+	// The manager authorizes one dispatch on this specific instance. The payload carries data only.
+	class FDeliveryKey
+	{
+		friend class UQuestManagerSubsystem;
+		FDeliveryKey() {}
+	};
+	void Deliver(FDeliveryKey, const FQuestObjectiveTriggerContext& Trigger);
+	void Deliver(FDeliveryKey, const FSimpleQuestObjectiveSaveState& Progress);
+
 	/**
 	 * Step-facing entry point for tearing down the objective. Thin C++ forwarder to the protected
 	 * BlueprintNativeEvent OnObjectiveDeactivated. Same thunk-routing behavior as DispatchOnObjectiveActivated.
@@ -187,6 +208,7 @@ public:
 	 * override can branch on completion-versus-interruption without a signature change. Deliberately has no default:
 	 * a custom Step calling this should say which path it is on rather than inherit a guess.
 	 */
+private:
 	void DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason Reason);
 	
 	/**
@@ -196,6 +218,8 @@ public:
 	 * past the boundary is audible instead of quietly reaching nobody. Not UFUNCTION; intentionally invisible to BP.
 	 */
 	void MarkReleased() { bIsReleased = true; }
+
+public:
 	
 	// ── Save/load - per-instance state hook ───────────────────────────────────────────────────────────────
 	//
@@ -208,13 +232,25 @@ public:
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Quest|Objectives")
 	FSimpleQuestObjectiveSaveState CaptureObjectiveState() const;
 
+protected:
+	/** Set on the objective class. A required payload must be present on both sides of a save. */
+	UPROPERTY(EditDefaultsOnly, Category = "Quest|Objectives")
+	EQuestProgressPolicy ProgressPolicy = EQuestProgressPolicy::Stateless;
+
+public:
+	virtual bool IsSatisfiedFor(AActor* Actor) const { return false; }
+	virtual EQuestProgressPolicy GetProgressPolicy() const { return ProgressPolicy; }
+	virtual bool AcceptsProgress(const FSimpleQuestObjectiveSaveState& State) const { return State.bHasState; }
+
 	/** Re-apply progress from a save-state struct after the objective has been rebuilt on load. Base is a no-op. */
-	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Quest|Objectives")
+	UFUNCTION(BlueprintNativeEvent, Category = "Quest|Objectives")
 	void RestoreObjectiveState(const FSimpleQuestObjectiveSaveState& State);
 	
 protected:
 	/** Keep synchronous observers from capturing the quest midway through an objective state change. */
 	[[nodiscard]] FQuestStateChange GuardQuestStateChange() const;
+	bool CanWriteProgress() const;
+	bool ConsumeRestore();
 
 	/**
 	 * Set the initial conditions for the quest step. This event may be overridden to provide a convenient place
@@ -394,6 +430,10 @@ private:
 	 */
 	UPROPERTY()
 	bool bHasCompleted = false;
+
+	enum class EDelivery : uint8 { None, Trigger, Restore };
+	EDelivery PendingDelivery = EDelivery::None;
+	bool Consume(EDelivery Expected);
 	
 	/**
 	 * Set by the owning Step when it releases this Objective. Distinct from bHasCompleted: an interrupted Objective is
