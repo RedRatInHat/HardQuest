@@ -742,6 +742,7 @@ private:
     TMap<FGuid, FIssuedAction> IssuedActions;
     TSet<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
     FQuestCommandTicket Issue(FIssuedAction Action);
+    bool ConsumeReply(FQuestCommandTicket Ticket, const FQuestDeactivateRequestEvent* Request);
     bool AllowsGameplayCommand(const FQuestEventPayload* Origin = nullptr) const;
     bool AllowsReplacement() const;
     FString RejectedSnapshot;

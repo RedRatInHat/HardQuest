@@ -311,6 +311,18 @@ void UQuestManagerSubsystem::ForgetReply(FQuestCommandTicket Ticket)
 
 bool UQuestManagerSubsystem::SubmitReply(FQuestCommandTicket Ticket)
 {
+    return ConsumeReply(Ticket, nullptr);
+}
+
+bool UQuestManagerSubsystem::ConsumeReply(FQuestCommandTicket Ticket, const FQuestDeactivateRequestEvent* Request)
+{
+    // Only a cancellation for its original target can consume the ticket. Keep the
+    // request intact so the resulting notification carries the caller's attribution.
+    if (Request)
+    {
+        const auto* Permit = IssuedActions.Find(Ticket.Id);
+        if (!Permit || !Permit->Target.IsValid() || Permit->Target != Request->GetQuestTag()) return false;
+    }
     FIssuedAction Action;
     if (!IssuedActions.RemoveAndCopyValue(Ticket.Id, Action) || !IsCurrentRun(Action.Lifetime)) return false;
     if (!QuestStateSubsystem || QuestStateSubsystem->bApplyingSnapshot || QuestStateSubsystem->bCapturingSnapshot) return false;
@@ -323,7 +335,8 @@ bool UQuestManagerSubsystem::SubmitReply(FQuestCommandTicket Ticket)
     if (Action.Target.IsValid())
     {
         if (!HasPlacementWork(Action.Target)) return false;
-        SetQuestDeactivated(Action.Target, EDeactivationSource::External);
+        if (Request) SetQuestDeactivated(Action.Target, Request->Source, Request->Context);
+        else SetQuestDeactivated(Action.Target, EDeactivationSource::External);
         return true;
     }
     if (Action.Restart.IsNull() || !QuestSignalSubsystem) return false;
@@ -336,14 +349,13 @@ bool UQuestManagerSubsystem::SubmitReply(FQuestCommandTicket Ticket)
 void UQuestManagerSubsystem::RequestDeactivation(FGameplayTag Tag, const FQuestEventPayload& Payload)
 {
     if (!AllowsGameplayCommand()) return;
+    FQuestDeactivateRequestEvent Request(Tag, EDeactivationSource::External, Payload);
     if (Payload.Cancellation.IsValid())
     {
-        const auto* Permit = IssuedActions.Find(Payload.Cancellation.Id);
-        if (Permit && Permit->Target == Tag) SubmitReply(Payload.Cancellation);
+        ConsumeReply(Payload.Cancellation, &Request);
         return; // An invalidated reply can never fall back to a new command.
     }
     if (!QuestSignalSubsystem) return;
-    FQuestDeactivateRequestEvent Request(Tag, EDeactivationSource::External, Payload);
     auto* Node = LoadedNodeInstances.FindRef(Tag.GetTagName()).Get();
     Request.Run = CaptureRun(Node ? GetRunRoot(*Node) : nullptr, Node);
     QuestSignalSubsystem->PublishMessage(Tag_Channel_QuestDeactivateRequest, Request);
@@ -5386,7 +5398,7 @@ void UQuestManagerSubsystem::HandleNodeDeactivationRequest(FGameplayTag Channel,
     if (Event.Run.HasIssuer() && !IsCurrentRun(Event.Run)) return;
     if (!Event.Run.HasIssuer() && Event.Context.Cancellation.IsValid())
     {
-        RequestDeactivation(Event.GetQuestTag(), Event.Context);
+        ConsumeReply(Event.Context.Cancellation, &Event);
         return;
     }
     // Resolve input to canonical so SetQuestDeactivated's IsActiveLifecycle / fact-write paths target the
