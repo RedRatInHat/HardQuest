@@ -14,6 +14,8 @@
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "EdGraphSchema_K2.h"
 #include "K2Node_FunctionEntry.h"
+#include "K2Node_CallDelegate.h"
+#include "QuestReceipt.h"
 #include "K2Node_VariableSet.h"
 #include "K2Node_CallFunction.h"
 #include "Objectives/CountingQuestObjective.h"
@@ -107,6 +109,23 @@ bool FLegacyBlueprint::RunTest(const FString&)
 		};
 		if (!Operation(TEXT("ConsumeLegacyProgress"), TEXT("AddProgress"), TEXT("InContext")) ||
 			!Operation(TEXT("ConsumeLegacyRestore"), TEXT("RestoreObjectiveState"), TEXT("State"))) return false;
+		// Construct a normal Call Event Dispatcher node using the original delegate property.
+		auto* Dispatch = FBlueprintEditorUtils::CreateNewGraph(Asset, TEXT("BroadcastReward"), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+		FBlueprintEditorUtils::AddFunctionGraph<UClass>(Asset, Dispatch, true, nullptr);
+		TArray<UK2Node_FunctionEntry*> Starts;
+		Dispatch->GetNodesOfClass(Starts);
+		auto* Owner = UQuestRewardRecipientComponent::StaticClass();
+		const auto* Dispatcher = FindFProperty<FMulticastDelegateProperty>(Owner, TEXT("OnRewardGranted"));
+		if (Starts.Num() != 1 || !Dispatcher) return false;
+		FGraphNodeCreator<UK2Node_CallDelegate> Broadcast(*Dispatch);
+		auto* Node = Broadcast.CreateNode();
+		Node->SetFromProperty(Dispatcher, false, Owner);
+		Broadcast.Finalize();
+		auto* Target = Node->FindPinChecked(UEdGraphSchema_K2::PN_Self);
+		auto* Receiver = Starts[0]->CreateUserDefinedPin(TEXT("Receiver"), Target->PinType, EGPD_Output);
+		if (!Receiver) return false;
+		Receiver->MakeLinkTo(Target);
+		Starts[0]->FindPinChecked(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(Node->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
 		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Asset);
 		FKismetEditorUtilities::CompileBlueprint(Asset);
 		if (Asset->Status == BS_Error) return false;
@@ -154,6 +173,16 @@ bool FLegacyBlueprint::RunTest(const FString&)
 	}
 	const auto* Event = FindFProperty<FMulticastDelegateProperty>(UQuestRewardRecipientComponent::StaticClass(), TEXT("OnRewardGranted"));
 	TestTrue(TEXT("Reward delegate is callable and assignable"), Event && Event->HasAllPropertyFlags(CPF_BlueprintCallable | CPF_BlueprintAssignable));
+	auto* Dispatch = Objective->FindFunction(TEXT("BroadcastReward"));
+	const auto* Receiver = Dispatch ? FindFProperty<FObjectProperty>(Dispatch, TEXT("Receiver")) : nullptr;
+	if (!Receiver || Receiver->PropertyClass != UQuestRewardRecipientComponent::StaticClass()) return false;
+	auto* Target = NewObject<UQuestRewardRecipientComponent>();
+	auto* Receipt = NewObject<UCompatibilityReceipt>();
+	Target->OnRewardGranted.AddDynamic(Receipt, &UCompatibilityReceipt::Receive);
+	FStructOnScope Params(Dispatch);
+	Receiver->SetObjectPropertyValue_InContainer(Params.GetStructMemory(), Target);
+	Objective->ProcessEvent(Dispatch, Params.GetStructMemory());
+	TestEqual(TEXT("The original Blueprint dispatcher notifies the external subscriber once"), Receipt->Calls, 1);
 	return !HasAnyErrors();
 }
 }

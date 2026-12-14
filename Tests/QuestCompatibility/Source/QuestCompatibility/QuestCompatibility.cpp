@@ -3,6 +3,9 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "CoreMinimal.h"
+#include "Serialization/ObjectAndNameAsStringProxyArchive.h"
+#include "Serialization/MemoryWriter.h"
+#include "Serialization/MemoryReader.h"
 #include "Quests/Quest.h"
 #include "ISimpleQuestEditorModule.h"
 #include "Quests/Types/QuestAdvancementHold.h"
@@ -195,6 +198,7 @@ bool FConsumer::RunTest(const FString&)
 	const auto* Field = Type ? FindFProperty<FStructProperty>(Type, TEXT("Snapshot")) : nullptr;
 	if (!Field) return false;
 	const FString Filename = FPaths::ProjectSavedDir() / TEXT("Compatibility.sav");
+	const FString Filtered = FPaths::ProjectSavedDir() / TEXT("Filtered.sav");
 	const FGuid Key(73, 14, 10, 2);
 	const FSoftObjectPath Root(TEXT("/Game/Compatibility.Compatibility"));
 	TArray<uint8> Bytes;
@@ -221,26 +225,48 @@ bool FConsumer::RunTest(const FString&)
 		Progress.bHasState = true;
 		Progress.CurrentElements = 2;
 		Progress.MaxElements = 3;
+		TArray<uint8> Fields;
+		{
+			FMemoryWriter Memory(Fields, true);
+			FObjectAndNameAsStringProxyArchive Archive(Memory, false);
+			Archive.ArIsSaveGame = true;
+			File->Serialize(Archive);
+			if (Archive.IsError()) return false;
+		}
+		if (!FFileHelper::SaveArrayToFile(Fields, *Filtered)) return false;
 		if (!UGameplayStatics::SaveGameToMemory(File, Bytes) || !FFileHelper::SaveArrayToFile(Bytes, *Filename)) return false;
 	}
 	if (!FFileHelper::LoadFileToArray(Bytes, *Filename)) return false;
 	auto* Loaded = UGameplayStatics::LoadGameFromMemory(Bytes);
 	if (!Loaded || !Loaded->IsA(Type)) return false;
-	const auto& Snap = *Field->ContainerPtrToValuePtr<FSimpleQuestSaveSnapshot>(Loaded);
-	TestEqual(TEXT("Original writer version"), Snap.Version, 1);
-	TestEqual(TEXT("Previous game time"), Snap.PlayTime, 125.25);
-	TestEqual(TEXT("Previous counter"), Snap.NextEntrySequence, 32);
-	TestEqual(TEXT("Previous fact"), Snap.WorldFacts.FindRef(Tag), 13);
-	TestTrue(TEXT("Previous graph"), Snap.ActiveGraphs == TArray<FSoftObjectPath>{Root});
-	const auto* Entry = Snap.Entries.Find(Tag);
-	const auto* Result = Snap.Resolutions.Find(Other);
-	const auto* Count = Snap.ObjectiveStates.Find(Key);
-	TestTrue(TEXT("Previous history"), Entry && Entry->History.Num() == 1 && Entry->History[0].EntrySequence == 31
-		&& Entry->History[0].PathIdentity == TEXT("PreviousEntry") && Entry->History[0].SourceQuestTag == Other);
-	TestTrue(TEXT("Previous outcome"), Result && Result->History.Num() == 1 && Result->History[0].OutcomeTag == Tag
-		&& Result->History[0].PathIdentity == TEXT("PriorOutcome"));
-	TestEqual(TEXT("Deferred input"), Snap.DeferredActivations.FindRef(Key).IncomingOutcomeTag, Other);
-	TestTrue(TEXT("Previous progress"), Count && Count->CurrentElements == 2 && Count->MaxElements == 3);
+	const auto Check = [&](const USaveGame* Input)
+	{
+		const auto& Snap = *Field->ContainerPtrToValuePtr<FSimpleQuestSaveSnapshot>(Input);
+		TestEqual(TEXT("Original writer version"), Snap.Version, 1);
+		TestEqual(TEXT("Previous game time"), Snap.PlayTime, 125.25);
+		TestEqual(TEXT("Previous counter"), Snap.NextEntrySequence, 32);
+		TestEqual(TEXT("Previous fact"), Snap.WorldFacts.FindRef(Tag), 13);
+		TestTrue(TEXT("Previous graph"), Snap.ActiveGraphs == TArray<FSoftObjectPath>{Root});
+		const auto* Entry = Snap.Entries.Find(Tag);
+		const auto* Result = Snap.Resolutions.Find(Other);
+		const auto* Count = Snap.ObjectiveStates.Find(Key);
+		TestTrue(TEXT("Previous history"), Entry && Entry->History.Num() == 1 && Entry->History[0].EntrySequence == 31
+			&& Entry->History[0].PathIdentity == TEXT("PreviousEntry") && Entry->History[0].SourceQuestTag == Other);
+		TestTrue(TEXT("Previous outcome"), Result && Result->History.Num() == 1 && Result->History[0].OutcomeTag == Tag
+			&& Result->History[0].PathIdentity == TEXT("PriorOutcome"));
+		TestEqual(TEXT("Deferred input"), Snap.DeferredActivations.FindRef(Key).IncomingOutcomeTag, Other);
+		TestTrue(TEXT("Previous progress"), Count && Count->CurrentElements == 2 && Count->MaxElements == 3);
+	};
+	Check(Loaded);
+	TArray<uint8> FilteredBytes;
+	if (!FFileHelper::LoadFileToArray(FilteredBytes, *Filtered)) return false;
+	FMemoryReader Memory(FilteredBytes, true);
+	FObjectAndNameAsStringProxyArchive Archive(Memory, false);
+	Archive.ArIsSaveGame = true;
+	auto* FilteredFile = UGameplayStatics::CreateSaveGameObject(Type);
+	FilteredFile->Serialize(Archive);
+	if (!TestTrue(TEXT("Read the complete filtered stream"), !Archive.IsError() && Memory.AtEnd())) return false;
+	Check(FilteredFile);
 	return !HasAnyErrors();
 }
 }

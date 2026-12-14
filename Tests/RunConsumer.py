@@ -27,8 +27,10 @@ def main():
                 parser.error(f"Consumer source differs in {project}: {path.name}")
 
     args.output.mkdir(parents=True, exist_ok=False)
-    expected = {"Compatibility.Quest.External", "Compatibility.Quest.Blueprint"}
-    files = ("QuestConsumer/BP_Consumer.uasset", "Compatibility.sav")
+    expected = {"Compatibility.Quest.External", "Compatibility.Quest.Blueprint", "Compatibility.Quest.OfferOrder",
+                "Compatibility.Quest.Format"}
+    files = ("QuestConsumer/BP_Consumer.uasset", "QuestConsumer/BP_Forward.uasset",
+             "QuestConsumer/BP_Reverse.uasset", "Compatibility.sav", "Filtered.sav")
 
     def run(phase, project, author=False):
         folder = args.output / phase
