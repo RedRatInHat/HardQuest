@@ -531,7 +531,8 @@ protected:
     UPROPERTY(VisibleDefaultsOnly, BlueprintReadOnly)
     bool bCompletesParentGraph = false;
     
-    UPROPERTY()
+    // A session belongs to the running game. Saving, duplicating or undoing the graph must never retain it.
+    UPROPERTY(Transient, DuplicateTransient, NonTransactional)
     TWeakObjectPtr<UGameInstance> CachedGameInstance;
     
     void DeferActivation(FGameplayTag InContextualTag);
