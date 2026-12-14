@@ -7,6 +7,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Quest execution
+
+- A blocked copy of a step no longer stops another copy from starting or progressing.
+  Checkpoints retain the owner of a block even before the graph starts.
+  Loading a schema 3 snapshot with an unowned placement flag fails before session replacement.
+- Linked graphs share one monitor for the same authored prerequisite rule. Conflicting definitions still fail registration.
+- SimpleCore accepts fresh external requests, including deactivation. Forwarded requests with an expired reply ticket are ignored.
+
 ### Quest graph editing
 
 - Each open graph routes standard editing and layout commands through its own Unreal graph editor.

@@ -71,11 +71,16 @@ namespace FQuestActivationGuard
             return EQuestActivationGuardDecision::Proceed;
         }
 
+        // Resolve the source once for all activation decisions, including reachable child steps.
+        const auto Read = [&](FGameplayTag Address, EQuestStateLeaf Leaf)
+        {
+            return Placement ? Placement(Address, Leaf) : FQuestLifecycleQuery::ProbeLeaf(WS, Address, Leaf);
+        };
         FQuestActivationGuardInputs Inputs;
         Inputs.bIsContainer        = Instance->IsContainerNode();
-        Inputs.bIsLive             = (Placement ? Placement(NodeTag, EQuestStateLeaf::Live) : FQuestLifecycleQuery::IsLive(WS, NodeTag));
-        Inputs.bIsPendingGiver     = (Placement ? Placement(NodeTag, EQuestStateLeaf::PendingGiver) : FQuestLifecycleQuery::IsPendingGiver(WS, NodeTag));
-        Inputs.bIsBlocked          = Placement ? Placement(NodeTag, EQuestStateLeaf::Blocked) : FQuestLifecycleQuery::IsBlocked(WS, NodeTag);
+        Inputs.bIsLive             = Read(NodeTag, EQuestStateLeaf::Live);
+        Inputs.bIsPendingGiver     = Read(NodeTag, EQuestStateLeaf::PendingGiver);
+        Inputs.bIsBlocked          = Read(NodeTag, EQuestStateLeaf::Blocked);
         Inputs.bBypassGiverGate    = bBypassGiverGate;
         Inputs.bHasRegisteredGiver = bHasRegisteredGiver;
 
@@ -91,7 +96,7 @@ namespace FQuestActivationGuard
                 Inputs.bAllReachableStepsAlreadyLive = !Steps.IsEmpty();
                 for (FGameplayTag Step : Steps)
                 {
-                    if (!(Placement ? Placement(Step, EQuestStateLeaf::Live) : FQuestLifecycleQuery::IsLive(WS, Step)))
+                    if (!Read(Step, EQuestStateLeaf::Live))
                     {
                         Inputs.bAllReachableStepsAlreadyLive = false;
                         break;

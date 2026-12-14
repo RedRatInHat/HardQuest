@@ -25,7 +25,8 @@ FQuestPrereqStatus UQuestPrereqRuleNode::GetPrerequisiteStatus(const UWorldState
 
 bool UQuestPrereqRuleNode::SharesDefinitionWith(const UQuestPrereqRuleNode& Other) const
 {
-	return GetAuthoredNodeGuid().IsValid() && GetAuthoredNodeGuid() == Other.GetAuthoredNodeGuid()
+	return GetClass() == Other.GetClass() && GetAuthoredNodeGuid().IsValid()
+		&& GetAuthoredNodeGuid() == Other.GetAuthoredNodeGuid()
 		&& GroupTag == Other.GroupTag
 		&& FPrerequisiteExpression::StaticStruct()->CompareScriptStruct(&Expression, &Other.Expression, 0);
 }

@@ -112,7 +112,8 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FName> RequiredSteps;
 
-	/** v2 obligations include stateless live steps, offers and pending work. */
+	/** Includes stateless live steps, offers, pending work and owners of reversible placement flags.
+	 * A flag-only record attaches its graph without executing an entry node. */
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FQuestSavedPlacement> RequiredPlacements;
 

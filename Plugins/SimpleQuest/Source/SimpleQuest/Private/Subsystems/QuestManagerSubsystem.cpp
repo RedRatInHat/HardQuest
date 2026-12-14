@@ -1136,10 +1136,7 @@ bool* UQuestManagerSubsystem::PlacementContribution(FGameplayTag Tag, EQuestStat
 bool UQuestManagerSubsystem::HasPlacementFact(FGameplayTag Tag, EQuestStateLeaf Leaf) const
 {
     if (const auto* Local = const_cast<UQuestManagerSubsystem*>(this)->PlacementContribution(Tag, Leaf)) return *Local;
-    if (Leaf == EQuestStateLeaf::Blocked) return FQuestLifecycleQuery::IsBlocked(WorldState, Tag);
-    if (Leaf == EQuestStateLeaf::Deactivated) return FQuestLifecycleQuery::IsDeactivated(WorldState, Tag);
-    return Leaf == EQuestStateLeaf::Live ? FQuestLifecycleQuery::IsLive(WorldState, Tag)
-                                        : FQuestLifecycleQuery::IsPendingGiver(WorldState, Tag);
+    return FQuestLifecycleQuery::ProbeLeaf(WorldState, Tag, Leaf);
 }
 
 bool UQuestManagerSubsystem::HasPlacementWork(FGameplayTag Tag) const
@@ -2156,7 +2153,8 @@ bool UQuestManagerSubsystem::CaptureObligations(FSimpleQuestSaveSnapshot& Out) c
         // A reversible flag is itself a restore obligation. Its owner may be a warmed listener
         // without any active objective, pending operation or entry in SessionRoots.
         const bool HasFlags = Owner && (Owner->bBlocked || Owner->bDeactivated);
-        if (!Live && !Offered && !Pending && !Completing && !HasFlags) continue;
+        const bool HasWork = Live || Offered || Pending || Completing;
+        if (!HasWork && !HasFlags) continue;
         const auto Key = GetNodeSaveKey(*Node);
         if (!Owner || !Key.IsValid() || Out.RequiredPlacements.Contains(Key))
         {
@@ -2171,6 +2169,9 @@ bool UQuestManagerSubsystem::CaptureObligations(FSimpleQuestSaveSnapshot& Out) c
         Work.Route = Pair.Key;
         Work.NodeClass = FSoftClassPath(Node->GetClass());
         if (Step) Work.ObjectiveClass = FSoftClassPath(Step->GetQuestObjective().ToSoftObjectPath().ToString());
+        Roots.Add(Work.Root);
+        // Dormant owners carry only their identity. Never replay input from a retired activation.
+        if (!HasWork) continue;
         Work.Input = Live && Step ? Step->GetReceivedRuntimeContext() : Node->PendingActivationContext;
         Work.Instigator = Work.Input.IncomingParams.Instigator.Get();
         Work.Input.IncomingParams.Instigator.Reset();
@@ -2185,7 +2186,6 @@ bool UQuestManagerSubsystem::CaptureObligations(FSimpleQuestSaveSnapshot& Out) c
             if (!Objective || Objective->GetProgressPolicy() == EQuestProgressPolicy::BlockCapture) return false;
             Work.bRequiresProgress = Objective->GetProgressPolicy() == EQuestProgressPolicy::Required;
         }
-        Roots.Add(Work.Root);
     }
     Out.ActiveGraphs = Roots.Array();
     Out.ActiveGraphs.Sort([](const FSoftObjectPath& A, const FSoftObjectPath& B){ return A.ToString() < B.ToString(); });

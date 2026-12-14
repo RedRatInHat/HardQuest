@@ -61,6 +61,10 @@ The original operation token travels through teardown and resolution, including 
 
 An asset tag can describe a standalone run and multiple linked placements. Each runtime placement tracks its own live and pending-offer contributions. Shared facts answer aggregate queries. For example, advancing a standalone patrol while two linked patrols wait at the first step leaves three objectives. The standalone first step stays finished.
 
+Starting a step and advancing it through a trigger both consult its own block. A shared prerequisite rule has one monitor across linked graphs when the authored GUID, class, output tag and compiled expression agree. A different definition at the same key rejects the incoming graph before registration.
+
+A blocked or deactivated placement can belong to a registered graph that has never started. Schema 3 captures the graph and placement even when the flag is its only outstanding state. Restore attaches that owner without starting the graph or replaying input. A schema 3 flag without a matching placement record is rejected before replacing the session. This includes earlier snapshots that omitted dormant owners. See the four cases in `SimpleQuest.Ownership.CrossBoundary`.
+
 The manager enumerates the work once per capture. The deferred and objective capture hooks read those same root and GUID pairs. A stateless objective may have no private serializer data. Schema 3 requires data for objectives declaring durable progress. Validation and instance creation share the same work list. A provable conflict, such as three claimed live contributions to a fact with a count of two, blocks readiness and writing. The diagnostic names the root, placement and discrepancy. Keep the source file intact for recovery. See `SimpleQuest.Save.Schema.PlacementResume`, `SimpleQuest.Save.Schema.ActivePlacement` and `SimpleQuest.SaveLoad.LegacyFile`.
 
 #### Same-world replacement (HQ-PHASE)
