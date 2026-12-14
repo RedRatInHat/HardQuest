@@ -45,6 +45,9 @@ jobs:
   ownership:
     name: Quest state ownership and mutation controls
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v7
