@@ -742,7 +742,7 @@ private:
     TMap<FGuid, FIssuedAction> IssuedActions;
     TSet<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
     FQuestCommandTicket Issue(FIssuedAction Action);
-    bool AllowsGameplayCommand() const;
+    bool AllowsGameplayCommand(const FQuestEventPayload* Origin = nullptr) const;
     bool AllowsReplacement() const;
     FString RejectedSnapshot;
     static FString CheckEnvelope(const FSimpleQuestSaveSnapshot& Candidate);

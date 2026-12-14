@@ -21,6 +21,8 @@ class SIMPLEQUEST_API UQuestPrereqRuleNode : public UQuestNodeBase
 
 public:
 	FGameplayTag GetDerivedFact() const { return GroupTag; }
+	/** A linked copy may share the same publication only if it denotes the same authored predicate. */
+	bool SharesDefinitionWith(const UQuestPrereqRuleNode& Other) const;
 	void CollectFactInputs(TArray<FGameplayTag>& Inputs) const;
 	virtual void ActivateInternal(FGameplayTag InContextualTag) override;
 

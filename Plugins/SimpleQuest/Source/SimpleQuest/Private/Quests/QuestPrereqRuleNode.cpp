@@ -23,6 +23,13 @@ FQuestPrereqStatus UQuestPrereqRuleNode::GetPrerequisiteStatus(const UWorldState
 	return Expression.EvaluateWithLeafStatus(WorldState, QuestState);
 }
 
+bool UQuestPrereqRuleNode::SharesDefinitionWith(const UQuestPrereqRuleNode& Other) const
+{
+	return GetAuthoredNodeGuid().IsValid() && GetAuthoredNodeGuid() == Other.GetAuthoredNodeGuid()
+		&& GroupTag == Other.GroupTag
+		&& FPrerequisiteExpression::StaticStruct()->CompareScriptStruct(&Expression, &Other.Expression, 0);
+}
+
 void UQuestPrereqRuleNode::CollectFactInputs(TArray<FGameplayTag>& Inputs) const
 {
 	TArray<FPrereqLeafDescriptor> Leaves;

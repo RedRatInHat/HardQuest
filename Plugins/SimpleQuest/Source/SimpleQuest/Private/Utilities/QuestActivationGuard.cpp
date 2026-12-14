@@ -75,7 +75,7 @@ namespace FQuestActivationGuard
         Inputs.bIsContainer        = Instance->IsContainerNode();
         Inputs.bIsLive             = (Placement ? Placement(NodeTag, EQuestStateLeaf::Live) : FQuestLifecycleQuery::IsLive(WS, NodeTag));
         Inputs.bIsPendingGiver     = (Placement ? Placement(NodeTag, EQuestStateLeaf::PendingGiver) : FQuestLifecycleQuery::IsPendingGiver(WS, NodeTag));
-        Inputs.bIsBlocked          = FQuestLifecycleQuery::IsBlocked(WS, NodeTag);
+        Inputs.bIsBlocked          = Placement ? Placement(NodeTag, EQuestStateLeaf::Blocked) : FQuestLifecycleQuery::IsBlocked(WS, NodeTag);
         Inputs.bBypassGiverGate    = bBypassGiverGate;
         Inputs.bHasRegisteredGiver = bHasRegisteredGiver;
 

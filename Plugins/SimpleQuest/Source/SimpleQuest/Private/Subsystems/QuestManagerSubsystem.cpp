@@ -264,9 +264,14 @@ bool UQuestManagerSubsystem::IsGameInput(const UObject* Source) const
     return TrustedGameInputClasses.Contains(FSoftClassPath(Source->GetClass()));
 }
 
-bool UQuestManagerSubsystem::AllowsGameplayCommand() const
+bool UQuestManagerSubsystem::AllowsGameplayCommand(const FQuestEventPayload* Origin) const
 {
-    return AllowsReplacement() && Restore.Failed.IsEmpty() && Restore.Failure.IsEmpty();
+    if (!AllowsReplacement() || !Restore.Failed.IsEmpty() || !Restore.Failure.IsEmpty()) return false;
+    // An external request without an issuer is a fresh SimpleQuest command. A callback that
+    // forwards an issued context still belongs to its original activation, even on SimpleCore.
+    if (!Origin || !Origin->Cancellation.IsValid()) return true;
+    const auto* Source = IssuedActions.Find(Origin->Cancellation.Id);
+    return Source && IsCurrentRun(Source->Lifetime);
 }
 
 bool UQuestManagerSubsystem::AllowsReplacement() const
@@ -438,6 +443,10 @@ FString UQuestManagerSubsystem::CheckEnvelope(const FSimpleQuestSaveSnapshot& Ca
 {
     if (!FSimpleQuestSaveSnapshot::SupportsVersion(Candidate.Version)) return TEXT("Unsupported quest snapshot version");
     if (Candidate.Version < 3) return {};
+    for (const auto* Flags : {&Candidate.BlockedPlacements, &Candidate.DeactivatedPlacements})
+        for (const FGuid& Key : *Flags)
+            if (!Candidate.RequiredPlacements.Contains(Key))
+                return TEXT("Unowned saved flag at placement ") + Key.ToString();
     for (const auto& Pair : Candidate.RequiredPlacements)
     {
         const auto& Work = Pair.Value;
@@ -723,7 +732,7 @@ void UQuestManagerSubsystem::CheckQuestObjective(FGameplayTag Channel, const FQu
     // can poke it for feedback (Block doesn't disable targets - that's Deactivate's job), but it can't advance until
     // ClearBlocked. Distinct from the prerequisite gate below: this is the SetBlocked / SetQuestBlocked fact, not a
     // prereq expression. Publishes ProgressRefused with Reason=Blocked so consumers can tell the two refusals apart.
-    if (FQuestLifecycleQuery::IsBlocked(WorldState, Step->GetContextualTag()))
+    if (HasPlacementFact(Step->GetContextualTag(), EQuestStateLeaf::Blocked))
     {
         FQuestActivationBlocker Blocker;
         Blocker.Reason = EQuestActivationBlocker::Blocked;
@@ -836,6 +845,12 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
     }
 
     // Preflight the entire definition before publishing the first identity.
+    if (Identity.IsValid() && LiveGraphsByIdentity.FindRef(Identity).IsValid())
+    {
+        UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Conflicting questline identity '%s'."), *Identity.ToString());
+        return;
+    }
+    TSet<FName> SharedRules;
     TSet<FGuid> Placements;
     for (const auto& Pair : Graph->GetCompiledNodes())
     {
@@ -843,8 +858,19 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
         // missing ID with a parent GUID does not create a persistent identity.
         const FGuid Placement = Pair.Value && Pair.Value->GetAuthoredNodeGuid().IsValid()
             ? Pair.Value->GetQuestGuid() : FGuid{};
-        if (LoadedNodeInstances.Contains(Pair.Key) || (Placement.IsValid() && Placements.Contains(Placement))
-            || (Identity.IsValid() && LiveGraphsByIdentity.FindRef(Identity).IsValid()))
+        // A rule publishes one fact for the session. A step belongs to its individual placement.
+        const auto* Existing = LoadedNodeInstances.Find(Pair.Key);
+        if (Existing)
+        {
+            const auto* Installed = Cast<UQuestPrereqRuleNode>(Existing->Get());
+            const auto* Incoming = Cast<UQuestPrereqRuleNode>(Pair.Value.Get());
+            if (Installed && Incoming && Installed->SharesDefinitionWith(*Incoming))
+            {
+                SharedRules.Add(Pair.Key);
+                continue;
+            }
+        }
+        if (Existing || (Placement.IsValid() && Placements.Contains(Placement)))
         {
             UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Conflicting placement '%s' in '%s'."), *Pair.Key.ToString(), *Graph->GetPathName());
             return;
@@ -895,7 +921,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
         for (auto& Outcome : Group.Value.RewardsByOutcome)
             for (auto& Reward : Outcome.Value.Rewards) Reward = Materialize(Reward.Get());
     for (const auto& Pair : Graph->GetCompiledNodes())
-        if (!LoadedNodeInstances.Contains(Pair.Key)) Materialize(Pair.Value.Get());
+        if (!SharedRules.Contains(Pair.Key)) Materialize(Pair.Value.Get());
     for (const auto& Pair : Instances)
         FArchiveReplaceObjectRef<UObject>(Pair.Value, Instances, EArchiveReplaceObjectFlags::IgnoreOuterRef);
 
@@ -910,23 +936,10 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
     }
 
     int32 NewlyRegistered = 0;
-    int32 SkippedAlreadyRegistered = 0;
     for (const auto& Pair : Graph->GetCompiledNodes())
     {
         if (UQuestNodeBase* Instance = Cast<UQuestNodeBase>(Instances.FindRef(Pair.Value.Get())))
         {
-            // PrereqRule monitors are singleton-per-rule by design - the same RuleTagName key is emitted by every
-            // compile context that references the rule (each emits its own Monitor instance with its own
-            // Expression compiled against that context's leaves). This deduplication keeps the first-registered
-            // Monitor and skips the rest so the rule has exactly one wired-up evaluator + subscription set in
-            // LoadedNodeInstances. The skipped Monitor instances stay dormant in their owning graph's
-            // CompiledNodes but never get OnRegisteredWithManager called.
-            if (LoadedNodeInstances.Contains(Pair.Key))
-            {
-                ++SkippedAlreadyRegistered;
-                continue;
-            }
-
             // Per-placement registration: every compiled placement is its own runtime instance, keyed in
             // LoadedNodeInstances by its ContextualTag alone. The same authored sub-questline placed N times (or
             // compiled standalone and inlined elsewhere) yields N independent instances with independent progress -
@@ -1024,7 +1037,7 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
     UE_LOG(LogSimpleQuestActivation, Log, TEXT("RegisterQuestlineGraph: '%s' - registered %d new node instance(s); skipped %d already registered (FName)"),
         *Graph->GetName(),
         NewlyRegistered,
-        SkippedAlreadyRegistered);
+        SharedRules.Num());
 
     // Reachability walk: identify listener-graphs reachable from this graph's outward setters and async-load them.
     // Cascade-naturally: each newly-loaded graph's RegisterQuestlineGraph triggers its own WarmReachableGraphs, fan-
@@ -2140,14 +2153,10 @@ bool UQuestManagerSubsystem::CaptureObligations(FSimpleQuestSaveSnapshot& Out) c
         const bool Pending = Node->IsAwaitingPrerequisite();
         const bool Completing = Tag.IsValid() && DeferredCompletions.Contains(Tag);
         const auto* Owner = RegisteredNodeOwners.Find(Node);
-        if (Owner && (Owner->bBlocked || Owner->bDeactivated))
-        {
-            const auto Address = GetNodeSaveKey(*Node);
-            if (!Address.IsValid()) return false;
-            if (Owner->bBlocked) Out.BlockedPlacements.Add(Address);
-            if (Owner->bDeactivated) Out.DeactivatedPlacements.Add(Address);
-        }
-        if (!Live && !Offered && !Pending && !Completing) continue;
+        // A reversible flag is itself a restore obligation. Its owner may be a warmed listener
+        // without any active objective, pending operation or entry in SessionRoots.
+        const bool HasFlags = Owner && (Owner->bBlocked || Owner->bDeactivated);
+        if (!Live && !Offered && !Pending && !Completing && !HasFlags) continue;
         const auto Key = GetNodeSaveKey(*Node);
         if (!Owner || !Key.IsValid() || Out.RequiredPlacements.Contains(Key))
         {
@@ -2155,6 +2164,8 @@ bool UQuestManagerSubsystem::CaptureObligations(FSimpleQuestSaveSnapshot& Out) c
             return false;
         }
         auto& Work = Out.RequiredPlacements.Add(Key);
+        if (Owner->bBlocked) Out.BlockedPlacements.Add(Key);
+        if (Owner->bDeactivated) Out.DeactivatedPlacements.Add(Key);
         Work.Root = Owner->SaveRoot;
         Work.Placement = Node->GetQuestGuid();
         Work.Route = Pair.Key;
@@ -4766,7 +4777,7 @@ void UQuestManagerSubsystem::HandleActivationRequest(FGameplayTag Channel, const
 
 void UQuestManagerSubsystem::HandleBlockRequest(FGameplayTag Channel, const FQuestBlockRequestEvent& Event)
 {
-    if (!AllowsGameplayCommand()) return;
+    if (!AllowsGameplayCommand(&Event.Context)) return;
     // Resolve input to canonical so the Blocked fact is written at the perspective queries alias-walk to find.
     // Without this, an alias-form input writes State.<alias>.Blocked which no query touches, and the quest
     // appears unblocked everywhere despite the request succeeding.
@@ -4808,7 +4819,7 @@ void UQuestManagerSubsystem::HandleBlockRequest(FGameplayTag Channel, const FQue
 
 void UQuestManagerSubsystem::HandleClearBlockRequest(FGameplayTag Channel, const FQuestClearBlockRequestEvent& Event)
 {
-    if (!AllowsGameplayCommand()) return;
+    if (!AllowsGameplayCommand(&Event.Context)) return;
     // Resolve input to canonical so the Blocked-fact clear lands at the perspective the write went to.
     const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag());
     if (!QuestTag.IsValid() || !WorldState) return;
@@ -4841,7 +4852,7 @@ void UQuestManagerSubsystem::HandleClearBlockRequest(FGameplayTag Channel, const
 
 void UQuestManagerSubsystem::HandleResolveRequest(FGameplayTag Channel, const FQuestResolveRequestEvent& Event)
 {
-    if (!AllowsGameplayCommand()) return;
+    if (!AllowsGameplayCommand(&Event.Context)) return;
     // Resolve input to canonical so IsTerminal and SetQuestResolved target the perspective state facts live at.
     const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag());
     if (!QuestTag.IsValid() || !WorldState) return;
@@ -5371,8 +5382,13 @@ void UQuestManagerSubsystem::HandleGiverRegisteredEvent(FGameplayTag Channel, co
 
 void UQuestManagerSubsystem::HandleNodeDeactivationRequest(FGameplayTag Channel, const FQuestDeactivateRequestEvent& Event)
 {
-    if (!AllowsGameplayCommand()) return;
-    if (!IsCurrentRun(Event.Run)) return;
+    if (!AllowsGameplayCommand(&Event.Context)) return;
+    if (Event.Run.HasIssuer() && !IsCurrentRun(Event.Run)) return;
+    if (!Event.Run.HasIssuer() && Event.Context.Cancellation.IsValid())
+    {
+        RequestDeactivation(Event.GetQuestTag(), Event.Context);
+        return;
+    }
     // Resolve input to canonical so SetQuestDeactivated's IsActiveLifecycle / fact-write paths target the
     // perspective state facts were actually written under. BP callers (DeactivateQuest helper) may pass any
     // perspective form; state lives at the canonical ContextualTag of the underlying instance.
