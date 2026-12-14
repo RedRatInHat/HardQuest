@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include "Subsystems/QuestManagerSubsystem.h"
+#include "QuestManagerExtensionProbe.generated.h"
+
+// Consumer of the upstream manager API. Keep the override signatures independent
+// of the implementation. A same-named nonvirtual method must fail this build.
+UCLASS(NotBlueprintable, Transient)
+class UQuestManagerExtensionProbe : public UQuestManagerSubsystem
+{
+	GENERATED_BODY()
+public:
+	mutable TArray<FName> Calls;
+	TFunction<void()> BeforeStash;
+	TFunction<void()> AfterStash;
+	mutable TFunction<void()> AfterDeferred;
+protected:
+	void Initialize(FSubsystemCollectionBase& Collection) override { Super::Initialize(Collection); }
+	void Deinitialize() override { Super::Deinitialize(); }
+	bool ShouldCreateSubsystem(UObject* Outer) const override { return Super::ShouldCreateSubsystem(Outer); }
+	void RegisterQuestlineGraph(UQuestlineGraph* Graph) override
+	{
+		Calls.Add(TEXT("RegisterQuestlineGraph"));
+		Super::RegisterQuestlineGraph(Graph);
+	}
+	void ActivateQuestlineGraph(UQuestlineGraph* Graph, const FQuestObjectiveActivationParams& Params) override
+	{
+		Calls.Add(TEXT("ActivateQuestlineGraph"));
+		Super::ActivateQuestlineGraph(Graph, Params);
+	}
+	void RestoreQuestlineGraph(UQuestlineGraph* Graph) override
+	{
+		Calls.Add(TEXT("RestoreQuestlineGraph"));
+		Super::RestoreQuestlineGraph(Graph);
+	}
+	void RestorePendingGraphs() override
+	{
+		Calls.Add(TEXT("RestorePendingGraphs"));
+		Super::RestorePendingGraphs();
+	}
+	void ArmRestoreOnNextLevelLoad() override
+	{
+		Calls.Add(TEXT("ArmRestoreOnNextLevelLoad"));
+		Super::ArmRestoreOnNextLevelLoad();
+	}
+	void ActivateNodeByTag(
+		FName NodeTagName,
+		EQuestActivationProvenance Provenance,
+		FGameplayTag IncomingOutcomeTag,
+		FName IncomingSourceTag,
+		bool bBypassGiverGate,
+		bool bBypassPrerequisites) override
+	{
+		Calls.Add(TEXT("ActivateNodeByTag"));
+		Super::ActivateNodeByTag(NodeTagName, Provenance, IncomingOutcomeTag, IncomingSourceTag, bBypassGiverGate, bBypassPrerequisites);
+	}
+	FQuestAdvancementHold HoldQuestAdvancement(FGameplayTag QuestTag, FName Reason, bool bHoldDeactivation) override
+	{
+		Calls.Add(TEXT("HoldQuestAdvancement"));
+		return Super::HoldQuestAdvancement(QuestTag, Reason, bHoldDeactivation);
+	}
+	void ReleaseQuestAdvancement(const FQuestAdvancementHold& Hold) override
+	{
+		Calls.Add(TEXT("ReleaseQuestAdvancement"));
+		Super::ReleaseQuestAdvancement(Hold);
+	}
+	int32 ReleaseAllQuestAdvancementHolds() override
+	{
+		Calls.Add(TEXT("ReleaseAllQuestAdvancementHolds"));
+		return Super::ReleaseAllQuestAdvancementHolds();
+	}
+	void ChainToNextNodes(
+		UQuestNodeBase* CompletedNode,
+		FGameplayTag OutcomeTag,
+		FName PathIdentity,
+		const FOriginatingEventID& OriginatingEventID,
+		const FQuestObjectiveActivationParams& InheritedForward) override
+	{
+		Calls.Add(TEXT("ChainToNextNodes"));
+		Super::ChainToNextNodes(CompletedNode, OutcomeTag, PathIdentity, OriginatingEventID, InheritedForward);
+	}
+	void StashPendingRestore(const TArray<FSoftObjectPath>& Graphs, const TMap<FGuid, FQuestObjectiveRuntimeContext>& Deferred,
+		const TMap<FGuid, FSimpleQuestObjectiveSaveState>& ObjectiveStates) override
+	{
+		Calls.Add(TEXT("StashPendingRestore"));
+		if (BeforeStash) { auto Callback = MoveTemp(BeforeStash); Callback(); }
+		Super::StashPendingRestore(Graphs, Deferred, ObjectiveStates);
+		if (AfterStash) { auto Callback = MoveTemp(AfterStash); Callback(); }
+	}
+	TMap<FGuid, FQuestObjectiveRuntimeContext> CaptureDeferredActivations() const override
+	{
+		Calls.Add(TEXT("CaptureDeferredActivations"));
+		auto Pending = Super::CaptureDeferredActivations();
+		if (AfterDeferred) { auto Callback = MoveTemp(AfterDeferred); Callback(); }
+		return Pending;
+	}
+	TMap<FGuid, FSimpleQuestObjectiveSaveState> CaptureObjectiveStates() const override
+	{
+		Calls.Add(TEXT("CaptureObjectiveStates"));
+		return Super::CaptureObjectiveStates();
+	}
+	void ResetQuestRunState(FGameplayTag QuestTag) override
+	{
+		Calls.Add(TEXT("ResetQuestRunState"));
+		Super::ResetQuestRunState(QuestTag);
+	}
+	void EndQuestlineRun(UQuestlineGraph* Graph) override
+	{
+		Calls.Add(TEXT("EndQuestlineRun"));
+		Super::EndQuestlineRun(Graph);
+	}
+	void EndAllQuestlineRuns() override
+	{
+		Calls.Add(TEXT("EndAllQuestlineRuns"));
+		Super::EndAllQuestlineRuns();
+	}
+	void ResetQuestState() override
+	{
+		Calls.Add(TEXT("ResetQuestState"));
+		Super::ResetQuestState();
+	}
+};

@@ -3,6 +3,10 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Tests/QuestPlacementFixture.h"
+#include "Tests/QuestManagerExtensionProbe.h"
+#include "GameFramework/SaveGame.h"
+#include "Kismet/GameplayStatics.h"
+#include "Settings/SimpleQuestSettings.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Misc/ScopeExit.h"
 #include "Nodes/Groups/QuestlineNode_ActivationGroupEntry.h"
@@ -14,6 +18,7 @@
 #include "Utilities/QuestTagComposer.h"
 #include "BlueprintFunctionLibs/SimpleCoreBlueprintLibrary.h"
 #include "Events/QuestBlockRequestEvent.h"
+#include "Events/QuestUnblockedEvent.h"
 #include "Events/QuestClearBlockRequestEvent.h"
 #include "Events/QuestDeactivateRequestEvent.h"
 #include "Nodes/Groups/QuestlineNode_PrerequisiteRuleEntry.h"
@@ -53,6 +58,232 @@ bool FQuestPlacementBlockIsolation::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+// A block can be installed before a graph (or even a listener) is registered.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestEarlyBlock, "SimpleQuest.Ownership.CrossBoundary.EarlyBlock",
+	QuestCompilePublicationTests::Flags)
+bool FQuestEarlyBlock::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	const auto Block = FQuestTagComposer::ResolveStateFactTag(Graph.Tag, EQuestStateLeaf::Blocked);
+	enum class EPoint { Direct, BeforeRegistration, AfterRegistration, Withdraw };
+	for (auto Point : {EPoint::Direct, EPoint::BeforeRegistration, EPoint::AfterRegistration, EPoint::Withdraw})
+	{
+		const FQuestWorld Source;
+		TStrongObjectPtr<UQuestEditingStartObserver> Notices(NewObject<UQuestEditingStartObserver>());
+		auto* Signals = Source.Instance->GetSubsystem<USignalSubsystem>();
+		Signals->SubscribeRawMessage<FQuestBlockedEvent>(Graph.Tag, Notices.Get(), &UQuestEditingStartObserver::CountFeedback);
+		Signals->SubscribeRawMessage<FQuestUnblockedEvent>(Graph.Tag, Notices.Get(), &UQuestEditingStartObserver::CountFeedback);
+		for (int32 I = 0; I < 2; ++I) API::SetQuestBlocked(Source.World, Graph.Tag, {}, false);
+		TestEqual(TEXT("Two requests publish one block"), Notices->TriggerFeedback, 1);
+		TestEqual(TEXT("One contribution even before registration"), Source.Instance->GetSubsystem<UWorldStateSubsystem>()->GetFactValue(Block), 1);
+		if (Point == EPoint::Withdraw)
+		{
+			API::ClearQuestBlocked(Source.World, Graph.Tag);
+			TestNotNull(TEXT("Withdrawing before registration cancels the restriction"), Graph.Start(Source));
+			continue;
+		}
+
+		if (Point == EPoint::AfterRegistration) Graph.Start(Source);
+		const FQuestWorld Reader;
+		if (Point != EPoint::Direct)
+		{
+			FSimpleQuestSaveSnapshot Snapshot;
+			if (!TestEqual(TEXT("Capture an early block"), API::TryCaptureWithoutAdvancing(Source.World, Snapshot),
+				EQuestSnapshotCaptureResult::Captured)) return false;
+			auto* Type = FindObject<UClass>(nullptr, TEXT("/Script/SimpleQuest.QuickStartSaveGame"));
+			const auto* Field = Type ? FindFProperty<FStructProperty>(Type, TEXT("Snapshot")) : nullptr;
+			if (!Field || Field->Struct != FSimpleQuestSaveSnapshot::StaticStruct()) return false;
+			auto* File = UGameplayStatics::CreateSaveGameObject(Type);
+			*Field->ContainerPtrToValuePtr<FSimpleQuestSaveSnapshot>(File) = Snapshot;
+			TArray<uint8> Bytes;
+			if (!UGameplayStatics::SaveGameToMemory(File, Bytes)) return false;
+			auto* Loaded = UGameplayStatics::LoadGameFromMemory(Bytes);
+			if (!Loaded || !Loaded->IsA(Type) ||
+				!RestoreChecked(*this, Reader.World, *Field->ContainerPtrToValuePtr<FSimpleQuestSaveSnapshot>(Loaded))) return false;
+		}
+		const auto& Game = Point == EPoint::Direct ? Source : Reader;
+		if (Point != EPoint::AfterRegistration) Graph.Start(Game);
+		API::ActivateQuest(Game.World, Graph.Tag);
+		TestTrue(TEXT("The query still sees the restriction"), API::IsQuestBlocked(Game.World, Graph.Tag));
+		TestNull(TEXT("Admission sees the same early block"), Graph.Get(Game));
+		for (int32 I = 0; I < 2; ++I) API::ClearQuestBlocked(Game.World, Graph.Tag);
+		if (Point == EPoint::Direct) TestEqual(TEXT("Two clears publish one unblock"), Notices->TriggerFeedback, 2);
+		TestFalse(TEXT("The registered owner can withdraw the early block"), API::IsQuestBlocked(Game.World, Graph.Tag));
+		TestNull(TEXT("Clearing never retries activation"), Graph.Get(Game));
+		API::ActivateQuest(Game.World, Graph.Tag);
+		TestNotNull(TEXT("An explicit retry succeeds"), Graph.Get(Game));
+	}
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestAddressedReplay, "SimpleQuest.Ownership.CrossBoundary.AddressedReplay",
+	QuestCompilePublicationTests::Flags)
+bool FQuestAddressedReplay::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FPlacementGraphs Layout;
+	if (!Layout.Build(false)) return false;
+	auto& [Child, Left, Right] = Layout;
+	FAssetRegistryModule::AssetCreated(Left.Graph);
+	ON_SCOPE_EXIT { FAssetRegistryModule::AssetDeleted(Left.Graph); };
+	const auto Standalone = StepTag(*Child.Graph, TEXT("First"));
+	const auto Nested = StepTag(*Left.Graph, TEXT("Placement.First"));
+	const auto Sibling = StepTag(*Right.Graph, TEXT("Placement.First"));
+	const auto Outcome = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	// An unresolved direct block must not migrate to an alias registered later.
+	{
+		const FQuestWorld Early;
+		auto* Facts = Early.Instance->GetSubsystem<UWorldStateSubsystem>();
+		const auto DirectBlock = FQuestTagComposer::ResolveStateFactTag(Standalone, EQuestStateLeaf::Blocked);
+		const auto LinkedBlock = FQuestTagComposer::ResolveStateFactTag(Nested, EQuestStateLeaf::Blocked);
+		API::SetQuestBlocked(Early.World, Standalone, {}, false);
+		API::StartQuestline(Early.World, Left.Graph);
+		API::SetQuestPlacementBlocked(Early.World, Standalone, true);
+		TestFalse(TEXT("An absent exact owner cannot borrow a registered sibling"), Facts->HasFact(LinkedBlock));
+		API::SetQuestBlocked(Early.World, Standalone, {}, false);
+		TestEqual(TEXT("Repeating an early block cannot add a second contribution"), Facts->GetFactValue(DirectBlock), 1);
+		TestFalse(TEXT("The linked instance did not inherit it"), Facts->HasFact(LinkedBlock));
+		API::SetQuestBlocked(Early.World, Nested, {}, false);
+		for (int32 I = 0; I < 2; ++I) API::ClearQuestBlocked(Early.World, Standalone);
+		TestEqual(TEXT("Withdrawing twice leaves the linked contribution"), Facts->GetFactValue(DirectBlock), 1);
+		TestTrue(TEXT("The linked instance owns the remaining block"), Facts->HasFact(LinkedBlock));
+		API::StartQuestline(Early.World, Child.Graph);
+		TestNotNull(TEXT("The standalone step can start"), API::GetActiveObjectiveForTag(Early.World, Standalone));
+		API::SetQuestPlacementBlocked(Early.World, Standalone, true);
+		TestEqual(TEXT("Two independently blocked owners"), Facts->GetFactValue(DirectBlock), 2);
+		API::ClearQuestBlocked(Early.World, Standalone);
+		TestEqual(TEXT("The ambiguous legacy call stays inert"), Facts->GetFactValue(DirectBlock), 2);
+		API::SetQuestPlacementBlocked(Early.World, Standalone, false);
+		TestTrue(TEXT("Explicit clear leaves only the linked owner"), Facts->GetFactValue(DirectBlock) == 1 && Facts->HasFact(LinkedBlock));
+		auto* Other = API::GetActiveObjectiveForTag(Early.World, Nested);
+		if (!TestTrue(TEXT("Both owners remain active without requested deactivation"),
+			Other && API::GetActiveObjectiveForTag(Early.World, Standalone))) return false;
+		FQuestBlockRequestEvent Stop(Standalone, EDeactivationSource::External, {}, true);
+		Stop.bExactPlacement = true;
+		Early.Instance->GetSubsystem<USignalSubsystem>()->PublishMessage(FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Channel.BlockRequest")), Stop);
+		TestNull(TEXT("Block and deactivate address the same instance"), API::GetActiveObjectiveForTag(Early.World, Standalone));
+		TestTrue(TEXT("Deactivation leaves the linked objective intact"), Other == API::GetActiveObjectiveForTag(Early.World, Nested));
+	}
+	const FQuestWorld Game;
+	auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	auto* Facts = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+	if (!TestTrue(TEXT("An unstarted graph publishes a second perspective"), State->ResolveCanonicalTags(Standalone).Contains(Nested))) return false;
+	auto Count = [&](FGameplayTag Tag) { return Facts->GetFactValue(FQuestTagComposer::ResolvePathFactTag(Tag, Outcome.GetTagName())); };
+	API::StartQuestline(Game.World, Child.Graph);
+	API::ResetQuestRunState(Game.World, Standalone);
+	if (!CompleteInstance(API::GetActiveObjectiveForTag(Game.World, Standalone), Outcome)) return false;
+	if (!TestEqual(TEXT("Standalone owns a path"), Count(Standalone), 1)) return false;
+	const auto History = State->GetResolutionCount(Standalone);
+	API::ResetQuestRunState(Game.World, Standalone);
+	TestEqual(TEXT("A catalog alias cannot veto the only registered target"), Count(Standalone), 0);
+	TestEqual(TEXT("Replay keeps recorded resolutions"), State->GetResolutionCount(Standalone), History);
+
+	API::ActivateQuest(Game.World, Standalone);
+	if (!CompleteInstance(API::GetActiveObjectiveForTag(Game.World, Standalone), Outcome)) return false;
+	API::StartQuestline(Game.World, Left.Graph);
+	API::StartQuestline(Game.World, Right.Graph);
+	for (const auto Address : {Nested, Sibling})
+		if (!CompleteInstance(API::GetActiveObjectiveForTag(Game.World, Address), Outcome)) return false;
+	API::ResetQuestRunState(Game.World, Standalone);
+	TestTrue(TEXT("An ambiguous request cannot reset either linked placement"), Count(Nested) == 1 && Count(Sibling) == 1);
+	TestEqual(TEXT("All three paths contribute to the common view"), Count(Standalone), 3);
+	API::ResetQuestPlacementRunState(Game.World, Standalone);
+	TestTrue(TEXT("A contextual reset retires only the standalone path"), Count(Standalone) == 2 && Count(Nested) == 1 && Count(Sibling) == 1);
+	FSimpleQuestSaveSnapshot Replay;
+	if (!TestEqual(TEXT("Capture both linked outcomes"), API::TryCaptureWithoutAdvancing(Game.World, Replay),
+			EQuestSnapshotCaptureResult::Captured)) return false;
+	API::ResetQuestRunState(Game.World, Nested);
+	TestTrue(TEXT("The exact reset retires one contribution"), Count(Nested) == 0 && Count(Sibling) == 1 && Count(Standalone) == 1);
+	if (!RestoreChecked(*this, Game.World, Replay)) return false;
+	API::ResetQuestRunState(Game.World, Standalone);
+	TestTrue(TEXT("Ambiguity survives reload"), Count(Nested) == 1 && Count(Sibling) == 1);
+	API::ResetQuestRunState(Game.World, Sibling);
+	TestTrue(TEXT("The other copy can be reset after reload"), Count(Nested) == 1 && Count(Sibling) == 0 && Count(Standalone) == 1);
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestManagerExtension, "SimpleQuest.Ownership.CrossBoundary.ManagerExtension",
+	QuestCompilePublicationTests::Flags)
+bool FQuestManagerExtension::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	auto& Setting = GetMutableDefault<USimpleQuestSettings>()->QuestManagerClass;
+	const TGuardValue<TSoftClassPtr<UQuestManagerSubsystem>> ManagerClass(Setting, UQuestManagerExtensionProbe::StaticClass());
+	const FQuestWorld Game;
+	auto* Manager = Cast<UQuestManagerExtensionProbe>(Game.Instance->GetSubsystem<UQuestManagerSubsystem>());
+	if (!TestNotNull(TEXT("The configured subclass handles ordinary game commands"), Manager)) return false;
+	auto* Objective = Graph.Start(Game);
+	if (!TestNotNull(TEXT("The override can call the normal implementation"), Objective)) return false;
+	Objective->SetCurrentElements(2);
+	const auto Hold = API::HoldQuestAdvancement(Game.World, Graph.Tag, TEXT("Extension"));
+	API::ReleaseQuestAdvancement(Game.World, Hold);
+	API::HoldQuestAdvancement(Game.World, Graph.Tag, TEXT("Capture"));
+	API::CaptureQuestState(Game.World);
+	FSimpleQuestSaveSnapshot Saved;
+	if (!TestEqual(TEXT("Capture from subclass"), API::TryCaptureWithoutAdvancing(Game.World, Saved),
+		EQuestSnapshotCaptureResult::Captured) || !RestoreChecked(*this, Game.World, Saved)) return false;
+	auto* Resumed = Graph.Get(Game);
+	TestTrue(TEXT("The subclass resumes the same progress"), Resumed && Resumed->GetCurrentElements() == 2);
+	if (!CompleteInstance(Resumed, FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")))) return false;
+	API::ResetQuestRunState(Game.World, Graph.Tag);
+	API::EndQuestlineRun(Game.World, Graph.Source.Graph);
+	for (FName Hook : TArray<FName>{TEXT("ActivateQuestlineGraph"), TEXT("RegisterQuestlineGraph"), TEXT("ActivateNodeByTag"),
+		TEXT("HoldQuestAdvancement"), TEXT("ReleaseQuestAdvancement"), TEXT("CaptureDeferredActivations"), TEXT("CaptureObjectiveStates"),
+		TEXT("StashPendingRestore"), TEXT("RestorePendingGraphs"), TEXT("RestoreQuestlineGraph"), TEXT("ChainToNextNodes"),
+		TEXT("ResetQuestRunState"), TEXT("EndQuestlineRun"), TEXT("EndAllQuestlineRuns")})
+		TestTrue(Hook.ToString(), Manager->Calls.Contains(Hook));
+
+	const auto Before = [&](FName A, FName B)
+	{
+		TestTrue(A.ToString() + TEXT(" before ") + B.ToString(), Manager->Calls.IndexOfByKey(A) < Manager->Calls.IndexOfByKey(B));
+	};
+	Before(TEXT("CaptureDeferredActivations"), TEXT("CaptureObjectiveStates"));
+	Before(TEXT("StashPendingRestore"), TEXT("RestorePendingGraphs"));
+	Before(TEXT("RestorePendingGraphs"), TEXT("RestoreQuestlineGraph"));
+	TestTrue(TEXT("Requesting a travel restore calls the configured manager"), API::TryApplyQuestSnapshot(Game.World, Saved, true));
+	TestTrue(TEXT("Travel callback reached"), Manager->Calls.Contains(TEXT("ArmRestoreOnNextLevelLoad")));
+	TestTrue(TEXT("Capture drained the hold"), Manager->Calls.Contains(TEXT("ReleaseAllQuestAdvancementHolds")));
+	API::ResetQuestState(Game.World);
+	Manager->Calls.Reset();
+	for (auto* Hook : {&Manager->AfterStash, &Manager->BeforeStash})
+	{
+		*Hook = [&] { API::ResetQuestState(Game.World); };
+		TestFalse(TEXT("Reset in a legacy hook retires the outer operation"), API::TryApplyQuestSnapshot(Game.World, Saved));
+		TestTrue(TEXT("Dispatch reaches the configured reset"), Manager->Calls.Contains(TEXT("ResetQuestState")));
+		FSimpleQuestSaveSnapshot Empty;
+		TestEqual(TEXT("Old obligations cannot leak back into the new session"), API::TryCaptureWithoutAdvancing(Game.World, Empty),
+			EQuestSnapshotCaptureResult::Captured);
+		TestTrue(TEXT("Fresh session remains empty"), Empty.RequiredPlacements.IsEmpty() && Empty.ActiveGraphs.IsEmpty());
+	}
+
+	// Complete the objective while its exit is gated, then retire the run inside the save hook.
+	FCountingGraph Pending;
+	TArray<UQuestlineNode_Step*> Steps;
+	Pending.Source.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
+	if (Steps.Num() != 2) return false;
+	Steps[0]->PrerequisiteGateMode = EPrerequisiteGateMode::GatesCompletion;
+	auto* Condition = AddNode<UQuestlineNode_PrerequisiteFactTag>(*Pending.Source.Graph->QuestlineEdGraph);
+	Condition->FactTag = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	if (!Wire(Condition, TEXT("Exit"), Steps[0], TEXT("Prerequisites")) ||
+		!Pending.Build(UQuestEditingObjectiveProbe::StaticClass()) ||
+		!CompleteInstance(Pending.Start(Game), Condition->FactTag)) return false;
+	FSimpleQuestSaveSnapshot InFlight;
+	if (!TestTrue(TEXT("The exit is still pending"), API::TryCaptureWithoutAdvancing(Game.World, InFlight)
+		== EQuestSnapshotCaptureResult::Captured && InFlight.DeferredCompletions.Num() == 1)) return false;
+	Manager->AfterDeferred = [&] { API::EndQuestlineRun(Game.World, Pending.Source.Graph); };
+	TestEqual(TEXT("Retiring the run invalidates the in-flight read"), API::TryCaptureWithoutAdvancing(Game.World, InFlight),
+		EQuestSnapshotCaptureResult::Busy);
+	TestEqual(TEXT("A torn snapshot cannot be applied"), InFlight.Version, FSimpleQuestSaveSnapshot::InvalidVersion);
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRegisteredCheckpoint, "SimpleQuest.Ownership.CrossBoundary.RegisteredCheckpoint",
 	QuestCompilePublicationTests::Flags)
 bool FQuestRegisteredCheckpoint::RunTest(const FString&)
@@ -89,6 +320,10 @@ bool FQuestRegisteredCheckpoint::RunTest(const FString&)
 	TestFalse(TEXT("A dormant owner can withdraw its restored block"), Facts->HasFact(Block));
 	TestNull(TEXT("Unblocking never runs the listener"), B.Get(Reader));
 	TestNotNull(TEXT("First explicit start still works"), B.Start(Reader));
+
+	API::ResetQuestState(Reader.World);
+	API::SetQuestBlocked(Reader.World, B.Tag, {}, false);
+	TestEqual(TEXT("A warmed listener starts the new session without an old local block"), Facts->GetFactValue(Block), 1);
 
 	const FQuestWorld Current;
 	auto* Live = A.Start(Current);

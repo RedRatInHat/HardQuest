@@ -22,10 +22,15 @@ public:
 	int32 RejectAt = 0;
 	TArray<EQuestGrantResult> Failures;
 	TFunction<void()> AfterApply;
+	TFunction<void()> AfterFailure;
 	UFUNCTION()
 	void Notify(FQuestRewardContext Grant) { ++Grants; }
 	UFUNCTION()
-	void Failed(FQuestRewardContext Grant, EQuestGrantResult Reason) { Failures.Add(Reason); }
+	void Failed(FQuestRewardContext Grant, EQuestGrantResult Reason)
+	{
+		Failures.Add(Reason);
+		if (AfterFailure) AfterFailure();
+	}
 	virtual bool ApplyQuestReward_Implementation(const FQuestRewardContext& Grant) override
 	{
 		if (++Attempts == RejectAt) return false;
@@ -83,6 +88,17 @@ public:
 	TArray<FGameplayTag> GetPossibleOutcomes() const override
 	{
 		return {FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Victory"))};
+	}
+};
+
+UCLASS()
+class UQuestUnroutableReward : public UXPReward
+{
+	GENERATED_BODY()
+protected:
+	virtual void TryGrantReward_Implementation(const FQuestRewardActivationContext& Incoming) override
+	{
+		DeliverReward({}, FInstancedStruct{});
 	}
 };
 

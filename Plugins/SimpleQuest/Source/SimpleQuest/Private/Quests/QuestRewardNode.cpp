@@ -87,13 +87,6 @@ bool UQuestRewardNode::TryGrantRewardSet(const TArray<TObjectPtr<UQuestRewardBas
 			if (!Reward->ApplyModifiers(Grant, Incoming, State)) continue;
 			if (!IsCurrent()) return false;
 
-			if (!Grant.RewardType.IsValid())
-			{
-				UE_LOG(LogSimpleQuestActivation, Warning,
-					TEXT("GrantRewardSet: a reward or one of its modifiers produced a grant with no RewardType - dropped (nothing to route on)."));
-				continue;
-			}
-
 			Grant.Instigator         = Incoming.Instigator;
 			Grant.OriginTag          = Incoming.OriginTag;
 			Grant.OriginChain        = Incoming.OriginChain;
@@ -107,9 +100,11 @@ bool UQuestRewardNode::TryGrantRewardSet(const TArray<TObjectPtr<UQuestRewardBas
 			if (Manager)
 			{
 				const auto Delivery = Manager->DeliverReward(UQuestManagerSubsystem::FRewardAuthority{}, Grant, Reward->bRequiresApplication);
+				if (Delivery == EQuestGrantResult::Skipped) continue;
 				if (Delivery != EQuestGrantResult::Notified && Delivery != EQuestGrantResult::Applied) return false;
 			}
 			else if (Reward->bRequiresApplication) return false;
+			else if (!Grant.RewardType.IsValid()) continue;
 			if (!IsCurrent()) return false;
 			Signals->PublishMessage(Grant.RewardType, FQuestRewardGrantedEvent(Grant));
 		}

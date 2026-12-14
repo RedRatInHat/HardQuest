@@ -324,6 +324,17 @@ public:
         UPARAM(meta = (Categories = "SimpleQuest.Questline")) FGameplayTag QuestTag,
         const FQuestEventPayload& Payload = FQuestEventPayload());
 
+    /** Set or withdraw the block of one registered placement. Never follows an alias or starts a graph. */
+    UFUNCTION(BlueprintCallable, Category = "SimpleQuest|Actions", meta = (WorldContext = "WorldContext", AutoCreateRefTerm = "Payload"))
+    static void SetQuestPlacementBlocked(const UObject* WorldContext,
+        UPARAM(meta = (Categories = "SimpleQuest.Questline")) FGameplayTag PlacementTag,
+        bool bBlocked, const FQuestEventPayload& Payload = FQuestEventPayload());
+
+    /** Reset only the registered placement at this exact address. Live placements cannot be reset. */
+    UFUNCTION(BlueprintCallable, Category = "SimpleQuest|Actions", meta = (WorldContext = "WorldContext"))
+    static void ResetQuestPlacementRunState(const UObject* WorldContext,
+        UPARAM(meta = (Categories = "SimpleQuest.Questline")) FGameplayTag PlacementTag);
+
     UFUNCTION(BlueprintCallable, Category = "SimpleQuest|Actions", meta = (WorldContext = "WorldContext"))
     static void ResetQuestRunState(const UObject* WorldContext,
         UPARAM(meta = (Categories = "SimpleQuest.Questline")) FGameplayTag QuestTag);

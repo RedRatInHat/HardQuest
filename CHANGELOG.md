@@ -9,6 +9,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Quest execution
 
+- Single-target commands count registered placements. An asset catalog entry alone no longer prevents a replay reset.
+  A block set before registration transfers to its placement without adding another contribution.
+  Use `SetQuestPlacementBlocked` and `ResetQuestPlacementRunState` when the standalone tag also names linked copies.
+- Restore the original manager override signatures for C++ subclasses, including the three-argument
+  `StashPendingRestore` hook. Rebuild native modules. Call Super once to retain the default behavior.
+- A mandatory grant with no reward type now reports `InvalidRewardType` and stops the reward node.
+  An optional unroutable grant is skipped. A reward can still decline to produce a grant.
+- A failed projection reservation cannot restore or clear shared facts. Use `RestoreFacts` for shared data.
 - A blocked copy of a step no longer stops another copy from starting or progressing.
   Checkpoints retain the owner of a block even before the graph starts.
   Loading a schema 3 snapshot with an unowned placement flag fails before session replacement.

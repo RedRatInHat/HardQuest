@@ -74,6 +74,13 @@ void UQuestStateSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	Super::Initialize(Collection);
 	Collection.InitializeDependency<UWorldStateSubsystem>();
 	Collection.InitializeDependency<USignalSubsystem>();
+	if (auto* State = GetGameInstance()->GetSubsystem<UWorldStateSubsystem>())
+		ProjectionKey = State->ReserveProjection(FQuestTagComposer::StateNamespace);
+	if (!ProjectionKey.IsValid())
+	{
+		UE_LOG(LogSimpleQuestState, Error, TEXT("Cannot reserve '%s' for quests. A world writer already owns an overlapping namespace."), *FQuestTagComposer::StateNamespace);
+		return;
+	}
 	Delivery = MakeShared<FSignalDeliveryDomain>();
 	if (auto* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
 	{
@@ -82,8 +89,6 @@ void UQuestStateSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 			FQuestRewardGrantedEvent::StaticStruct()})
 			Signals->BindLifetime(Type, Delivery.ToSharedRef());
 	}
-	if (auto* State = GetGameInstance()->GetSubsystem<UWorldStateSubsystem>())
-		ProjectionKey = State->ReserveProjection(FQuestTagComposer::StateNamespace);
 	WorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddUObject(this, &UQuestStateSubsystem::HandleWorldCleanup);
 }
 
@@ -999,6 +1004,10 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 
 bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot, EFactScope Scope)
 {
+	// Offline tooling can rebuild the indices without a world. A connected registry
+	// must have reserved its projection before changing either side of the snapshot.
+	auto* WorldState = GetGameInstance() ? GetGameInstance()->GetSubsystem<UWorldStateSubsystem>() : nullptr;
+	if (WorldState && !ProjectionKey.IsValid()) return false;
 	if (!FSimpleQuestSaveSnapshot::SupportsVersion(Snapshot.Version) || bApplyingSnapshot || bCapturingSnapshot) return false;
 	const TGuardValue<bool> Applying(bApplyingSnapshot, true);
 
@@ -1034,21 +1043,18 @@ bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snaps
 	
 	// The facts arrived in one bulk swap, which publishes no per-fact events. Anything keeping a standing claim about them
 	// re-checks now (the manager forwards this to its prerequisite rules).
-	if (UGameInstance* GI = GetGameInstance())
+	if (WorldState)
 	{
-		if (UWorldStateSubsystem* WorldState = GI->GetSubsystem<UWorldStateSubsystem>())
+		// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
+		TMap<FGameplayTag, int32> Facts;
+		Facts.Reserve(Snapshot.WorldFacts.Num());
+		for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
 		{
-			// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
-			TMap<FGameplayTag, int32> Facts;
-			Facts.Reserve(Snapshot.WorldFacts.Num());
-			for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
-			{
-				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
-				RestoredCount = FMath::Max(RestoredCount, Count);
-			}
-			if (Scope == EFactScope::QuestsAndShared) WorldState->RestoreSnapshot(ProjectionKey, Facts);
-			else WorldState->RestoreProjection(ProjectionKey, Facts);
+			int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
+			RestoredCount = FMath::Max(RestoredCount, Count);
 		}
+		if (Scope == EFactScope::QuestsAndShared) WorldState->RestoreSnapshot(ProjectionKey, Facts);
+		else WorldState->RestoreProjection(ProjectionKey, Facts);
 	}
 
 	OnSnapshotApplied.Broadcast();

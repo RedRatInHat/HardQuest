@@ -37,6 +37,10 @@ struct SIMPLEQUEST_API FQuestDeactivateRequestEvent : public FQuestEventBase
 	UPROPERTY(BlueprintReadWrite)
 	FQuestEventPayload Context;
 
+	/** A producer that already selected a placement must not expand that address a second time. */
+	UPROPERTY(Transient)
+	bool bExactPlacement = false;
+
 	UPROPERTY(Transient)
 	FQuestRunToken Run;
 };

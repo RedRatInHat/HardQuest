@@ -4607,9 +4607,21 @@ bool FQuestPolicyLifetimeTest::RunTest(const FString&)
 			[&Visits]() -> TUniquePtr<FQuestlineGraphTraversalPolicy> { return MakeUnique<FProbePolicy>(Visits); }));
 		ON_SCOPE_EXIT { Module.UnregisterTraversalPolicyFactory(); };
 		if (!StartFirst(*Source.Graph)) return false;
+		// Wiring the entry already calls the policy. Compile group destinations
+		// as well so the compiler must classify a real content node itself.
+		FGameplayTag Group;
+		const FString Name = FQuestTagComposer::ActivationGroupNamespace + UniqueName();
+		const FScopedFixtureGameplayTags Tags(TEXT("SimpleQuest"), TEXT("SimpleQuest"), {{Group, *Name}});
+		auto& Graph = *Source.Graph->QuestlineEdGraph;
+		auto* Listener = AddNode<UQuestlineNode_ActivationGroupExit>(Graph);
+		Listener->SetGroupTag(Group);
+		TArray<UQuestlineNode_Step*> Steps;
+		Graph.GetNodesOfClass(Steps);
+		if (Steps.Num() != 2 || !Wire(Listener, TEXT("Exit"), Steps[1], TEXT("Activate"))) return false;
 		auto* Policy = &Module.GetTraversalPolicy();
+		const int32 BeforeCompile = Visits;
 		TestTrue(TEXT("Compile using already open compiler"), OpenCompiler.Compile(Source.Graph));
-		TestTrue(TEXT("Classification reached registered implementation"), Visits > 0);
+		TestTrue(TEXT("Compilation reached registered classification"), Visits > BeforeCompile);
 		TestTrue(TEXT("One policy per configuration"), Policy == &Module.GetTraversalPolicy());
 	}
 	const int32 End = Visits;
@@ -5063,17 +5075,20 @@ bool FQuestGrantContractTest::RunTest(const FString&)
 {
 	using namespace QuestCompilePublicationTests;
 	using API = USimpleQuestBlueprintLibrary;
-	enum class ECase { Apply, Last, None, Two, Reject, Partial, ResetAfter, Broadcast };
+	enum class ECase { Apply, Last, None, Two, Reject, Partial, ResetAfter, Broadcast, MissingType, OptionalMissingType, Empty, ResetOnFailure };
 	const auto XP = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Reward.Experience"));
 	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
 	for (bool Final : {false, true})
-	for (auto Mode : {ECase::Apply, ECase::Last, ECase::None, ECase::Two, ECase::Reject, ECase::Partial, ECase::ResetAfter, ECase::Broadcast})
+	for (auto Mode : {ECase::Apply, ECase::Last, ECase::None, ECase::Two, ECase::Reject, ECase::Partial, ECase::ResetAfter, ECase::Broadcast, ECase::MissingType, ECase::OptionalMissingType, ECase::Empty, ECase::ResetOnFailure})
 	{
+		const bool MissingType = Mode == ECase::MissingType || Mode == ECase::ResetOnFailure;
+		const bool Invalid = MissingType || Mode == ECase::OptionalMissingType;
+		if (Final && (Invalid || Mode == ECase::Empty)) continue;
 		QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + UniqueName()));
 		Fixture.Graph->SetQuestlineID(UniqueName());
 		UEdGraph& Graph = *Fixture.Graph->QuestlineEdGraph;
 		auto* First = StartFirst(*Fixture.Graph);
-		const bool Required = Mode != ECase::Broadcast;
+		const bool Required = Mode != ECase::Broadcast && Mode != ECase::OptionalMissingType;
 		if (Final)
 		{
 			auto* Exit = AddNode<UQuestlineNode_Exit>(Graph);
@@ -5091,10 +5106,10 @@ bool FQuestGrantContractTest::RunTest(const FString&)
 			if (!Wire(First, TEXT("Any Outcome"), Grant, TEXT("Enter")) || !Wire(Grant, TEXT("Forward"), Steps[1], TEXT("Activate"))) return false;
 			for (int32 I = 0; I < (Mode == ECase::Partial ? 2 : 1); ++I)
 			{
-				auto* Reward = NewObject<UXPReward>(Grant);
+				UXPReward* Reward = Invalid ? NewObject<UQuestUnroutableReward>(Grant) : NewObject<UXPReward>(Grant);
 				Reward->RewardGuid = FGuid::NewGuid();
 				Reward->bRequiresApplication = Required;
-				FindFProperty<FIntProperty>(UXPReward::StaticClass(), TEXT("Amount"))->SetPropertyValue_InContainer(Reward, 10);
+				FindFProperty<FIntProperty>(UXPReward::StaticClass(), TEXT("Amount"))->SetPropertyValue_InContainer(Reward, Mode == ECase::Empty ? 0 : 10);
 				Grant->Rewards.Add(Reward);
 			}
 		}
@@ -5122,6 +5137,14 @@ bool FQuestGrantContractTest::RunTest(const FString&)
 		One->RejectAt = Mode == ECase::Reject ? 1 : Mode == ECase::Partial ? 2 : 0;
 		auto* Manager = Game.Instance->GetSubsystem<UQuestManagerSubsystem>();
 		Manager->OnRewardFailed.AddDynamic(One, &UQuestInventoryProbe::Failed);
+		if (Mode == ECase::ResetOnFailure)
+		{
+			One->AfterFailure = [&]
+			{
+				API::ResetQuestState(Game.World);
+				API::StartQuestline(Game.World, Fixture.Graph);
+			};
+		}
 		One->AfterApply = [&]
 		{
 			FSimpleQuestSaveSnapshot Partial;
@@ -5131,15 +5154,18 @@ bool FQuestGrantContractTest::RunTest(const FString&)
 		API::StartQuestline(Game.World, Fixture.Graph);
 		if (!Complete(Game, *Fixture.Graph, TEXT("First"), Solved, Actor)) return false;
 		const bool Reset = Mode == ECase::ResetAfter;
-		const bool Failure = Mode == ECase::None || Mode == ECase::Two || Mode == ECase::Reject || Mode == ECase::Partial;
-		const int32 Paid = !Failure || Mode == ECase::Partial ? 1 : 0;
+		const bool Failure = MissingType || Mode == ECase::None || Mode == ECase::Two || Mode == ECase::Reject || Mode == ECase::Partial;
+		const int32 Paid = (!Failure || Mode == ECase::Partial) && !Invalid && Mode != ECase::Empty ? 1 : 0;
 		const int32 Notified = Reset ? 0 : Paid;
 		TestEqual(TEXT("One committed effect per accepted item"), One->Balance + Two->Balance, Required ? 10 * Paid : 0);
 		TestEqual(TEXT("HUD listens via parent"), Hud->Grants, Notified);
 		TestEqual(TEXT("Two distinct exact listeners"), One->Grants + Two->Grants, 2 * Notified);
 		TestEqual(TEXT("Foreign actor sees nothing"), Foreign->Balance + Foreign->Grants, 0);
+		if (Mode == ECase::ResetOnFailure)
+			TestTrue(TEXT("Failure handler starts a fresh run, unreachable by the retired reward"), Game.IsActive(*Fixture.Graph, TEXT("First")));
 		TestEqual(TEXT("Exactly one explicit failure"), One->Failures.Num(), Failure ? 1 : 0);
 		if (Failure && One->Failures.Num()) TestEqual(TEXT("Failure reason"), One->Failures[0],
+			MissingType ? EQuestGrantResult::InvalidRewardType :
 			Mode == ECase::None ? EQuestGrantResult::MissingHandler : Mode == ECase::Two ? EQuestGrantResult::MultipleHandlers : EQuestGrantResult::Rejected);
 		if (Final)
 			TestEqual(TEXT("Terminal record remains committed unless reset"), Game.Instance->GetSubsystem<UQuestStateSubsystem>()->GetResolutionCount(Fixture.Graph->GetIdentityTag()), Reset ? 0 : 1);
@@ -5546,6 +5572,45 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestPendingFactTest, "SimpleQuest.Ownership.I
 bool FQuestPendingFactTest::RunTest(const FString&)
 {
 	using namespace QuestCompilePublicationTests;
+	// Simulate a separate module reserving the namespace before quests initialize.
+	// Filter by this game's outer so another PIE instance is never a participant.
+	using API = USimpleQuestBlueprintLibrary;
+	const auto Shared = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	{
+		TStrongObjectPtr<UGameInstance> Contender(NewObject<UGameInstance>(GEngine));
+		FGuid Other;
+		const auto Reservation = FCoreUObjectDelegates::OnObjectConstructed.AddLambda(
+			[Outer = Contender.Get(), &Other](UObject* Object)
+			{
+				if (!IsInGameThread() || !Object || Object->GetOuter() != Outer) return;
+				if (auto* Facts = Cast<UWorldStateSubsystem>(Object))
+					Other = Facts->ReserveProjection(FQuestTagComposer::StateNamespace);
+			});
+		AddExpectedError(TEXT("for quests. A world writer already owns an overlapping namespace."), EAutomationExpectedErrorFlags::Contains, 1);
+		Contender->InitializeStandalone();
+		FCoreUObjectDelegates::OnObjectConstructed.Remove(Reservation);
+		auto* Context = Contender->GetWorld();
+		ON_SCOPE_EXIT
+		{
+			Contender->Shutdown();
+			GEngine->DestroyWorldContext(Context);
+			Context->DestroyWorld(false);
+		};
+		auto* Registry = Contender->GetSubsystem<UQuestStateSubsystem>();
+		auto* Facts = Contender->GetSubsystem<UWorldStateSubsystem>();
+		if (!TestTrue(TEXT("The other module registered first"), Other.IsValid() && Registry && Facts)) return false;
+		Facts->AddFact(Shared);
+		const auto Session = Registry->GetSessionGeneration();
+		int32 Changes = 0;
+		const auto Watch = Facts->OnAnyFactChanged.AddLambda([&Changes] { ++Changes; });
+		API::ResetQuestState(Context);
+		TestFalse(TEXT("A failed reservation refuses Apply"), API::TryApplyQuestSnapshot(Context, FSimpleQuestSaveSnapshot{}));
+		Facts->OnAnyFactChanged.Remove(Watch);
+		TestEqual(TEXT("No session replacement"), Registry->GetSessionGeneration(), Session);
+		TestEqual(TEXT("No changes were published"), Changes, 0);
+		TestEqual(TEXT("Shared progress survives both requests"), Facts->GetFactValue(Shared), 1);
+	}
+
 	const FQuestWorld Game;
 	auto* World = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
 	auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
@@ -5566,6 +5631,33 @@ bool FQuestPendingFactTest::RunTest(const FString&)
 	}
 	TestTrue(TEXT("Unrelated restore preserves the value"), World->HasFact(Tag));
 	TestTrue(TEXT("Unrelated restore also preserves its delivery"), Observed);
+	for (const auto& Conflict : {Prefix, Prefix + TEXT("Child."), FString(TEXT("SimpleQuest.Automation."))})
+	{
+		World->RestoreFacts({{Shared, 2}});
+		const auto FailedWriter = World->ReserveProjection(Conflict);
+		TestFalse(TEXT("Conflicting registration is rejected"), FailedWriter.IsValid());
+		for (const auto Rejected : {FailedWriter, FGuid::NewGuid()})
+		{
+			World->RestoreProjection(Rejected, {});
+			TestEqual(TEXT("A rejected writer cannot clear shared progress"), World->GetFactValue(Shared), 2);
+			World->RestoreSnapshot(Rejected, {{Shared, 5}});
+			TestEqual(TEXT("A rejected writer cannot replace the shared snapshot"), World->GetFactValue(Shared), 2);
+			TestEqual(TEXT("The registered owner's contribution survives"), World->GetFactValue(Tag), 1);
+		}
+	}
+	World->RestoreFacts({});
+	TestFalse(TEXT("The shared restore API still owns shared facts"), World->HasFact(Shared));
+	World->AddFact(Shared);
+	FSimpleQuestSaveSnapshot Checkpoint;
+	if (!TestEqual(TEXT("Capture with independent writers"), USimpleQuestBlueprintLibrary::TryCaptureWithoutAdvancing(Game.World, Checkpoint),
+		EQuestSnapshotCaptureResult::Captured)) return false;
+	USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+	TestTrue(TEXT("Quest reset preserves both neighbours"), World->HasFact(Shared) && World->HasFact(Tag));
+	World->ClearFact(Shared);
+	World->CommitProjection(Writer, {Tag}, 1);
+	if (!RestoreChecked(*this, Game.World, Checkpoint)) return false;
+	TestTrue(TEXT("Load replaces shared facts but preserves the other writer's current contribution"),
+		World->GetFactValue(Shared) == 1 && World->GetFactValue(Tag) == 2);
 	return !HasAnyErrors();
 }
 

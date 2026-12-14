@@ -208,6 +208,12 @@ EQuestGrantResult UQuestManagerSubsystem::DeliverReward(FRewardAuthority, FQuest
         OnRewardFailed.Broadcast(Grant, Reason);
         return Reason;
     };
+    if (!Grant.RewardType.IsValid())
+    {
+        UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Reward %s at %s produced a grant without a type."),
+            *Grant.RewardGuid.ToString(), *Grant.OriginTag.ToString());
+        return bRequired ? Failure(EQuestGrantResult::InvalidRewardType) : EQuestGrantResult::Skipped;
+    }
     TArray<TWeakObjectPtr<UQuestRewardRecipientComponent>> Observers;
     TWeakObjectPtr<UQuestRewardRecipientComponent> Handler;
     const auto Present = [&](const TWeakObjectPtr<UQuestRewardRecipientComponent>& Candidate)
@@ -282,7 +288,8 @@ bool UQuestManagerSubsystem::AllowsGameplayCommand(const FQuestEventPayload* Ori
 bool UQuestManagerSubsystem::AllowsReplacement() const
 {
     const auto* State = QuestStateSubsystem.Get();
-    return !State || (!State->bApplyingSnapshot && !(State->Delivery && State->Delivery->bCleanupOnly));
+    // Local advancement holds are also valid on a detached manager. A bound state must own its projection.
+    return !State || (State->ProjectionKey.IsValid() && !State->bApplyingSnapshot && !(State->Delivery && State->Delivery->bCleanupOnly));
 }
 
 FQuestCommandTicket UQuestManagerSubsystem::Issue(FIssuedAction Action)
@@ -368,8 +375,18 @@ void UQuestManagerSubsystem::RequestDeactivation(FGameplayTag Tag, const FQuestE
 
 void UQuestManagerSubsystem::RequestReplayReset(FGameplayTag Tag)
 {
+    RequestReset(Tag, EMutationScope::RegisteredTarget);
+}
+
+void UQuestManagerSubsystem::RequestPlacementReplayReset(FGameplayTag PlacementTag)
+{
+    RequestReset(PlacementTag, EMutationScope::ExactPlacement);
+}
+
+void UQuestManagerSubsystem::RequestReset(FGameplayTag Tag, EMutationScope Scope)
+{
     if (!AllowsGameplayCommand()) return;
-    if (const FGameplayTag Address = ResolveSingleCanonicalForMutation(Tag); Address.IsValid())
+    if (const FGameplayTag Address = ResolveSingleCanonicalForMutation(Tag, Scope); Address.IsValid())
         ResetQuestRunState(Address);
 }
 
@@ -525,10 +542,9 @@ bool UQuestManagerSubsystem::ApplySession(const FSimpleQuestSaveSnapshot& Source
     if (!QuestStateSubsystem->ReplaceRegistry(Snapshot)) return false;
     RejectedSnapshot.Reset();
     const auto Generation = GetSessionGeneration();
-    StashPendingRestore(Snapshot);
-    if (Generation != GetSessionGeneration()) return false;
+    if (!StageRestore(Snapshot)) return false;
     if (OnTravel) ArmRestoreOnNextLevelLoad();
-    return true;
+    return Generation == GetSessionGeneration();
 }
 
 bool UQuestManagerSubsystem::IsRestoreComplete() const
@@ -538,8 +554,8 @@ bool UQuestManagerSubsystem::IsRestoreComplete() const
 
 EQuestSnapshotCaptureResult UQuestManagerSubsystem::SnapshotReadiness() const
 {
-    if (!QuestStateSubsystem || !RejectedSnapshot.IsEmpty() || !Restore.Failed.IsEmpty()) return EQuestSnapshotCaptureResult::Unavailable;
-    if (QuestStateSubsystem->bApplyingSnapshot || OperationDepth || bReplayingParkedActivations
+    if (!QuestStateSubsystem || !QuestStateSubsystem->ProjectionKey.IsValid() || !RejectedSnapshot.IsEmpty() || !Restore.Failed.IsEmpty()) return EQuestSnapshotCaptureResult::Unavailable;
+    if (QuestStateSubsystem->bApplyingSnapshot || RestoreDraft || OperationDepth || bReplayingParkedActivations
         || !DeactivationCascades.IsEmpty() || !ChainRecursionTags.IsEmpty() || Restore.IsBusy() || !PendingQuestlineStarts.IsEmpty())
         return EQuestSnapshotCaptureResult::Busy;
     if (Restore.HasUnclaimedWork() || !Restore.Failure.IsEmpty()) return EQuestSnapshotCaptureResult::Unavailable;
@@ -580,6 +596,9 @@ EQuestSnapshotCaptureResult UQuestManagerSubsystem::TryCaptureState(FSimpleQuest
     auto Candidate = QuestStateSubsystem->ReadRegistry();
     if (!CaptureObligations(Candidate)) return EResult::Unavailable;
     const TGuardValue<const FCaptureWork*> Scope(ActiveCaptureWork, &Candidate.RequiredPlacements);
+    Candidate.DeferredActivations = CaptureDeferredActivations();
+    // A subclass may have ended a run. Validate the read before consulting its old obligations.
+    if (Session != GetSessionGeneration() || Revision != StateRevision) return EResult::Busy;
     CaptureDeferredQuestState(Candidate);
     Candidate.ObjectiveStates = CaptureObjectiveStates();
     if (const auto Status = SnapshotReadiness(); Status != EResult::Captured) return Status;
@@ -607,6 +626,7 @@ void UQuestManagerSubsystem::Initialize(FSubsystemCollectionBase& Collection)
     {
         WorldState = GameInstance->GetSubsystem<UWorldStateSubsystem>();
         QuestStateSubsystem = GameInstance->GetSubsystem<UQuestStateSubsystem>();
+        if (!QuestStateSubsystem || !QuestStateSubsystem->ProjectionKey.IsValid()) return;
         QuestSignalSubsystem = GameInstance->GetSubsystem<USignalSubsystem>();
         if (QuestStateSubsystem)
         {
@@ -979,6 +999,8 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
             RegisterLoadedNodeInstance(Pair.Key, Instance);
             RegisteredQuestlines.FindChecked(Graph).NodeKeys.Add(Pair.Key);
             RegisteredNodeOwners.Add(Instance, {RootIdentity, RootPath, Graph});
+            AdoptPlacementBlock(*Instance);
+            if (Session != GetSessionGeneration()) return;
             Instance->RegisterWithGameInstance(GetGameInstance());
             // Subscriptions are installed after indexing the whole placement.
             Instance->OnNodeCompleted.BindDynamic(this, &UQuestManagerSubsystem::HandleOnNodeCompleted);
@@ -1093,19 +1115,76 @@ bool UQuestManagerSubsystem::QueryObjectiveAt(FGameplayTag Address, UQuestObject
     return Node != nullptr;
 }
 
-FGameplayTag UQuestManagerSubsystem::ResolveSingleCanonicalForMutation(FGameplayTag InputTag) const
+FGameplayTag UQuestManagerSubsystem::ResolveSingleCanonicalForMutation(FGameplayTag InputTag, EMutationScope Scope) const
 {
     if (!InputTag.IsValid() || !QuestStateSubsystem) return FGameplayTag();
 
-    const TArray<FGameplayTag> Canonicals = QuestStateSubsystem->ResolveCanonicalTags(InputTag);
-    if (Canonicals.Num() == 1) return Canonicals[0];
+    const auto Registered = [this](FGameplayTag Tag)
+    {
+        return LoadedNodeInstances.Contains(Tag.GetTagName()) || LiveGraphsByIdentity.Contains(Tag);
+    };
+    if (Scope == EMutationScope::ExactPlacement)
+        return Registered(InputTag) ? InputTag : FGameplayTag();
 
-    UE_LOG(LogSimpleQuestActivation, Warning,
-        TEXT("Mutation request on '%s' resolves to %d placements - class-channel mutations are instance-specific; "
-             "address a single placement by its contextual tag. Request ignored."),
-        *InputTag.ToString(),
-        Canonicals.Num());
-    return FGameplayTag();
+    // The catalog includes the query tag itself and aliases from unloaded graphs.
+    // Only registered placements can compete for a single-target operation.
+    FGameplayTag Recipient;
+    for (const auto Address : QuestStateSubsystem->ResolveCanonicalTags(InputTag))
+    {
+        if (!Registered(Address)) continue;
+        if (Recipient.IsValid())
+        {
+            UE_LOG(LogSimpleQuestActivation, Warning,
+                TEXT("Mutation request on '%s' resolves to multiple placements ('%s', '%s'). Use an exact contextual tag."),
+                *InputTag.ToString(), *Recipient.ToString(), *Address.ToString());
+            return {};
+        }
+        Recipient = Address;
+    }
+    // A durable command can arrive before its owner. Loading a related graph
+    // must not redirect a repeated command (or its inverse) to that graph.
+    if (Scope == EMutationScope::PersistentAddress) return InputTag;
+    return Recipient.IsValid() ? Recipient : InputTag;
+}
+
+bool UQuestManagerSubsystem::HasUnclaimedBlock(FGameplayTag Address) const
+{
+    if (!WorldState || !Address.IsValid()) return false;
+    const auto Fact = FQuestTagComposer::ResolveStateFactTag(Address, EQuestStateLeaf::Blocked);
+    int32 Count = Fact.IsValid() ? WorldState->GetFactValue(Fact) : 0;
+    if (Count <= 0) return false;
+
+    // A pre-registration write contributes only at its exact address. Every
+    // registered placement can also contribute one unit there via an alias.
+    for (const auto& Pair : RegisteredNodeOwners)
+    {
+        if (!Pair.Value.bBlocked) continue;
+        const auto* Other = Pair.Key.Get();
+        if (Other && (Other->GetContextualTag() == Address || Other->GetAssetScopedAliasTags().Contains(Address)
+            || Other->GetLinkedInnerIdentityTag() == Address))
+        {
+            if (--Count == 0) return false;
+        }
+    }
+    return true;
+}
+
+void UQuestManagerSubsystem::AdoptPlacementBlock(const UQuestNodeBase& Node)
+{
+    auto& Owner = RegisteredNodeOwners.FindChecked(&Node);
+    const auto Tag = Node.GetContextualTag();
+    if (Restore.Schema >= 3 && Restore.Roots.Contains(Owner.SaveRoot))
+    {
+        // All perspectives of saved owners have already been restored together.
+        Owner.bBlocked = Restore.BlockedPlacements.Contains(GetNodeSaveKey(Node));
+        return;
+    }
+    if (!HasUnclaimedBlock(Tag)) return;
+    Owner.bBlocked = true;
+    auto Additional = GetStateFactsAcrossPerspectives(Tag, EQuestStateLeaf::Blocked);
+    Additional.Remove(FQuestTagComposer::ResolveStateFactTag(Tag, EQuestStateLeaf::Blocked));
+    if (!Additional.IsEmpty())
+        WorldState->CommitProjection(QuestStateSubsystem->ProjectionKey, Additional, 1);
 }
 
 TArray<FGameplayTag> UQuestManagerSubsystem::GetStateFactsAcrossPerspectives(FGameplayTag CanonicalTag, EQuestStateLeaf Leaf) const
@@ -1153,6 +1232,7 @@ bool* UQuestManagerSubsystem::PlacementContribution(FGameplayTag Tag, EQuestStat
 bool UQuestManagerSubsystem::HasPlacementFact(FGameplayTag Tag, EQuestStateLeaf Leaf) const
 {
     if (const auto* Local = const_cast<UQuestManagerSubsystem*>(this)->PlacementContribution(Tag, Leaf)) return *Local;
+    if (Leaf == EQuestStateLeaf::Blocked) return HasUnclaimedBlock(Tag);
     return FQuestLifecycleQuery::ProbeLeaf(WorldState, Tag, Leaf);
 }
 
@@ -1517,9 +1597,7 @@ void UQuestManagerSubsystem::ResetQuestState()
 
     // And nothing is left staged to restore over it on the next level load.
     RejectedSnapshot.Reset();
-    StashPendingRestore({}, {}, {});
-    FinishRestoringRoles();
-    DisarmRestoreOnNextLevelLoad();
+    if (!StageRestore(FSimpleQuestSaveSnapshot{})) return;
 
     UE_LOG(LogSimpleQuestActivation, Log,
         TEXT("ResetQuestState: SimpleQuest is at a new game - no quest facts, no history, quest time zero, no restore staged."));
@@ -1527,6 +1605,10 @@ void UQuestManagerSubsystem::ResetQuestState()
 
 void UQuestManagerSubsystem::HandleSnapshotApplying()
 {
+    // Reset may warm listeners during OnSnapshotApplied, before the new snapshot is staged.
+    // They must not see the previous generation's saved owners.
+    DisarmRestoreOnNextLevelLoad();
+    Restore = FQuestRestoreOperation{};
     Admission.Reset();
     IssuedActions.Reset();
     PendingQuestlineStarts.Reset();
@@ -2727,7 +2809,6 @@ TMap<FGuid, FQuestObjectiveRuntimeContext> UQuestManagerSubsystem::CaptureDeferr
 
 void UQuestManagerSubsystem::CaptureDeferredQuestState(FSimpleQuestSaveSnapshot& Snapshot) const
 {
-    Snapshot.DeferredActivations = CaptureDeferredActivations();
     Snapshot.DeferredEntryQueues.Reset();
     Snapshot.DeferredCompletions.Reset();
     FSimpleQuestSaveSnapshot Standalone;
@@ -2757,9 +2838,19 @@ void UQuestManagerSubsystem::CaptureDeferredQuestState(FSimpleQuestSaveSnapshot&
     }
 }
 
-void UQuestManagerSubsystem::StashPendingRestore(const FSimpleQuestSaveSnapshot& Snapshot)
+bool UQuestManagerSubsystem::StageRestore(const FSimpleQuestSaveSnapshot& Snapshot)
 {
-    StashPendingRestore(Snapshot.ActiveGraphs, Snapshot.DeferredActivations, Snapshot.ObjectiveStates);
+    // Each invocation has its own destination, even if an override resets or
+    // loads the world before calling Super. Only the surviving operation commits.
+    const auto Session = GetSessionGeneration();
+    FQuestRestoreOperation Draft;
+    {
+        TGuardValue<FQuestRestoreOperation*> Scope(RestoreDraft, &Draft);
+        StashPendingRestore(Snapshot.ActiveGraphs, Snapshot.DeferredActivations, Snapshot.ObjectiveStates);
+    }
+    if (Session != GetSessionGeneration()) return false;
+    DisarmRestoreOnNextLevelLoad();
+    Restore = MoveTemp(Draft);
     Restore.Schema = Snapshot.Version;
     Restore.Required = Snapshot.RequiredPlacements;
     Restore.BlockedPlacements = Snapshot.BlockedPlacements;
@@ -2769,6 +2860,7 @@ void UQuestManagerSubsystem::StashPendingRestore(const FSimpleQuestSaveSnapshot&
     Restore.Queues = Snapshot.DeferredEntryQueues;
     Restore.Completions = Snapshot.DeferredCompletions;
     if (Restore.Pending.IsEmpty()) FinishRestoringRoles();
+    return Session == GetSessionGeneration();
 }
 
 TMap<FGuid, FSimpleQuestObjectiveSaveState> UQuestManagerSubsystem::CaptureObjectiveStates() const
@@ -4795,13 +4887,11 @@ void UQuestManagerSubsystem::HandleActivationRequest(FGameplayTag Channel, const
 void UQuestManagerSubsystem::HandleBlockRequest(FGameplayTag Channel, const FQuestBlockRequestEvent& Event)
 {
     if (!AllowsGameplayCommand(&Event.Context)) return;
-    // Resolve input to canonical so the Blocked fact is written at the perspective queries alias-walk to find.
-    // Without this, an alias-form input writes State.<alias>.Blocked which no query touches, and the quest
-    // appears unblocked everywhere despite the request succeeding.
-    const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag());
+    // Bind the target once, before publishing any events that may replace the running objective.
+    const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag(),
+        Event.bExactPlacement ? EMutationScope::ExactPlacement : EMutationScope::PersistentAddress);
     if (!QuestTag.IsValid() || !WorldState) return;
-    const UQuestNodeBase* Node = LoadedNodeInstances.FindRef(QuestTag.GetTagName());
-    const FQuestRunToken Run = CaptureRun(Node ? GetRunRoot(*Node) : LiveGraphsByIdentity.FindRef(QuestTag).Get());
+    const FQuestRunToken Run = ObservePlacement(QuestTag);
 
     const FQuestStateChange Updating(this);
     // Block-side: idempotency guard at canonical perspective. Symmetric with the already-deactivated guard in
@@ -4824,9 +4914,11 @@ void UQuestManagerSubsystem::HandleBlockRequest(FGameplayTag Channel, const FQue
     }
 
     // A live target can still be interrupted if it was already blocked. Both phases belong to the same run.
-    if (Event.bAlsoDeactivate && QuestSignalSubsystem)
+    if (Event.bAlsoDeactivate && QuestSignalSubsystem && (Run.Node.IsValid() || Run.Root.IsValid()))
     {
         FQuestDeactivateRequestEvent Request(QuestTag, Event.Source, Event.Context);
+        // A follow-up continues the original command, including its target and activation lifetime.
+        Request.bExactPlacement = true;
         Request.Run = Run;
         QuestSignalSubsystem->PublishMessage(Tag_Channel_QuestDeactivateRequest, Request);
         UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("HandleBlockRequest: '%s' - bAlsoDeactivate=true → published DeactivateRequest"),
@@ -4838,7 +4930,8 @@ void UQuestManagerSubsystem::HandleClearBlockRequest(FGameplayTag Channel, const
 {
     if (!AllowsGameplayCommand(&Event.Context)) return;
     // Resolve input to canonical so the Blocked-fact clear lands at the perspective the write went to.
-    const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag());
+    const FGameplayTag QuestTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag(),
+        Event.bExactPlacement ? EMutationScope::ExactPlacement : EMutationScope::PersistentAddress);
     if (!QuestTag.IsValid() || !WorldState) return;
 
     // Symmetric with the already-blocked guard in HandleBlockRequest. Also gates FQuestUnblockedEvent broadcast
@@ -5414,7 +5507,8 @@ void UQuestManagerSubsystem::HandleNodeDeactivationRequest(FGameplayTag Channel,
     // Resolve input to canonical so SetQuestDeactivated's IsActiveLifecycle / fact-write paths target the
     // perspective state facts were actually written under. BP callers (DeactivateQuest helper) may pass any
     // perspective form; state lives at the canonical ContextualTag of the underlying instance.
-    const FGameplayTag CanonicalTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag());
+    const FGameplayTag CanonicalTag = ResolveSingleCanonicalForMutation(Event.GetQuestTag(),
+        Event.bExactPlacement ? EMutationScope::ExactPlacement : EMutationScope::RegisteredTarget);
     if (CanonicalTag.IsValid()) SetQuestDeactivated(CanonicalTag, Event.Source, Event.Context);
 }
 

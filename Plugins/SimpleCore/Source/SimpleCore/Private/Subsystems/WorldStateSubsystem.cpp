@@ -144,7 +144,8 @@ void UWorldStateSubsystem::GetFactsMatching(const FGameplayTag Channel, const ES
 
 void UWorldStateSubsystem::RestoreFacts(const TMap<FGameplayTag, int32>& InFacts)
 {
-	RestoreProjection({}, InFacts);
+	// Only the public shared-data operation may use the unreserved namespace.
+	ReplaceFacts({}, InFacts, false);
 }
 
 FGuid UWorldStateSubsystem::WriterFor(FGameplayTag Key) const
@@ -166,12 +167,12 @@ FGuid UWorldStateSubsystem::ReserveProjection(const FString& Prefix)
 
 void UWorldStateSubsystem::RestoreProjection(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot)
 {
-	ReplaceFacts(Writer, Snapshot, false);
+	if (Writer.IsValid()) ReplaceFacts(Writer, Snapshot, false);
 }
 
 void UWorldStateSubsystem::RestoreSnapshot(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot)
 {
-	ReplaceFacts(Writer, Snapshot, true);
+	if (Writer.IsValid()) ReplaceFacts(Writer, Snapshot, true);
 }
 
 void UWorldStateSubsystem::ReplaceFacts(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot, bool bIncludeShared)

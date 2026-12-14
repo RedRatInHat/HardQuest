@@ -4,6 +4,28 @@ Each game instance admits commands against its own session. A route selects one 
 
 The manager commits contributions, history and effect recipients before notifying observers. EndRun does not undo an accepted result. Reset invalidates undelivered effects. A synchronous effect has a distinct delivery identity. Capture is unavailable during delivery. Restoring a session is one operation even when several clients attach the same graph. Reconstruction requires both directions of the ownership relation, per-placement input, pending work and sufficient objective progress for the same next command.
 
+## Addressing a step
+
+A loaded placement counts even while idle. An asset catalog entry supplies aliases for queries but does not add a command target. A single-target mutation with multiple registered candidates fails before any writes. For linked instances pass the contextual tag. Group activation still captures its recipients at admission.
+
+A standalone step can share its name with the query alias of an embedded copy. Use `SetQuestPlacementBlocked(World, Address, bBlocked)` or `ResetQuestPlacementRunState(World, Address)` to name a registered placement explicitly. These calls never select a neighbouring copy, create a pending record or start a graph. The Blueprint block operation leaves an active objective in place. A native block request with `bAlsoDeactivate` continues at the selected address, provided the same activation is still current. Reset keeps history and refuses a live step.
+
+Use `SetQuestBlocked` and `ClearQuestBlocked` for a restriction that can precede registration. With no registered owner at that address, a single linked copy cannot claim the direct address. Once multiple placements match, the legacy call refuses the ambiguous request. Use the exact operation to retire the standalone block.
+
+A block installed before registration immediately contributes at its exact address. On registration the manager accounts for existing contributions from other copies, adopts the outstanding block and publishes only newly discovered perspectives. Clearing the block does not replay a refused command. Schema 3 already carries the fact counts and the identities of blocked registered placements. No slot conversion is required.
+
+## Native manager overrides
+
+Select a subclass in Project Settings > Plugins > Simple Quest > Quest Manager. Rebuild native consumers against the current headers. Keep the upstream argument lists and call Super once when retaining the built-in behavior. Use the three-argument `StashPendingRestore` hook to observe graphs, deferred activations and objective progress. The manager stages those collections for one session and attaches placement and completion metadata before publishing the restore. A nested reset or load supersedes the caller, including when triggered before Super. Treat the incoming arrays as borrowed for the duration of the call.
+
+Keep capture hooks free of side effects. If a hook retires a pending completion, capture returns `Busy` with an invalid snapshot. The next read starts from current obligations.
+
+## Reward and world ownership
+
+A required grant without a type stops the forward path. The failure delegate receives `InvalidRewardType` once. An optional unroutable grant can be skipped. A reward that produced no grant has no delivery to report.
+
+Only the owner of a reserved namespace can restore its facts. Use `RestoreFacts` for shared facts. A manager connected to a world with a failed reservation cannot apply a snapshot or reset the registry. A detached editor registry can still rebuild its own indices.
+
 ## Integrating a game
 
 * Give each root and placement a stable identity. Use `GetActiveObjectiveForTag` for an exact address and `GetActiveObjectivePlacements` on the state subsystem for a list. When an alias resolves to several destinations, address a specific placement for a single-target mutation.

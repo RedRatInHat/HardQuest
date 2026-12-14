@@ -160,7 +160,10 @@ SimpleQuest.Ordering.SortIsIndependentOfInputOrder
 SimpleQuest.Ordering.UnstartedDoesNotCompareOnArrival
 SimpleQuest.Ownership.Access
 SimpleQuest.Ownership.Contributions
+SimpleQuest.Ownership.CrossBoundary.AddressedReplay
 SimpleQuest.Ownership.CrossBoundary.BlockIsolation
+SimpleQuest.Ownership.CrossBoundary.EarlyBlock
+SimpleQuest.Ownership.CrossBoundary.ManagerExtension
 SimpleQuest.Ownership.CrossBoundary.RegisteredCheckpoint
 SimpleQuest.Ownership.CrossBoundary.SharedRule
 SimpleQuest.Ownership.CrossBoundary.SignalRequest

@@ -3476,7 +3476,7 @@ bool FQuestConditionUndo::RunTest(const FString& Parameters)
 		TestNull(TEXT("Undo removes third condition"), Gate->FindPin(TEXT("Condition_2")));
 		TestEqual(TEXT("Undo leaves preceding user action in place"), Marker->NodePosX, X + 160);
 		if (!TestTrue(TEXT("Redo add condition"), GEditor->RedoTransaction())) return;
-		if (!Gate->FindPin(TEXT("Condition_2"))) return;
+		if (!TestNotNull(TEXT("Redo restores the third condition"), Gate->FindPin(TEXT("Condition_2")))) return;
 		const auto* Schema = Graph->GetSchema();
 		TArray<UEdGraphNode*> Sources;
 		for (int32 Index = 0; Index < 3; ++Index)

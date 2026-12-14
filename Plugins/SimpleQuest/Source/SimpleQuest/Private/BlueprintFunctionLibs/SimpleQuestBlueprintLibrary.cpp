@@ -204,6 +204,31 @@ void USimpleQuestBlueprintLibrary::ClearQuestBlocked(const UObject* WorldContext
     }
 }
 
+void USimpleQuestBlueprintLibrary::SetQuestPlacementBlocked(const UObject* WorldContext, FGameplayTag PlacementTag,
+	bool bBlocked, const FQuestEventPayload& Payload)
+{
+	auto* Signals = GetSignalSubsystem(WorldContext);
+	if (!Signals) return;
+	if (bBlocked)
+	{
+		FQuestBlockRequestEvent Request(PlacementTag, EDeactivationSource::External, Payload);
+		Request.bExactPlacement = true;
+		Signals->PublishMessage(Tag_Channel_QuestBlockRequest, Request);
+	}
+	else
+	{
+		FQuestClearBlockRequestEvent Request(PlacementTag, EDeactivationSource::External, Payload);
+		Request.bExactPlacement = true;
+		Signals->PublishMessage(Tag_Channel_QuestClearBlockRequest, Request);
+	}
+}
+
+void USimpleQuestBlueprintLibrary::ResetQuestPlacementRunState(const UObject* WorldContext, FGameplayTag PlacementTag)
+{
+	if (auto* Manager = GetQuestManagerSubsystem(WorldContext))
+		Manager->RequestPlacementReplayReset(PlacementTag);
+}
+
 void USimpleQuestBlueprintLibrary::ResetQuestRunState(const UObject* WorldContext, FGameplayTag QuestTag)
 {
     if (UQuestManagerSubsystem* Manager = GetQuestManagerSubsystem(WorldContext))
