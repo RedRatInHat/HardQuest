@@ -209,7 +209,8 @@ protected:
 	virtual void HandleFactRemoved(FGameplayTag Channel, const FWorldStateFactRemovedEvent& Event);
 
 	/** Subscribe ONE entry and catch it up, capturing its handles. Shared by registration and the runtime add path. */
-	void RegisterSingleObservedFact(const FGameplayTag& FactTag, const FObservedFactSettings& Settings, bool Replay = true);
+	void RegisterSingleObservedFact(const FGameplayTag& FactTag, const FObservedFactSettings& Settings);
+	void SubscribeObservedFact(const FGameplayTag& FactTag, const FObservedFactSettings& Settings, bool Replay);
 	void ReplayFact(const FGameplayTag& Key, const FObservedFactSettings& Settings, FDelegateHandle Handle);
 	TMap<FGameplayTag, FObservedFactSettings> InstalledFacts;
 	// Facts and quests share the algorithm but each collection owns its own replay.

@@ -110,10 +110,13 @@ void UTypewriterTextBlock::Reveal(bool bInstant)
     DisplayString = FullString.Left(CharacterIndex);
     SetText(bComplete ? Lines[0].Text : FText::FromString(DisplayString));
     if (!Current(Expected)) return;
+    // Arm the next tick before notifying observers. A pause or a delay edit in
+    // OnCharAdded then owns the timer, including the very next character.
+    if (!bComplete) Schedule(Delay);
     if (bUseTypewriterEffect && CharacterIndex > StartIndex)
         OnCharAdded.Broadcast(FullString.Mid(StartIndex, CharacterIndex - StartIndex));
     if (!Current(Expected) || bIsPaused || Phase != EPhase::Revealing) return;
-    if (!bComplete) { Schedule(Delay); return; }
+    if (!bComplete) return;
     Phase = EPhase::Dwell;
     // End observers may pause, replace or advance this line. They must see a complete phase.
     Schedule(NextTextDelay);

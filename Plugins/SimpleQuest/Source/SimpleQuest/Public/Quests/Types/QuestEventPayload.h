@@ -27,10 +27,6 @@ struct SIMPLEQUEST_API FQuestEventPayload : public FQuestContextBase
 	UPROPERTY(BlueprintReadOnly)
 	FQuestNodeInfo NodeInfo;
 
-	/** One live Step start, one specific cancellation. Never serialized, reminted or redirected. */
-	UPROPERTY(Transient, BlueprintReadOnly)
-	FQuestCommandTicket Cancellation;
-
 	/**
 	 * The trigger that caused this event, when applicable. For completion events, populated with the trigger
 	 * context that resolved the objective. For events with no triggering action (top-level entries, lifecycle
@@ -46,4 +42,8 @@ struct SIMPLEQUEST_API FQuestEventPayload : public FQuestContextBase
 	 */
 	UPROPERTY(BlueprintReadOnly)
 	EQuestEventDelivery Delivery = EQuestEventDelivery::Live;
+
+	/** One live Step start, one specific cancellation. Never serialized, reminted or redirected. */
+	UPROPERTY(Transient, BlueprintReadOnly)
+	FQuestCommandTicket Cancellation;
 };

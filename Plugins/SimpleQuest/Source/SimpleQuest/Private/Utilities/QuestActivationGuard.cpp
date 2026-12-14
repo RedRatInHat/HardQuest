@@ -61,6 +61,17 @@ namespace FQuestActivationGuard
         FGameplayTag NodeTag,
         FGameplayTag IncomingOutcomeTag,
         bool bBypassGiverGate,
+        bool bHasRegisteredGiver)
+{
+	return EvaluatePlacement(WS, Instance, NodeTag, IncomingOutcomeTag, bBypassGiverGate, bHasRegisteredGiver, NAME_None, {});
+}
+
+EQuestActivationGuardDecision EvaluatePlacement(
+        const UWorldStateSubsystem* WS,
+        const UQuestNodeBase* Instance,
+        FGameplayTag NodeTag,
+        FGameplayTag IncomingOutcomeTag,
+        bool bBypassGiverGate,
         bool bHasRegisteredGiver, FName IncomingSourceTag,
 		TFunction<bool(FGameplayTag, EQuestStateLeaf)> Placement)
     {

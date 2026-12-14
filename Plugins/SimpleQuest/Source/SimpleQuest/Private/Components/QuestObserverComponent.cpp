@@ -307,7 +307,7 @@ void UQuestObserverComponent::RegisterQuestObserver()
 	const auto Ordered = OrderedQuestKeys(ObservedTags);
 	ReconcileObservers(QuestPass, Ordered, ObservedTags, InstalledQuests, SubscriptionHandlesByTag,
 		[this](auto Key) { UnregisterSingleObservedTag(Key); },
-		[this](auto Key, auto Settings) { RegisterSingleObservedTag(Key,Settings,false); },
+		[this](auto Key, auto Settings) { SubscribeObservedTag(Key,Settings,false); },
 		[this](auto Key, auto Settings, auto)
 		{
 			auto* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
@@ -344,7 +344,12 @@ void UQuestObserverComponent::RemoveObservedTag(FGameplayTag QuestTag)
 	}
 }
 
-void UQuestObserverComponent::RegisterSingleObservedTag(const FGameplayTag& QuestTag, const FObservedQuestEventSettings& Settings, bool Replay)
+void UQuestObserverComponent::RegisterSingleObservedTag(const FGameplayTag& QuestTag, const FObservedQuestEventSettings& Settings, TSet<FGameplayTag>* CaughtUpThisPass)
+{
+	SubscribeObservedTag(QuestTag, Settings, true, CaughtUpThisPass);
+}
+
+void UQuestObserverComponent::SubscribeObservedTag(const FGameplayTag& QuestTag, const FObservedQuestEventSettings& Settings, bool Replay, TSet<FGameplayTag>* CaughtUpThisPass)
 {
 	if (!SignalSubsystem || !QuestTag.IsValid()) return;
 
@@ -383,7 +388,7 @@ void UQuestObserverComponent::RegisterSingleObservedTag(const FGameplayTag& Ques
 	if (Settings.bObserveUnblocked)        Handles.Add(SignalSubsystem->SubscribeMessage<FQuestUnblockedEvent>(QuestTag, this, &UQuestObserverComponent::HandleQuestUnblocked, Settings.Routing));
 	if (Settings.bObserveProgressRefused)  Handles.Add(SignalSubsystem->SubscribeMessage<FQuestProgressRefusedEvent>(QuestTag, this, &UQuestObserverComponent::HandleQuestProgressRefused, Settings.Routing));
 
-	if (Replay) CatchUpSingleTag(QuestTag, Settings, WorldState, StateSubsystem);
+	if (Replay) CatchUpSingleTag(QuestTag, Settings, WorldState, StateSubsystem, CaughtUpThisPass);
 }
 
 void UQuestObserverComponent::CatchUpSingleTag(const FGameplayTag& QuestTag, const FObservedQuestEventSettings& Settings, UWorldStateSubsystem* WorldState, UQuestStateSubsystem* QuestState, TSet<FGameplayTag>* CaughtUpThisPass)

@@ -165,7 +165,7 @@ void UQuestTriggerComponent::RebuildProjection(const UQuestStateSubsystem& Regis
 		for (const auto Tag : Registry.GetActiveObjectivePlacements(Watched))
 		{
 			WatchPlacement(Tag);
-			const auto* Objective = Registry.GetActiveObjectiveForTag(Tag);
+			const auto* Objective = Registry.GetObjectiveAtPlacement(Tag);
 			if (Objective && Objective->IsSatisfiedFor(GetOwner())) SatisfiedStepChannels.Add(Tag);
 		}
 }

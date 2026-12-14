@@ -84,7 +84,7 @@ bool UQuestRewardNode::TryGrantRewardSet(const TArray<TObjectPtr<UQuestRewardBas
 			// Modifiers run BEFORE the validity check and before lineage is stamped. Before the check so one test
 			// covers both what the reward produced and what a modifier turned it into; before the stamp so provenance
 			// is written last and a modifier cannot corrupt it.
-			if (!Reward->ApplyModifiers(Grant, Incoming, State)) continue;
+			if (!Reward->ApplyModifiersForState(Grant, Incoming, State)) continue;
 			if (!IsCurrent()) return false;
 
 			Grant.Instigator         = Incoming.Instigator;
@@ -102,6 +102,7 @@ bool UQuestRewardNode::TryGrantRewardSet(const TArray<TObjectPtr<UQuestRewardBas
 				const auto Delivery = Manager->DeliverReward(UQuestManagerSubsystem::FRewardAuthority{}, Grant, Reward->bRequiresApplication);
 				if (Delivery == EQuestGrantResult::Skipped) continue;
 				if (Delivery != EQuestGrantResult::Notified && Delivery != EQuestGrantResult::Applied) return false;
+				continue;
 			}
 			else if (Reward->bRequiresApplication) return false;
 			else if (!Grant.RewardType.IsValid()) continue;

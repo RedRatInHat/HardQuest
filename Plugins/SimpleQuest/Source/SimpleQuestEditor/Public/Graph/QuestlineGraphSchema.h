@@ -19,6 +19,11 @@ class SIMPLEQUESTEDITOR_API UQuestlineGraphSchema : public UEdGraphSchema
 	GENERATED_BODY()
 
 public:
+	// Legacy shortcut integrations scope a pin to the widget that started the drag.
+	static void SetActiveDragFromPin(UEdGraphPin* Pin);
+	static UEdGraphPin* GetActiveDragFromPin();
+	static void ClearActiveDragFromPin();
+
 	UQuestlineGraphSchema();
 	
 	/** Called when the graph is first created - populates it with the entry node */

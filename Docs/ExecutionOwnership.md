@@ -20,6 +20,25 @@ Select a subclass in Project Settings > Plugins > Simple Quest > Quest Manager. 
 
 Keep capture hooks free of side effects. If a hook retires a pending completion, capture returns `Busy` with an invalid snapshot. The next read starts from current obligations.
 
+## Native extension lifetimes
+
+`RegisterActiveObjective` and `UnregisterActiveObjective` retain their public lookup contract. The latest registration wins for `GetActiveObjectiveForTag`. Removing a superseded pointer leaves its replacement in place. Internal commands resolve the exact placement separately.
+
+A native node may emit through the original `OnNode*` delegates. Rebinding a public delegate does not detach the built-in manager route. Use `CompleteObjectiveWithOutcome` to commit an outcome. Broadcasting an objective notification alone does not commit progress. A public call on a current objective can start new work. Keep asynchronous replies associated with the activation that issued them.
+
+In an asynchronous utility node, capture the output **when scheduling the work**.
+
+```cpp
+// In ActivateInternal, bind the timer to this activation.
+GetWorld()->GetTimerManager().SetTimer(Handle, BindForwardActivation(), DelaySeconds, false);
+```
+
+The weak delegate retains the input and rejects a retired run or superseded attempt. The original parameterless `ForwardActivation()` and `OnNodeForwardActivated.ExecuteIfBound(this)` operate on the current activation. Neither carries a timer's original identity. Use the bound form when a new attempt can reuse the object. A delayed callback must never look up a fresh binding at completion time.
+
+An override of `GetKnownLoadedGraphPaths` selects the roots of the snapshot, including dormant graphs. The manager rejects a selection that omits a required owner. A restored dormant graph can observe the world through `OnQuestStateReplaced` without starting its entry. Use `TryCaptureWithoutAdvancing` at a stable point and check the result before writing. When capture returns `Busy`, retry outside the operation. A live objective restores progress through the owning step. Calling the detached restore hook on an unrelated live objective has no effect.
+
+During compilation, the registrar observes one committed asset. Override `RegisterCompiledTags` to own publication or call its base implementation to publish normally. A candidate can resolve names declared by its own graph before registration.
+
 ## Reward and world ownership
 
 A required grant without a type stops the forward path. The failure delegate receives `InvalidRewardType` once. An optional unroutable grant can be skipped. A reward that produced no grant has no delivery to report.
@@ -28,7 +47,7 @@ Only the owner of a reserved namespace can restore its facts. Use `RestoreFacts`
 
 ## Integrating a game
 
-* Give each root and placement a stable identity. Use `GetActiveObjectiveForTag` for an exact address and `GetActiveObjectivePlacements` on the state subsystem for a list. When an alias resolves to several destinations, address a specific placement for a single-target mutation.
+* Give each root and placement a stable identity. Use `GetObjectiveAtPlacement` for an exact address and `GetActiveObjectivePlacements` on the state subsystem for a list. When an alias resolves to several destinations, address a specific placement for a single-target mutation.
 * Any Blueprint in the current world can send a new command. No class registration is required, including for derived Blueprints. The old HardQuest-only TrustedGameInputClasses setting has been removed. Scope delayed work to its activation at scheduling time. A tag alone identifies a destination, never an invocation.
 * SimpleCore request channels accept new external commands. A block, clear, resolve or deactivate request carrying a cancellation ticket must still belong to a current activation. An accepted deactivation consumes the reply for its named target. The resulting event keeps the request's source and attribution, including the caller's origin tag. A publisher that discards the context sends a fresh command, so never strip the ticket when forwarding delayed work.
 * For a deferred cancellation, retain the Step Started event payload. Pass that payload and the same target to `DeactivateQuest`, or pass its `Cancellation` ticket to `SubmitReply`. A consumed or retired ticket cannot become a new command. Discard unused native replies with `ForgetReply`. A native restart must be admitted before the interrupted objective enters cleanup.

@@ -265,12 +265,12 @@ void UQuestlineNodeBase::PostPasteNode()
 	AssignPastedIdentity();
 }
 
-void UQuestlineNodeBase::AssignPastedIdentity()
+void UQuestlineNodeBase::AssignPastedIdentity(bool bClearImportKeys)
 {
 	PrePasteQuestGuid = QuestGuid;
 	QuestGuid = FGuid::NewGuid();
 	// A new placement must not answer to the source node's imported row.
-	ImportSourceKey.Reset();
+	if (bClearImportKeys) ImportSourceKey.Reset();
 }
 
 FGuid UQuestlineNodeBase::TakePrePasteQuestGuid()

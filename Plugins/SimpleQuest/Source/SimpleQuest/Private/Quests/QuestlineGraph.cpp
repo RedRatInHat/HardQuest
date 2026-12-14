@@ -195,15 +195,7 @@ void UQuestlineGraph::PostLoad()
 				ENativeGameplayTagToken::PRIVATE_USE_MACRO_INSTEAD));
 		};
 
-		Add(TagName);
-
-		if (FQuestTagComposer::IsIdentityTag(TagName))
-		{
-			for (EQuestStateLeaf Leaf : FQuestTagComposer::AllStateLeaves)
-			{
-				Add(FQuestTagComposer::MakeStateFact(TagName, Leaf));
-			}
-		}
+		FQuestTagComposer::ForEachCompiledName(TagName, Add);
 	}
 
 	UE_LOG(LogSimpleQuestCompiler, Verbose, TEXT("UQuestlineGraph::PostLoad [%s] - registered %d native tag(s) "

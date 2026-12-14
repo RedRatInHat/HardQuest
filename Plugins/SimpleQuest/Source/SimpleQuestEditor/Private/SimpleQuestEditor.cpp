@@ -788,19 +788,19 @@ void FSimpleQuestEditor::ShutdownModule()
 	QuestlineGraphAssetTypeActions.Reset();
 }
 
-void FSimpleQuestEditor::RegisterTraversalPolicyFactory(FQuestTraversalFactory Factory)
+void ISimpleQuestEditorModule::RegisterTraversalPolicyFactory(FQuestTraversalFactory Factory)
 {
 	Traversal.Reset();
 	TraversalFactory = MoveTemp(Factory);
 }
 
-void FSimpleQuestEditor::UnregisterTraversalPolicyFactory()
+void ISimpleQuestEditorModule::UnregisterTraversalPolicyFactory()
 {
 	Traversal.Reset();
 	TraversalFactory.Unbind();
 }
 
-const FQuestlineGraphTraversalPolicy& FSimpleQuestEditor::GetTraversalPolicy() const
+const FQuestlineGraphTraversalPolicy& ISimpleQuestEditorModule::GetTraversalPolicy() const
 {
 	if (!Traversal && TraversalFactory.IsBound()) Traversal = TraversalFactory.Execute();
 	if (!Traversal) Traversal = MakeUnique<FQuestlineGraphTraversalPolicy>();
@@ -1686,15 +1686,7 @@ void FSimpleQuestEditor::WriteCompiledTagsIni() const
 			// "None.Live" / "None.Blocked" etc. into CompiledTags.ini.
 			if (QuestTag.IsNone()) continue;
 
-			AllTags.Add(QuestTag);
-			
-			if (FQuestTagComposer::IsIdentityTag(QuestTag))
-			{
-				for (EQuestStateLeaf Leaf : FQuestTagComposer::AllStateLeaves)
-				{
-					AllTags.Add(FQuestTagComposer::MakeStateFact(QuestTag, Leaf));
-				}
-			}
+			FQuestTagComposer::ForEachCompiledName(QuestTag, [&](FName Name) { AllTags.Add(Name); });
 		}
 	}
 
@@ -1945,15 +1937,7 @@ void FSimpleQuestEditor::AddNativeTagsForGraph(const TArray<FName>& TagNames)
 				TagName, TEXT(""), ENativeGameplayTagToken::PRIVATE_USE_MACRO_INSTEAD));
 			bBatchAddedNewTag = true;   // a genuinely-new tag entered the tree -> a tree rebuild is warranted this batch
 		};
-		Add(QuestTag);
-
-		if (FQuestTagComposer::IsIdentityTag(QuestTag))
-		{
-			for (EQuestStateLeaf Leaf : FQuestTagComposer::AllStateLeaves)
-			{
-				Add(FQuestTagComposer::MakeStateFact(QuestTag, Leaf));
-			}
-		}
+		FQuestTagComposer::ForEachCompiledName(QuestTag, Add);
 	}
 }
 
@@ -1976,14 +1960,7 @@ void FSimpleQuestEditor::RemoveNativeTagsForGraph(const TArray<FName>& RemovedTa
 		{
 			for (FName Tag : Pair.Value)
 			{
-				StillClaimed.Add(Tag);
-				if (FQuestTagComposer::IsIdentityTag(Tag))
-				{
-					for (EQuestStateLeaf Leaf : FQuestTagComposer::AllStateLeaves)
-					{
-						StillClaimed.Add(FQuestTagComposer::MakeStateFact(Tag, Leaf));
-					}
-				}
+				FQuestTagComposer::ForEachCompiledName(Tag, [&](FName Name) { StillClaimed.Add(Name); });
 			}
 		}
 	};
@@ -1998,14 +1975,7 @@ void FSimpleQuestEditor::RemoveNativeTagsForGraph(const TArray<FName>& RemovedTa
 	};
 	for (const FName& Tag : RemovedTagNames)
 	{
-		ConsiderOrphan(Tag);
-		if (FQuestTagComposer::IsIdentityTag(Tag))
-		{
-			for (EQuestStateLeaf Leaf : FQuestTagComposer::AllStateLeaves)
-			{
-				ConsiderOrphan(FQuestTagComposer::MakeStateFact(Tag, Leaf));
-			}
-		}
+		FQuestTagComposer::ForEachCompiledName(Tag, ConsiderOrphan);
 	}
 
 	if (Orphaned.IsEmpty()) return;   // all still claimed elsewhere - tree unchanged, nothing to do.

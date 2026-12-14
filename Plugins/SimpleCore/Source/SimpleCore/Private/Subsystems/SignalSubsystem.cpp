@@ -249,29 +249,36 @@ void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, 
             }
         }
     }
-    if (!bAllChannels)
-        Pending.StableSort([](const FDelivery& A, const FDelivery& B){ return A.Depth > B.Depth; });
-
+    // Keep each listener's position in the input sequence. Specificity resolves an
+    // overlap for the same handler only, never the order of independent subscribers.
+    const auto SameRoute = [bAllChannels](const FDelivery& A, const FDelivery& B)
+    {
+        if (bAllChannels && A.Actual != B.Actual) return false;
+        const auto& L = A.Record;
+        const auto& R = B.Record;
+        return L.HandlerKey ? R.Listener == L.Listener && R.HandlerKey == L.HandlerKey && R.Role == L.Role
+            : R.Handle == L.Handle;
+    };
     TArray<const FDelivery*, TInlineAllocator<8>> Delivered;
     for (const FDelivery& Item : Pending)
     {
         const auto& Entry = Item.Record;
         if (bIsShuttingDown || !IsCurrent() || (Lifetime && Lifetime->Generation != Generation)) break;
         if (!IsSubscribed(Item.Bound, Entry.Handle)) continue;
-        const auto* Prior = Delivered.FindByPredicate([&](const FDelivery* Other)
-        {
-            const auto& Seen = Other->Record;
-            if (bAllChannels && Item.Actual != Other->Actual) return false;
-            return Entry.HandlerKey ? Seen.Listener == Entry.Listener && Seen.HandlerKey == Entry.HandlerKey && Seen.Role == Entry.Role
-                : Seen.Handle == Entry.Handle;
-        });
+        const auto* Prior = Delivered.FindByPredicate([&](const FDelivery* Other) { return SameRoute(Item, *Other); });
         if (Prior)
         {
             if ((*Prior)->Record.Handle != Entry.Handle && (Entry.bHasArguments || (*Prior)->Record.bHasArguments))
                 UE_LOG(LogSimpleCore, Verbose, TEXT("Overlapping bound subscriptions for %s. Give independent deliveries different roles."), *Entry.Listener->GetName());
             continue;
         }
-        Delivered.Add(&Item);
-        Entry.Dispatcher(Item.Actual, Payload);
+        const FDelivery* Match = &Item;
+        if (!bAllChannels)
+            for (const auto& Candidate : Pending)
+                if (Candidate.Depth > Match->Depth && SameRoute(Item, Candidate)
+                    && IsSubscribed(Candidate.Bound, Candidate.Record.Handle))
+                    Match = &Candidate;
+        Delivered.Add(Match);
+        Match->Record.Dispatcher(Match->Actual, Payload);
     }
 }

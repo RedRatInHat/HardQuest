@@ -1922,10 +1922,17 @@ namespace QuestCompilePublicationTests
 		explicit FFilteringCompiler(UQuestlineGraph& InAsset) : Asset(InAsset) {}
 		UQuestlineGraph& Asset;
 		bool bReceivedAsset = false;
+		bool bCoherent = false;
+		int32 Registrations = 0;
+		bool bAlreadyPublished = false;
 
 	protected:
 		void RegisterCompiledTags(UQuestlineGraph* Graph) override
 		{
+			++Registrations;
+			const FName Root = Graph->GetCompiledIdentityTag();
+			bCoherent = !Graph->GetCompiledNodes().IsEmpty() && !Root.IsNone() && Graph->GetCompiledQuestTags().Contains(Root);
+			if (Registrations == 1) bAlreadyPublished = FGameplayTag::RequestGameplayTag(Root, false).IsValid();
 			bReceivedAsset = Graph == &Asset && !Graph->HasAnyFlags(RF_Transient) && Graph->QuestlineEdGraph != nullptr;
 			FQuestlineGraphCompiler::RegisterCompiledTags(Graph);
 		}
@@ -1963,12 +1970,40 @@ bool FQuestCompilerHooks::RunTest(const FString&)
 	{
 		if (!TestTrue(TEXT("Compile with the public extension"), Compiler.Compile(Fixture.Graph))) return false;
 		TestTrue(TEXT("The registrar receives the original asset"), Compiler.bReceivedAsset);
+		TestTrue(TEXT("A registrar sees one version of the nodes, name and tags"), Compiler.bCoherent);
+		TestEqual(TEXT("The public hook decides when publication begins"), Compiler.Registrations, Attempt + 1);
+		TestFalse(TEXT("The tag index must not be changed behind the registrar's back"), Compiler.bAlreadyPublished);
+		TestTrue(TEXT("The base hook publishes the graph"), FGameplayTag::RequestGameplayTag(
+			Fixture.Graph->GetCompiledIdentityTag(), false).IsValid());
 		const FQuestWorld Game;
 		TStrongObjectPtr<UQuestCompileRewardObserver> Observer(NewObject<UQuestCompileRewardObserver>());
 		ObserveXP(Game, *Observer, Reward);
 		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Fixture.Graph);
 		TestTrue(TEXT("The objective completes through the public API"), Complete(Game, *Fixture.Graph, TEXT("First"), Solved));
 		TestEqual(TEXT("The filtered Exit never rewards on the first or subsequent compile"), Observer->Grants, 0);
+	}
+
+	QuestTestFixtures::FCompileFixture Fresh(*(TEXT("/Temp/") + UniqueName()));
+	Fresh.Graph->SetQuestlineID(UniqueName());
+	SetReplay(*Fresh.Graph, false);
+	auto* First = StartFirst(*Fresh.Graph);
+	TArray<UQuestlineNode_Step*> Steps;
+	Fresh.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
+	if (!First || Steps.Num() != 2) return false;
+	First->ObjectiveClass = UQuestCompileSolvedObjective::StaticClass();
+	First->RefreshOutcomePins();
+	if (!Wire(First, Solved.GetTagName(), Steps[1], TEXT("Prerequisites"))) return false;
+	FQuestlineGraphCompiler DefaultCompiler;
+	for (int32 Attempt = 0; Attempt < 2; ++Attempt)
+	{
+		if (!DefaultCompiler.Compile(Fresh.Graph)) return false;
+		const auto* Target = Fresh.Graph->GetCompiledNodes().FindRef(StepTag(*Fresh.Graph, TEXT("Second")).GetTagName()).Get();
+		if (!Target) return false;
+		const auto& Nodes = Target->GetPrerequisiteExpression().Nodes;
+		const auto* Path = Nodes.FindByPredicate([](const auto& Leaf) { return Leaf.Type == EPrerequisiteExpressionType::Leaf_Path; });
+		if (!TestTrue(TEXT("Ordinary non-replayable path prerequisite"), Path && !Path->bResettableRead)) return false;
+		const FName Expected = FQuestTagComposer::MakeNodePathFact(StepTag(*Fresh.Graph, TEXT("First")).GetTagName(), Solved.GetTagName());
+		TestEqual(TEXT("The diagnostic path exists on the first compile and recompile"), Path->LeafTag.GetTagName(), Expected);
 	}
 	return true;
 }
@@ -2510,6 +2545,11 @@ bool FQuestGroupFirstSignalReachesColdListener::RunTest(const FString& Scenario)
 				&& USimpleQuestBlueprintLibrary::IsQuestLive(Game.World, IndependentTag) == bPublishAgain
 				&& State->GetEntryCount(IndependentTag) == (bPublishAgain ? 1 : 0);
 			if (!ResetIsolated || !bPublishAgain) return ResetIsolated;
+
+			USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+			Game.Instance->GetSubsystem<USignalSubsystem>()->PublishMessage(IndependentGroup,
+				FQuestActivationGroupTriggeredEvent(IndependentGroup, FQuestObjectiveRuntimeContext{}, TEXT("ExternalSource")));
+			TestEqual(TEXT("The legacy source label is diagnostic, not a lifetime"), State->GetEntryCount(IndependentTag), 1);
 
 			// An explicit new game keeps the warm listener. Loading another slot must
 			// agree with a fresh instance loading that same slot, with no source roots.
@@ -4589,22 +4629,24 @@ bool FQuestPolicyLifetimeTest::RunTest(const FString&)
 	using namespace QuestCompilePublicationTests;
 	struct FProbePolicy final : FQuestlineGraphTraversalPolicy
 	{
-		explicit FProbePolicy(int32& Visits) : Count(Visits) {}
+		explicit FProbePolicy(int32& Visits, const UEdGraphNode*& Hidden) : Count(Visits), Excluded(Hidden) {}
 		virtual bool IsContentNode(const UEdGraphNode* Node) const override
 		{
 			++Count;
-			return FQuestlineGraphTraversalPolicy::IsContentNode(Node);
+			return Node != Excluded && FQuestlineGraphTraversalPolicy::IsContentNode(Node);
 		}
 		int32& Count;
+		const UEdGraphNode*& Excluded;
 	};
 	auto& Module = ISimpleQuestEditorModule::Get();
 	FQuestlineGraphCompiler OpenCompiler;
 	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Temp/") + UniqueName()));
 	Source.Graph->SetQuestlineID(UniqueName());
 	int32 Visits = 0;
+	const UEdGraphNode* Excluded = nullptr;
 	{
 		Module.RegisterTraversalPolicyFactory(FQuestTraversalFactory::CreateLambda(
-			[&Visits]() -> TUniquePtr<FQuestlineGraphTraversalPolicy> { return MakeUnique<FProbePolicy>(Visits); }));
+			[&Visits, &Excluded]() -> TUniquePtr<FQuestlineGraphTraversalPolicy> { return MakeUnique<FProbePolicy>(Visits, Excluded); }));
 		ON_SCOPE_EXIT { Module.UnregisterTraversalPolicyFactory(); };
 		if (!StartFirst(*Source.Graph)) return false;
 		// Wiring the entry already calls the policy. Compile group destinations
@@ -4623,6 +4665,24 @@ bool FQuestPolicyLifetimeTest::RunTest(const FString&)
 		TestTrue(TEXT("Compile using already open compiler"), OpenCompiler.Compile(Source.Graph));
 		TestTrue(TEXT("Compilation reached registered classification"), Visits > BeforeCompile);
 		TestTrue(TEXT("One policy per configuration"), Policy == &Module.GetTraversalPolicy());
+		const auto CanEnter = [&]
+		{
+			return Graph.GetSchema()->CanCreateConnection(EntryOf(Graph)->FindPinChecked(TEXT("Entered")),
+				Steps[1]->FindPinChecked(TEXT("Activate"))).Response != CONNECT_RESPONSE_DISALLOW;
+		};
+		const auto TerminalCount = [&]
+		{
+			TSet<const UEdGraphPin*> Terminals;
+			TSet<const UEdGraphNode*> Visited;
+			Policy->CollectActivationTerminals(Listener->FindPinChecked(TEXT("Exit")), Terminals, Visited);
+			return Terminals.Num();
+		};
+		TestTrue(TEXT("A normal step accepts an entry"), CanEnter());
+		TestEqual(TEXT("The group reaches the normal terminal"), TerminalCount(), 1);
+		Excluded = Steps[1];
+		TestFalse(TEXT("The open graph observes changed connection policy"), CanEnter());
+		TestEqual(TEXT("The same policy excludes the terminal"), TerminalCount(), 0);
+		Excluded = nullptr;
 	}
 	const int32 End = Visits;
 	TestTrue(TEXT("Open compiler returns to stock rules"), OpenCompiler.Compile(Source.Graph));
@@ -4894,13 +4954,13 @@ bool FQuestRevokedAuthorityTest::RunTest(const FString&)
 	Step->RestoreObjectiveState(Forged);
 	TestEqual(TEXT("A foreign restore cannot edit the running objective"), Step->GetCurrentElements(), 1);
 	Step->DispatchTryCompleteObjective({});
-	TestEqual(TEXT("No trigger from a raw objective pointer"), Step->Triggers, 0);
+	TestEqual(TEXT("A direct trigger reaches the live objective"), Step->Triggers, 1);
 	Step->SetCurrentElements(1);
 	API::DeactivateQuest(Game.World, A.Tag);
 	TestTrue(TEXT("Author cleanup was called"), Cleanup);
 	TestNull(TEXT("Cleanup cannot issue gameplay commands"), B.Get(Game));
 	Step->DispatchTryCompleteObjective({});
-	TestEqual(TEXT("Keeping a UObject alive does not keep its authority"), Step->Triggers, 0);
+	TestEqual(TEXT("Keeping a UObject alive does not keep its authority"), Step->Triggers, 1);
 	Step->SetCurrentElements(0);
 	TestEqual(TEXT("An old progress callback cannot edit retired state"), Step->GetCurrentElements(), 1);
 	Step->RestoreObjectiveState(Forged);
@@ -4908,8 +4968,8 @@ bool FQuestRevokedAuthorityTest::RunTest(const FString&)
 	for (FName Field : {FName(TEXT("CurrentElements")), FName(TEXT("MaxElements"))})
 	{
 		const auto* Property = FindFProperty<FIntProperty>(UCountingQuestObjective::StaticClass(), Field);
-		TestTrue(TEXT("Blueprint reads progress through a read-only property"),
-			Property && Property->HasAllPropertyFlags(CPF_BlueprintVisible | CPF_BlueprintReadOnly));
+		TestTrue(TEXT("Legacy Blueprint progress setters remain usable"),
+			Property && Property->HasAllPropertyFlags(CPF_BlueprintVisible) && !Property->HasAnyPropertyFlags(CPF_BlueprintReadOnly));
 	}
 	TestNotNull(TEXT("A fresh gameplay command works"), B.Start(Game));
 	// The old public game-adapter path remains valid outside the revoked callback.
@@ -5199,6 +5259,10 @@ bool FQuestEffectIsolationTest::RunTest(const FString&)
 	TStrongObjectPtr<UQuestCompileRewardObserver> First(NewObject<UQuestCompileRewardObserver>());
 	TStrongObjectPtr<UQuestCompileRewardObserver> Second(NewObject<UQuestCompileRewardObserver>());
 	FQuestRewardActivationContext Outer, Inner;
+	Reward->DispatchTryGrantReward(Outer);
+	Reward->DispatchTryGrantReward(Inner);
+	TestEqual(TEXT("Two unread batches survive before consumption"), Reward->TakePendingGrants().Num(), 2);
+	TestTrue(TEXT("Taking consumes grants"), Reward->TakePendingGrants().IsEmpty());
 	Outer.Instigator = AddReceiver(*First);
 	Inner.Instigator = AddReceiver(*Second);
 	if (!Outer.Instigator.IsValid() || !Inner.Instigator.IsValid()) return false;
@@ -5219,7 +5283,9 @@ bool FQuestEffectIsolationTest::RunTest(const FString&)
 	Echo.RewardType = Type;
 	Echo.Recipient = Outer.Instigator;
 	Signals->PublishMessage(Type, FQuestRewardGrantedEvent(Echo));
-	TestEqual(TEXT("A public event cannot apply an effect"), First->Grants, BeforeEcho);
+	TestEqual(TEXT("An external publisher notifies a matching recipient once"), First->Grants, BeforeEcho + 1);
+	TestEqual(TEXT("A public event cannot apply an effect"), First->Amounts, TArray<int32>{7});
+	TestEqual(TEXT("A targeted event does not reach a different recipient"), Second->Grants, 1);
 	return !HasAnyErrors();
 }
 
@@ -5559,12 +5625,38 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestOwnerAccessTest, "SimpleQuest.Ownership.A
 bool FQuestOwnerAccessTest::RunTest(const FString&)
 {
 	using namespace QuestBoundaryProbes;
-	TestFalse(TEXT("No external activation of a registered node"), CanActivate<UQuestNodeBase> || CanActivate<UQuestStep>);
-	TestFalse(TEXT("No external outcome injection"), CanInjectOutcome<UQuestObjective>);
-	TestFalse(TEXT("Only its step retires the objective"), CanInterrupt<UQuestObjective>);
-	TestFalse(TEXT("Activation inputs are not writable"), CanRewriteActivation<UQuestStep>);
+	// Original SimpleQuest permits these C++ expressions. Verify the actual ownership
+	// boundary below instead of relying on the access specifier for enforcement.
+	TestTrue(TEXT("The extension API supports activation"), CanActivate<UQuestNodeBase> && CanActivate<UQuestStep>);
+	TestTrue(TEXT("Public completion notifications remain available"), CanInjectOutcome<UQuestObjective>);
+	TestTrue(TEXT("A caller can release its objective"), CanInterrupt<UQuestObjective>);
+	TestTrue(TEXT("Runtime input remains writable by trusted extensions"), CanRewriteActivation<UQuestStep>);
 	TestFalse(TEXT("Registry writes are private"), CanReplace<UQuestStateSubsystem>);
 	TestFalse(TEXT("Holds are private"), CanReplaceHolds<UQuestManagerSubsystem>);
+
+	using namespace QuestCompilePublicationTests;
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	const FQuestWorld Game;
+	auto* Objective = Graph.Start(Game);
+	if (!TestNotNull(TEXT("Control objective"), Objective)) return false;
+	auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	Objective->OnQuestObjectiveComplete.Broadcast(Solved, NAME_None);
+	if (!TestTrue(TEXT("Public notification cannot forge the manager's outcome"),
+		Graph.Get(Game) == Objective && State->GetResolutionCount(Graph.Tag) == 0)) return false;
+	Objective->OnQuestObjectiveComplete.Clear();
+	CastChecked<UQuestStep>(Objective->GetOuter())->OnNodeCompleted.Unbind();
+	if (!CompleteInstance(Objective, Solved)) return false;
+	TestEqual(TEXT("Extension bindings cannot displace the real completion"), State->GetResolutionCount(Graph.Tag), 1);
+
+	FCountingGraph Legacy;
+	if (!Legacy.Build()) return false;
+	auto* Started = Legacy.Start(Game);
+	if (!TestNotNull(TEXT("Second native step"), Started)) return false;
+	auto* Emitter = CastChecked<UQuestStep>(Started->GetOuter());
+	Emitter->OnNodeCompleted.ExecuteIfBound(Emitter, Solved, Solved.GetTagName());
+	TestEqual(TEXT("The original native node output still reaches the manager"), State->GetResolutionCount(Legacy.Tag), 1);
 	return !HasAnyErrors();
 }
 

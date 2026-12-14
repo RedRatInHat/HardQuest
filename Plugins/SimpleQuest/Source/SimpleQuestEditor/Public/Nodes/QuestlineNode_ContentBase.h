@@ -73,7 +73,8 @@ public:
 	 * but Node 1's compiled identity is still X until the next compile rewrites the redirect map, so X is effectively
 	 * pinned. OutError carries a human-readable explanation when the function returns false.
 	 */
-	bool IsLabelAvailable(const FString& ProposedLabel, FText& OutError, const UQuestlineGraph* CompiledSource = nullptr) const;
+	bool IsLabelAvailable(const FString& ProposedLabel, FText& OutError) const;
+	bool IsLabelAvailableForSource(const FString& ProposedLabel, FText& OutError, const UQuestlineGraph* CompiledSource = nullptr) const;
 
 	UPROPERTY(EditAnywhere, Category = "Quest")
 	bool bShowDeactivationPins = false;

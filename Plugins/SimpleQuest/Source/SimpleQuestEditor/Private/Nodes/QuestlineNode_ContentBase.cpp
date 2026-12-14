@@ -266,7 +266,12 @@ void UQuestlineNode_ContentBase::GetNodeContextMenuActions(UToolMenu* Menu, UGra
 	FSimpleQuestEditorUtilities::AddExaminePrereqExpressionEntry(Section, const_cast<UQuestlineNode_ContentBase*>(this));
 }
 
-bool UQuestlineNode_ContentBase::IsLabelAvailable(const FString& ProposedLabel, FText& OutError, const UQuestlineGraph* CompiledSource) const
+bool UQuestlineNode_ContentBase::IsLabelAvailable(const FString& ProposedLabel, FText& OutError) const
+{
+	return IsLabelAvailableForSource(ProposedLabel, OutError, nullptr);
+}
+
+bool UQuestlineNode_ContentBase::IsLabelAvailableForSource(const FString& ProposedLabel, FText& OutError, const UQuestlineGraph* CompiledSource) const
 {
 	const UEdGraph* Graph = GetGraph();
 	if (!Graph) return true;

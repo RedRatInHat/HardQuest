@@ -72,7 +72,7 @@ public:
 	virtual void PostPlacedNewNode() override;
 	virtual void PostDuplicate(bool bDuplicateForPIE) override;
 	virtual void PostPasteNode() override;
-	void AssignPastedIdentity();
+	void AssignPastedIdentity(bool bClearImportKeys = true);
 	FGuid TakePrePasteQuestGuid();
 	FGuid FinalizeAssetDuplicateIdentity();
 	

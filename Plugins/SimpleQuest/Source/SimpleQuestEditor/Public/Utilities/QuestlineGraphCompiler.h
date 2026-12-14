@@ -162,7 +162,7 @@ protected:
 	 * 
 	 * For creating new node types, prefer to subclass UQuestlineNodeBase and override internal classification methods such as IsExitNode, etc.
 	 */
-	// Resolved through ISimpleQuestEditorModule, also for already open graphs.
+	TUniquePtr<FQuestlineGraphTraversalPolicy> TraversalPolicy;
 	
 	virtual void RegisterCompiledTags(UQuestlineGraph* InGraph);
 
@@ -229,6 +229,7 @@ private:
 	TMap<FString, TArray<FName>> EntryDeactivationsByScope;
 	TMap<UQuest*, FName> LinkedAssetIdentities;
 	const UQuestlineGraph* VerificationCopy = nullptr;
+	TSet<FName> PlannedNames;
 	const UQuestlineGraph* VerificationAuthor = nullptr;
 	TMap<FName, FSoftObjectPath> CompileIdentityOwners;
 	bool ValidateIdentityOwner(const UQuestlineGraph& Source, const FString& Prefix, const UEdGraphNode* Placement = nullptr);

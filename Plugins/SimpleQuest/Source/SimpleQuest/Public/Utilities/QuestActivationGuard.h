@@ -83,6 +83,13 @@ namespace FQuestActivationGuard
         FGameplayTag NodeTag,
         FGameplayTag IncomingOutcomeTag,
         bool bBypassGiverGate,
+        bool bHasRegisteredGiver);
+    SIMPLEQUEST_API EQuestActivationGuardDecision EvaluatePlacement(
+        const UWorldStateSubsystem* WS,
+        const UQuestNodeBase* Instance,
+        FGameplayTag NodeTag,
+        FGameplayTag IncomingOutcomeTag,
+        bool bBypassGiverGate,
         bool bHasRegisteredGiver, FName IncomingSourceTag = NAME_None,
 		TFunction<bool(FGameplayTag, EQuestStateLeaf)> Placement = {});
 }

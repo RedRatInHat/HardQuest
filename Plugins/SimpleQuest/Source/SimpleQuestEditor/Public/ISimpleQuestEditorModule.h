@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "Utilities/QuestlineGraphTraversalPolicy.h"
+
 #include "CoreMinimal.h"
 #include "Modules/ModuleInterface.h"
 #include "Modules/ModuleManager.h"
@@ -60,9 +62,9 @@ public:
     virtual TUniquePtr<FQuestlineGraphCompiler> CreateCompiler() const = 0;
 
     // Module-owned. Do not retain a reference beyond the current operation.
-    virtual void RegisterTraversalPolicyFactory(FQuestTraversalFactory Factory) = 0;
-    virtual void UnregisterTraversalPolicyFactory() = 0;
-    virtual const FQuestlineGraphTraversalPolicy& GetTraversalPolicy() const = 0;
+    virtual void RegisterTraversalPolicyFactory(FQuestTraversalFactory Factory);
+    virtual void UnregisterTraversalPolicyFactory();
+    virtual const FQuestlineGraphTraversalPolicy& GetTraversalPolicy() const;
 
     
     /**
@@ -89,7 +91,7 @@ public:
     virtual void RegisterCompiledTags(const FString& GraphPath, const TArray<FName>& TagNames) = 0;
 
     /** Collect compiled renames for this batch. Save batches hold them until the asset saves. */
-    virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames) = 0;
+    virtual void RecordCompiledTagRenames(UQuestlineGraph& Graph, const TMap<FName, FName>& Renames) {}
 
     /** Whether a preview, save, or retry still needs this canonical tag as a redirect source. */
     virtual bool HasPendingTagRenameSource(FName Tag) const { return false; }
@@ -196,4 +198,8 @@ public:
     virtual void AccumulateCompiledDisplay(const UQuestlineGraph* Graph) = 0;
 
     virtual FOnQuestlineCompiled& OnQuestlineCompiled() = 0;
+
+private:
+	FQuestTraversalFactory TraversalFactory;
+	mutable TUniquePtr<FQuestlineGraphTraversalPolicy> Traversal;
 };

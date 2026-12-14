@@ -34,6 +34,9 @@ UQuestGiverComponent::UQuestGiverComponent()
 
 void UQuestGiverComponent::Serialize(FArchive& Ar)
 {
+	// The runtime container is also writable by native subclasses. Persist its order explicitly:
+	// tag container equality ignores order when computing a Blueprint delta against the parent.
+	if (Ar.IsSaving() && Ar.IsPersistent()) SerializedOfferOrder = GetOfferOrder();
 	Super::Serialize(Ar);
 	if (!Ar.IsPersistent() || !Ar.IsLoading()) return;
 
@@ -391,6 +394,7 @@ void UQuestGiverComponent::GiveAllQuests(const FQuestObjectiveActivationParams& 
 
 void UQuestGiverComponent::AddTagsToGive(const FGameplayTagContainer& Tags)
 {
+	SerializedOfferOrder = GetOfferOrder();
 	for (const FGameplayTag& Tag : Tags)
 	{
 		if (!Tag.IsValid() || QuestTagsToGive.HasTagExact(Tag)) continue;
@@ -418,6 +422,7 @@ void UQuestGiverComponent::AddTagsToGive(const FGameplayTagContainer& Tags)
 
 void UQuestGiverComponent::RemoveTagsFromGive(const FGameplayTagContainer& Tags)
 {
+	SerializedOfferOrder = GetOfferOrder();
 	// Detach the entire old offering before notifying listeners. A listener may immediately
 	// offer the same tags again, in which case the new registrations belong to that offer.
 	const FGameplayTagContainer PriorActivated = ActivatedQuestTags;

@@ -53,6 +53,7 @@ void SQuestlineGraphPanel::Construct(const FArguments& InArgs, UEdGraph* InGraph
     ViewCommands = MakeShared<FUICommandList>();
     if (InCommands) ViewCommands->Append(InCommands.ToSharedRef());
     auto Events = InArgs._GraphEvents;
+    AuthorShortcut = Events.OnSpawnNodeByShortcutAtLocation;
     Events.OnSpawnNodeByShortcutAtLocation.BindSP(this, &SQuestlineGraphPanel::SpawnByShortcut);
     const auto Editable = [Graph = MakeWeakObjectPtr(InGraph)]
     {
@@ -100,6 +101,11 @@ void SQuestlineGraphPanel::Tick(const FGeometry& AllottedGeometry, const double 
 
 FReply SQuestlineGraphPanel::SpawnByShortcut(FInputChord Chord, const FVector2f& Position)
 {
+    if (AuthorShortcut.IsBound())
+    {
+        const FReply Reply = AuthorShortcut.Execute(Chord, Position);
+        if (Reply.IsEventHandled()) return Reply;
+    }
     if (Chord.HasAnyModifierKeys() || !GraphEditor->GetGraphPanel()->IsGraphEditable()) return FReply::Unhandled();
     UClass* Type = nullptr;
     if (Chord.Key == EKeys::Q) Type = UQuestlineNode_Quest::StaticClass();

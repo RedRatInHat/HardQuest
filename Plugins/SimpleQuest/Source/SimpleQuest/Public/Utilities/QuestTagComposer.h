@@ -161,6 +161,15 @@ public:
 	static FName MakeStateFact(FName IdentityTagName, EQuestStateLeaf Leaf);
 	static FName MakeStateFact(FGameplayTag IdentityTag, EQuestStateLeaf Leaf);
 
+	/** One identity expands to the same set during planning, publication, loading and withdrawal. */
+	static void ForEachCompiledName(FName Tag, TFunctionRef<void(FName)> Visit)
+	{
+		if (Tag.IsNone()) return;
+		Visit(Tag);
+		if (IsIdentityTag(Tag))
+			for (const auto Leaf : AllStateLeaves) Visit(MakeStateFact(Tag, Leaf));
+	}
+
 	/** Per-node path resolution fact: SimpleQuest.State.<NodePath>.Path.<Outcome>. */
 	static FName MakeNodePathFact(FName IdentityTagName, FName PathIdentity);
 

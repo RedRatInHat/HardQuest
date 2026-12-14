@@ -108,19 +108,6 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	// may contain no Version tag. CaptureSnapshot explicitly stamps CurrentVersion.
 	int32 Version = 1;
 
-	/** Extended v1 saved by existing game integrations. Read only. */
-	UPROPERTY(SaveGame)
-	TMap<FGuid, FName> RequiredSteps;
-
-	/** Includes stateless live steps, offers, pending work and owners of reversible placement flags.
-	 * A flag-only record attaches its graph without executing an entry node. */
-	UPROPERTY(SaveGame)
-	TMap<FGuid, FQuestSavedPlacement> RequiredPlacements;
-
-	/** Revocable contributions of individual placements, independent of active work. */
-	UPROPERTY(SaveGame) TSet<FGuid> BlockedPlacements;
-	UPROPERTY(SaveGame) TSet<FGuid> DeactivatedPlacements;
-
 	/**
 	 * Seconds of play at capture, on the quest clock (UQuestStateSubsystem::GetQuestTime): continuous across level changes
 	 * and saved games, pauses excluded. Apply continues the clock from this value. Additive with a zero default, so a
@@ -172,6 +159,27 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FQuestObjectiveRuntimeContext> DeferredActivations;
 
+	/**
+	 * Per-instance objective progress (e.g. a counting objective's CurrentElements), keyed by the owning Step's
+	 * QuestContentGuid (the per-placement key combined with its root asset path). Captured from each live objective's CaptureObjectiveState; re-applied after
+	 * the objective is rebuilt on load. Only objectives that contributed state appear here.
+	 */
+	UPROPERTY(SaveGame)
+	TMap<FGuid, FSimpleQuestObjectiveSaveState> ObjectiveStates;
+
+	/** Extended v1 saved by existing game integrations. Read only. */
+	UPROPERTY(SaveGame)
+	TMap<FGuid, FName> RequiredSteps;
+
+	/** Includes stateless live steps, offers, pending work and owners of reversible placement flags.
+	 * A flag-only record attaches its graph without executing an entry node. */
+	UPROPERTY(SaveGame)
+	TMap<FGuid, FQuestSavedPlacement> RequiredPlacements;
+
+	/** Revocable contributions of individual placements, independent of active work. */
+	UPROPERTY(SaveGame) TSet<FGuid> BlockedPlacements;
+	UPROPERTY(SaveGame) TSet<FGuid> DeactivatedPlacements;
+
 	/** Ordered arrivals on deferred containers and forwarding gates, sharing the key in DeferredActivations. */
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FSimpleQuestDeferredEntryQueue> DeferredEntryQueues;
@@ -183,12 +191,4 @@ struct SIMPLEQUEST_API FSimpleQuestSaveSnapshot
 	/** Accepted cascades per Prerequisite Gate placement. Delayed copies may arrive after restore. */
 	UPROPERTY(SaveGame)
 	TMap<FGuid, FSimpleQuestGateForwardHistory> GateForwardHistory;
-	
-	/**
-	 * Per-instance objective progress (e.g. a counting objective's CurrentElements), keyed by the owning Step's
-	 * QuestContentGuid (the per-placement key combined with its root asset path). Captured from each live objective's CaptureObjectiveState; re-applied after
-	 * the objective is rebuilt on load. Only objectives that contributed state appear here.
-	 */
-	UPROPERTY(SaveGame)
-	TMap<FGuid, FSimpleQuestObjectiveSaveState> ObjectiveStates;
 };

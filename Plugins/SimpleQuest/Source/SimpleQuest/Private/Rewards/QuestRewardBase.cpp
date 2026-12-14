@@ -9,6 +9,11 @@
 
 #include "Subsystems/QuestStateSubsystem.h"
 
+void UQuestRewardBase::DispatchTryGrantReward(const FQuestRewardActivationContext& Incoming)
+{
+	CompletedGrants.Append(CollectGrants(Incoming));
+}
+
 TArray<FQuestRewardContext> UQuestRewardBase::CollectGrants(const FQuestRewardActivationContext& Incoming)
 {
 	const int32 First = PendingGrants.Num();
@@ -140,7 +145,12 @@ void UQuestRewardBase::DeliverReward(FGameplayTag InRewardType, const FInstanced
 	PendingGrants.Add(MoveTemp(Grant));
 }
 
-bool UQuestRewardBase::ApplyModifiers(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming,
+bool UQuestRewardBase::ApplyModifiers(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming) const
+{
+	return ApplyModifiersForState(Grant, Incoming, nullptr);
+}
+
+bool UQuestRewardBase::ApplyModifiersForState(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming,
 	const UQuestStateSubsystem* State) const
 {
 	const uint64 Session = State ? State->GetSessionGeneration() : 0;

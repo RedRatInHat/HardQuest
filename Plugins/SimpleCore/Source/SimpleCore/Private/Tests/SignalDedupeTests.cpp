@@ -319,6 +319,18 @@ bool FSignalDeliveryContract::RunTest(const FString&)
     const FSignalDedupeTestEvent Payload;
     const auto Exact = FSignalRoutingDefaults::ExactOnly;
     const auto Tree = FSignalRoutingDefaults::HierarchicalSubscribe;
+    // Specificity selects a route for one receiver, never the order of unrelated receivers.
+    auto* Short = NewObject<L>(F.GameInstance);
+    auto* Deep = NewObject<L>(F.GameInstance);
+    FString Sequence;
+    Short->OnA = [&] { Sequence += TEXT("S"); };
+    Deep->OnA = [&] { Sequence += TEXT("D"); };
+    Bus->SubscribeMessage(Root, Short, &L::HandlerA, Exact);
+    Bus->SubscribeMessage(Child, Deep, &L::HandlerA, Exact);
+    Bus->PublishMessageOnChannels({Root, Child}, Payload);
+    TestEqual(TEXT("Independent subscriptions preserve input channel order"), Sequence, FString(TEXT("SD")));
+    Bus->UnsubscribeListener(Short);
+    Bus->UnsubscribeListener(Deep);
     Bus->SubscribeRawMessage<FGameplayTag>(Child, Receiver, &L::Raw, Exact);
     Bus->SubscribeRawMessage<FSignalDedupeTestEvent>(Root, Receiver, &L::Raw, Tree);
     Bus->PublishMessage(Child, Payload);

@@ -36,15 +36,16 @@ struct FSignalSubscriberRecord
 
     /** (listener, bound function) identity. Zero means "fall back to Handle" - see MakeHandlerKey. */
     uint64 HandlerKey = 0;
-    FName Role;
-    TFunction<bool(const FInstancedStruct&)> Accepts;
-    bool bHasArguments = false;
     TFunction<void(FGameplayTag, const FInstancedStruct&)> Dispatcher;
     /**
      * Per-subscription routing mode. Picks which directional walks this subscription participates in. Defaults
      * to Descendants - receive on the exact channel OR any descendant (the bus's hierarchical-delivery default).
      */
     ESignalRoutingMode Routing = FSignalRoutingDefaults::HierarchicalSubscribe;
+
+    FName Role;
+    TFunction<bool(const FInstancedStruct&)> Accepts;
+    bool bHasArguments = false;
 };
 
 /**

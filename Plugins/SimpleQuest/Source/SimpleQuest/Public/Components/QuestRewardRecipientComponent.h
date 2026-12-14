@@ -40,7 +40,7 @@ public:
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnRewardGranted, FQuestRewardContext, Grant);
 
 	/** Compatibility notification on the addressed component after acceptance. */
-	UPROPERTY(BlueprintAssignable)
+	UPROPERTY(BlueprintAssignable, BlueprintCallable)
 	FOnRewardGranted OnRewardGranted;
 
 	/**
@@ -60,6 +60,7 @@ public:
 	bool DoesRewardTargetMe(const FQuestRewardContext& Grant) const;
 
 protected:
+	void HandleRewardGranted(FGameplayTag Channel, const FQuestRewardGrantedEvent& Event);
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 

@@ -92,7 +92,7 @@ void UQuestlineNode_Quest::PostLoad()
 	SubscribeToInnerGraphChanges();
 }
 
-void UQuestlineNode_Quest::RegeneratePastedInnerGraphIdentities(UEdGraph* Graph)
+void UQuestlineNode_Quest::RegenerateInnerGraphIdentitiesRecursive(UEdGraph* Graph, bool bClearImportKeys)
 {
 	if (!Graph) return;
 
@@ -105,7 +105,7 @@ void UQuestlineNode_Quest::RegeneratePastedInnerGraphIdentities(UEdGraph* Graph)
 
 		if (UQuestlineNodeBase* QuestlineNode = Cast<UQuestlineNodeBase>(Node))
 		{
-			QuestlineNode->AssignPastedIdentity();
+			QuestlineNode->AssignPastedIdentity(bClearImportKeys);
 		}
 
 		// Recurse into nested Quest's inner graph + re-wire subscription and outcome pins.
@@ -118,7 +118,7 @@ void UQuestlineNode_Quest::RegeneratePastedInnerGraphIdentities(UEdGraph* Graph)
 				{
 					NestedInner->Schema = UQuestlineGraphSchema::StaticClass();
 				}
-				RegeneratePastedInnerGraphIdentities(NestedInner);
+				RegenerateInnerGraphIdentitiesRecursive(NestedInner, bClearImportKeys);
 				QuestNode->SubscribeToInnerGraphChanges();
 				QuestNode->RebuildOutcomePinsFromInnerGraph();
 			}

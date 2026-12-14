@@ -1017,6 +1017,7 @@ bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snaps
 	if (Delivery) Delivery->Generation = SessionGeneration;
 	OnSnapshotApplying.Broadcast();
 
+	ActiveObjectivesByTag.Reset();
 	QuestRefusals.Reset();
 	PathFactWriteEventIDs.Reset();
 	CachedPrereqStatus.Reset();
@@ -1195,15 +1196,49 @@ TArray<FGameplayTag> UQuestStateSubsystem::GetActiveObjectivePlacements(FGamepla
 	return Result;
 }
 
-UQuestObjective* UQuestStateSubsystem::GetActiveObjectiveForTag(FGameplayTag QueryTag) const
+UQuestObjective* UQuestStateSubsystem::GetObjectiveAtPlacement(FGameplayTag Address) const
 {
 	const auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
-	if (!Manager || !QueryTag.IsValid()) return nullptr;
 	UQuestObjective* Current = nullptr;
-	if (Manager->QueryObjectiveAt(QueryTag, Current)) return Current;
-	const auto* Linked = ContextualTagsByAssetScopedTag.Find(QueryTag);
-	if (Linked && Linked->Num() == 1) Manager->QueryObjectiveAt((*Linked)[0], Current);
+	if (Manager) Manager->QueryObjectiveAt(Address, Current);
 	return Current;
+}
+
+UQuestObjective* UQuestStateSubsystem::GetActiveObjectiveForTag(FGameplayTag QueryTag) const
+{
+	if (!QueryTag.IsValid()) return nullptr;
+	// The consumer registry is a read projection. The manager alone owns placements.
+	if (const auto* External = ActiveObjectivesByTag.Find(QueryTag))
+		if (auto* Value = External->Get()) return Value;
+	const auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+	UQuestObjective* Current = nullptr;
+	// An inactive exact address is a result. Looking through aliases here can pick a sibling.
+	if (Manager && Manager->QueryObjectiveAt(QueryTag, Current)) return Current;
+	for (const auto& Key : BuildTagSynonymSet(QueryTag))
+		if (const auto* External = ActiveObjectivesByTag.Find(Key))
+			if (auto* Value = External->Get()) return Value;
+	const auto* Linked = ContextualTagsByAssetScopedTag.Find(QueryTag);
+	return Linked && Linked->Num() == 1 ? GetObjectiveAtPlacement((*Linked)[0]) : nullptr;
+}
+
+void UQuestStateSubsystem::RegisterActiveObjective(UQuestObjective* Objective, const TArray<FGameplayTag>& TagSet)
+{
+	if (!Objective) return;
+	for (const FGameplayTag& Tag : TagSet)
+	{
+		if (!Tag.IsValid()) continue;
+		ActiveObjectivesByTag.Add(Tag, Objective);
+	}
+}
+
+void UQuestStateSubsystem::UnregisterActiveObjective(UQuestObjective* Objective)
+{
+	if (!Objective) return;
+	for (auto It = ActiveObjectivesByTag.CreateIterator(); It; ++It)
+	{
+		const TWeakObjectPtr<UQuestObjective>& Weak = It.Value();
+		if (!Weak.IsValid() || Weak.Get() == Objective) It.RemoveCurrent();
+	}
 }
 
 // ── Source registry - write ────────────────────────────────────────────────────────────────────────────────

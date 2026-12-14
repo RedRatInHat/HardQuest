@@ -15,6 +15,12 @@ class TQuestlineDrawingPolicyMixin : public TBase
 public:
 	using TBase::TBase;
 
+	virtual void DrawPreviewConnector(const FGeometry& Geometry, const FVector2f& Start, const FVector2f& End, UEdGraphPin* Pin) override
+	{
+		UQuestlineGraphSchema::SetActiveDragFromPin(Pin);
+		TBase::DrawPreviewConnector(Geometry, Start, End, Pin);
+	}
+
 	// The mouse position the wire-hover tests measure against. 5.8 renamed this member, and the engine is explicit that
 	// the name was the only thing wrong with it: "Use AbsoluteMousePosition instead, no other change of code needed."
 	// The old spelling is the only one that exists on 5.6 and 5.7 and it deprecates on 5.8, so both drawing policies ask

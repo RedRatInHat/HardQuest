@@ -73,13 +73,14 @@ namespace FQuestCatchUpFanout
 	 */
 	struct FTagReconstruction
 	{
-		TWeakObjectPtr<UQuestManagerSubsystem> Issuer;
-		FQuestRunToken Lifetime;
-		SIMPLEQUEST_API bool IsCurrent() const;
 		FGameplayTag MatchedChannel;
 		FQuestEventPayload Payload;          // fully rehydrated, Delivery = CatchUp
 		FQuestPrereqStatus PrereqStatus;     // for the Activated / Enabled delegate args
 		TArray<FReconstructedEvent> Events;  // state-eligible events, canonical fire order
+
+		TWeakObjectPtr<UQuestManagerSubsystem> Issuer;
+		FQuestRunToken Lifetime;
+		SIMPLEQUEST_API bool IsCurrent() const;
 	};
 
 	/**

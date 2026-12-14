@@ -160,9 +160,6 @@ struct FQuestApplyResult
 /** The whole comparison. */
 struct FQuestInPlacePlan
 {
-	/** Set on the plan returned by Apply. Includes partial writes, deferred entries and compile status. */
-	TOptional<FQuestApplyResult> Execution;
-
 	/**
 	 * The QUESTLINE this plan belongs to, both ways round: what an inbound plan would change, and what an outbound plan was
 	 * built FROM. It is also the broker's key, because the panel looks a plan up by the asset it has open - so it is not free
@@ -187,15 +184,6 @@ struct FQuestInPlacePlan
 	 */
 	uint32 SourceFingerprint = 0;
 
-	/** Inbound preview inputs and options. A changed source or graph needs a fresh preview before executing. */
-	FQuestAbsentPolicyResolver ImportPolicies;
-	bool bResetAbsentRequested = false;
-	uint32 ImportBundleFingerprint = 0;
-	uint32 ImportTargetFingerprint = 0;
-	uint32 ImportRootFingerprint = 0;
-	bool bDeleteOrphansRequested = false;
-	bool bDeleteOrphans = false;
-
 	TArray<FQuestNodePlanEntry> Entries;
 	TArray<FString> Warnings;
 
@@ -209,9 +197,6 @@ struct FQuestInPlacePlan
 	int32 UntouchedNodeCount = 0;
 
 	EQuestPlanDirection Direction = EQuestPlanDirection::IntoGraph;
-
-	// Immutable input and write dependencies of a reviewed export. No references to table row memory.
-	TSharedPtr<const struct FQuestRowReview> RowReview;
 
 	/**
 	 * Rows in the destination table this graph holds no claim on. Counted, never entered - a graph describing some rows
@@ -228,9 +213,6 @@ struct FQuestInPlacePlan
 	TArray<FQuestDataEdge> AddedEdges;
 	TArray<FQuestDataEdge> RemovedEdges;
 
-	/** Existing effective wires owned by levels and rows outside the source. */
-	TMap<FString, FQuestDataEdge> ProtectedEdges;
-
 	/**
 	 * Every key this plan mentions, as a reader would recognise it. Edges reference nodes by KEY, which in a canonical
 	 * export is a GUID - so a panel rendering an edge shows two walls of hex for the one question being asked: which
@@ -238,6 +220,24 @@ struct FQuestInPlacePlan
 	 * caller falls back to the key itself.
 	 */
 	TMap<FString, FString> LabelByKey;
+
+	/** Set on the plan returned by Apply. Includes partial writes, deferred entries and compile status. */
+	TOptional<FQuestApplyResult> Execution;
+
+	/** Inbound preview inputs and options. A changed source or graph needs a fresh preview before executing. */
+	FQuestAbsentPolicyResolver ImportPolicies;
+	bool bResetAbsentRequested = false;
+	uint32 ImportBundleFingerprint = 0;
+	uint32 ImportTargetFingerprint = 0;
+	uint32 ImportRootFingerprint = 0;
+	bool bDeleteOrphansRequested = false;
+	bool bDeleteOrphans = false;
+
+	// Immutable input and write dependencies of a reviewed export. No references to table row memory.
+	TSharedPtr<const struct FQuestRowReview> RowReview;
+
+	/** Existing effective wires owned by levels and rows outside the source. */
+	TMap<FString, FQuestDataEdge> ProtectedEdges;
 
 	int32 CountOf(EQuestNodePlanAction Action) const
 	{

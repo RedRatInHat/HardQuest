@@ -146,7 +146,7 @@ int32 ApplyQuestChangesToObject(UObject* Owner, const FString& OwnerKey, const T
 			FText Label;
 			FText Error;
 			if (RestoreQuestCell(Prop, &Label, Change.IncomingValue)
-				&& !ContentNode->IsLabelAvailable(Label.ToString(), Error, CompiledSource))
+				&& !ContentNode->IsLabelAvailableForSource(Label.ToString(), Error, CompiledSource))
 			{
 				OutSkipped.Add(Error.ToString());
 				continue;

@@ -76,8 +76,12 @@
 #include "ToolMenu.h"
 #include "ToolMenus.h"
 #include "Toolkit/QuestlineGraphEditor.h"
+#include "Toolkit/QuestlineGraphPanel.h"
+#include "Graph/QuestlineGraphSchema.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/SWindow.h"
+#include "ConnectionDrawingPolicy.h"
+#include "Rendering/DrawElements.h"
 #include "UObject/Linker.h"
 #include "UObject/LinkerInstancingContext.h"
 #include "UObject/SavePackage.h"
@@ -635,6 +639,68 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 	Story->GetGraphPanel()->UpdateAllAttributes();
 	Native->GetGraphPanel()->UpdateAllAttributes();
 #endif
+
+	// A custom toolkit may bind the same chord as the quest panel. Feed the real UE panel.
+	{
+		FCompileFixture Custom(*NewPackageName());
+		auto* Graph = Custom.Graph->QuestlineEdGraph.Get();
+		TArray<UQuestlineNode_Step*> CustomSteps;
+		Graph->GetNodesOfClass(CustomSteps);
+		const auto Count = Graph->Nodes.Num();
+		int32 Calls = 0;
+		SGraphEditor::FGraphEditorEvents Events;
+		Events.OnSpawnNodeByShortcutAtLocation.BindLambda([&Calls](FInputChord Chord, const FVector2f&)
+		{
+			if (Chord.Key != EKeys::W) return FReply::Unhandled();
+			++Calls;
+			return FReply::Handled();
+		});
+		auto Panel = SNew(SQuestlineGraphPanel, Graph, TSharedPtr<FUICommandList>{}).GraphEvents(Events);
+		auto* Canvas = Panel->GetGraphEditor()->GetGraphPanel();
+		Canvas->Update();
+		Canvas->OnBeginMakingConnection(CustomSteps[0]->FindPinChecked(TEXT("Any Outcome")));
+		Canvas->OnKeyDown(Canvas->GetCachedGeometry(), FKeyEvent(EKeys::W, FModifierKeysState(), 0, false, 0, 0));
+		Canvas->OnStopMakingConnection(true);
+		TestEqual(TEXT("The supplied editor handles the chord once"), Calls, 1);
+		TestEqual(TEXT("A consumed shortcut does not spawn a second node"), Graph->Nodes.Num(), Count);
+
+		// Menu selection happens after the drag operation has ended. Only UE's FromPin survives.
+		UQuestlineGraphSchema::ClearActiveDragFromPin();
+		UEdGraphPin* Source = CustomSteps[0]->FindPinChecked(TEXT("Any Outcome"));
+		FGraphContextMenuBuilder Menu(Graph);
+		Menu.FromPin = Source;
+		Graph->GetSchema()->GetGraphContextActions(Menu);
+		bool bObserved = false;
+		const FDelegateHandle Observer = Graph->AddOnGraphChangedHandler(FOnGraphChanged::FDelegate::CreateLambda(
+			[&](const FEdGraphEditAction& Change)
+			{
+				if (Change.Action & GRAPHACTION_AddNode)
+					bObserved |= UQuestlineGraphSchema::GetActiveDragFromPin() == Source;
+			}));
+		auto Action = Menu.GetAction(0).Actions[0];
+		auto* Added = Action->PerformAction(Graph, Source, FVector2f(512, 128), false);
+		Graph->RemoveOnGraphChangedHandler(Observer);
+		TestNotNull(TEXT("A real schema action produced a node"), Added);
+		TestTrue(TEXT("A post-drop graph listener sees the source during insertion"), bObserved);
+		TestNull(TEXT("The next action cannot inherit the pin"), UQuestlineGraphSchema::GetActiveDragFromPin());
+	}
+	FocusView(*Story);
+	{
+		const auto Window = SNew(SWindow);
+		FSlateWindowElementList Elements(Window);
+		const FSlateRect Clip(0, 0, 200, 200);
+		TUniquePtr<FConnectionDrawingPolicy> Policy(QuestGraph->GetSchema()->CreateConnectionDrawingPolicy(
+			0, 1, 1.f, Clip, Elements, QuestGraph));
+		if (!Policy) return false;
+		Policy->DrawPreviewConnector(Story->GetCachedGeometry(), FVector2f(1, 1), FVector2f(150, 150), QuestOutput);
+		TestTrue(TEXT("A drawing preview supplies the legacy source pin"), UQuestlineGraphSchema::GetActiveDragFromPin() == QuestOutput);
+		UQuestlineGraphSchema::ClearActiveDragFromPin();
+	}
+	UQuestlineGraphSchema::SetActiveDragFromPin(QuestOutput);
+	TestTrue(TEXT("The caller can read its drag"), UQuestlineGraphSchema::GetActiveDragFromPin() == QuestOutput);
+	FocusView(*Native);
+	TestNull(TEXT("Changing tabs retires the legacy drag"), UQuestlineGraphSchema::GetActiveDragFromPin());
+	UQuestlineGraphSchema::ClearActiveDragFromPin();
 
 	// A held creation shortcut is handled by the focused panel only while its own preview is live.
 	const int32 StockCount = K2->Nodes.Num(), StoryCount = QuestGraph->Nodes.Num();

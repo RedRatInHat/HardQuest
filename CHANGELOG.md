@@ -7,6 +7,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Extension compatibility
+
+- Restore native and Blueprint entry points, callback routing, positional initializers and passive graph selection.
+  An extension can change a start policy without discarding the original command context.
+- Route compiler publication through the virtual registrar with one consistent graph.
+- Keep independent signal handlers in input channel order. A typewriter speed change from a character
+  handler takes effect on the next character.
+- See [extension lifetimes](Docs/ExecutionOwnership.md#native-extension-lifetimes) and the
+  [external compatibility check](Tests/README.md) before migrating a project.
+
 ### Quest execution
 
 - Single-target commands count registered placements. An asset catalog entry alone no longer prevents a replay reset.
@@ -28,10 +38,9 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Each open graph routes standard editing and layout commands through its own Unreal graph editor.
   Node and pin menus use the same command context as shortcuts. Mixed cuts preserve nodes that
   cannot be duplicated. Read-only graphs allow inspection and copying.
-- The graph panel now handles shortcut placement, connection previews and cancellation using
-  Unreal's node-spawn delegate. Drawing policies only draw. Extensions that previously called
-  `SetActiveDragFromPin`, `GetActiveDragFromPin` or `ClearActiveDragFromPin` should use the
-  source pin passed to their schema action or the panel's native shortcut delegate.
+- The graph panel gives the host toolkit first refusal on shortcuts. Drawing previews expose the
+  source pin to legacy listeners. During menu insertion the action takes the pin from Unreal,
+  then clears it so the next edit cannot inherit the previous source.
 
 ### Quest execution and editor data
 

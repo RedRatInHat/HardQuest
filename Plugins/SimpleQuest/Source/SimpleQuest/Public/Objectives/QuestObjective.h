@@ -22,6 +22,7 @@ enum class EQuestProgressPolicy : uint8
 	BlockCapture
 };
 
+class UQuestStep;
 
 /**
  * Base class with functions intended to be overridden to provide logic for the completion of a given quest step.
@@ -39,7 +40,6 @@ public:
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnEnableTarget, UObject*, InTargetObject, bool, bNewIsEnabled);
 	FOnEnableTarget OnEnableTarget;
 
-private:
 	friend class UQuestStep;
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FQuestObjectiveComplete, FGameplayTag, OutcomeTag, FName, PathIdentity);
 	FQuestObjectiveComplete OnQuestObjectiveComplete;
@@ -77,8 +77,6 @@ private:
 	 */
 	FOnQuestObjectiveTriggerSatisfied OnQuestObjectiveTriggerSatisfied;
 
-public:
-	
 	/**
 	 * Outcome Tag Discovery																						<br>
 	 * ---------------------																						<br>
@@ -177,8 +175,8 @@ public:
 	void DispatchOnObjectiveActivated(const FQuestObjectiveAuthoredConfig& Authored, const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InOwningStepTag);
 
 	/**
-	 * Manager-facing entry point for triggering objective evaluation. Thin C++ forwarder to the protected
-	 * BlueprintNativeEvent TryCompleteObjective. Same thunk-routing behavior as DispatchSetObjectiveTarget.
+	 * Request evaluation of this objective. Live instances pass through the manager's
+	 * placement and progress gates. Standalone instances invoke TryCompleteObjective directly.
 	 */
 	void DispatchTryCompleteObjective(const FQuestObjectiveTriggerContext& InContext);
 
@@ -208,7 +206,6 @@ public:
 	 * override can branch on completion-versus-interruption without a signature change. Deliberately has no default:
 	 * a custom Step calling this should say which path it is on rather than inherit a guess.
 	 */
-private:
 	void DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason Reason);
 	
 	/**
@@ -219,8 +216,6 @@ private:
 	 */
 	void MarkReleased();
 
-public:
-	
 	// ── Save/load - per-instance state hook ───────────────────────────────────────────────────────────────
 	//
 	// Objectives that carry durable per-instance progress (e.g. a running count) override these so save/load can
@@ -243,7 +238,7 @@ public:
 	virtual bool AcceptsProgress(const FSimpleQuestObjectiveSaveState& State) const { return State.bHasState; }
 
 	/** Re-apply progress from a save-state struct after the objective has been rebuilt on load. Base is a no-op. */
-	UFUNCTION(BlueprintNativeEvent, Category = "Quest|Objectives")
+	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Quest|Objectives")
 	void RestoreObjectiveState(const FSimpleQuestObjectiveSaveState& State);
 	
 protected:
@@ -397,6 +392,9 @@ private:
 	 */
 	UPROPERTY()
 	FQuestObjectiveTriggerContext LastTriggerContext;
+	const FQuestObjectiveTriggerContext* ActiveTrigger = nullptr;
+	// Domain delivery uses the live relationship. Public multicast delegates are notifications.
+	UQuestStep* LiveOwner() const;
 
 	/**
 	 * Field-level overlay: returns AdopterContext with TriggeredActor / Instigator / CustomData fallback-populated
@@ -431,9 +429,8 @@ private:
 	UPROPERTY()
 	bool bHasCompleted = false;
 
-	enum class EDelivery : uint8 { None, Trigger, Restore };
-	EDelivery PendingDelivery = EDelivery::None;
-	bool Consume(EDelivery Expected);
+	bool bRestoringProgress = false;
+	void ExecuteTrigger(const FQuestObjectiveTriggerContext& InContext);
 	
 	/**
 	 * Set by the owning Step when it releases this Objective. Distinct from bHasCompleted: an interrupted Objective is

@@ -517,7 +517,24 @@ uint32 FQuestlineGraphCompiler::ComputeSourceHash(UQuestlineGraph* Root)
 	return Combined;
 }
 
+// Keep the original per-compiler override point. The default resolves the module's policy
+// on each classification, including for compilers that predate a factory change.
+namespace
+{
+    class FModuleTraversal final : public FQuestlineGraphTraversalPolicy
+    {
+        static const FQuestlineGraphTraversalPolicy& Shared() { return ISimpleQuestEditorModule::Get().GetTraversalPolicy(); }
+    public:
+        bool IsExitNode(const UEdGraphNode* Node) const override { return Shared().IsExitNode(Node); }
+        bool IsContentNode(const UEdGraphNode* Node) const override { return Shared().IsContentNode(Node); }
+        bool IsPassThroughNode(const UEdGraphNode* Node) const override { return Shared().IsPassThroughNode(Node); }
+        const UEdGraphPin* GetPassThroughOutputPin(const UEdGraphNode* Node) const override { return Shared().GetPassThroughOutputPin(Node); }
+        const UEdGraphPin* GetPassThroughInputPin(const UEdGraphNode* Node) const override { return Shared().GetPassThroughInputPin(Node); }
+    };
+}
+
 FQuestlineGraphCompiler::FQuestlineGraphCompiler()
+    : TraversalPolicy(MakeUnique<FModuleTraversal>())
 {
 }
 
@@ -1187,22 +1204,10 @@ bool FQuestlineGraphCompiler::PublishCompiledGraph(UQuestlineGraph& Asset, UQues
 		}
 	}
 
-	// The released hook receives the real asset and can read the candidate tag list through its accessor.
-	{
-		const TGuardValue<TArray<FName>> CandidateTags(Asset.CompiledQuestTags, Pending.CompiledQuestTags);
-		RegisterCompiledTags(&Asset);
-	}
+	// Resolve the candidate locally. The compiler override owns publication of the finished asset.
 	UPackage* Package = Asset.GetPackage();
 	const bool bHasRegistry = Package && Package != GetTransientPackage() && !Package->HasAnyFlags(RF_Transient);
-	auto RestoreRegisteredTags = [&]
-	{
-		if (bHasRegistry) ISimpleQuestEditorModule::Get().RegisterCompiledTags(Package->GetName(), Asset.CompiledQuestTags);
-	};
-	if (!MaterializeGraphIdentities(Pending, bHasRegistry || VerificationCopy))
-	{
-		RestoreRegisteredTags();
-		return false;
-	}
+	if (!MaterializeGraphIdentities(Pending, bHasRegistry || VerificationCopy)) return false;
 
 	struct FExportLocation
 	{
@@ -1236,7 +1241,6 @@ bool FQuestlineGraphCompiler::PublishCompiledGraph(UQuestlineGraph& Asset, UQues
 			const bool bRestored = Prior.Object->Rename(*Prior.Name.ToString(), Prior.Outer, Flags);
 			ensureMsgf(bRestored, TEXT("Could not restore the compiled export '%s'."), *Prior.Name.ToString());
 		}
-		RestoreRegisteredTags();
 		AddError(FString::Printf(TEXT("Cannot publish '%s': cannot move compiled subobject '%s'."),
 			*Asset.GetName(), *Original.Name.ToString()));
 		return false;
@@ -1265,6 +1269,7 @@ bool FQuestlineGraphCompiler::PublishCompiledGraph(UQuestlineGraph& Asset, UQues
 	Asset.EntryDeactivatedDeactivateTags = MoveTemp(Pending.EntryDeactivatedDeactivateTags);
 	Asset.OutwardSetterGroupTags = MoveTemp(Pending.OutwardSetterGroupTags);
 	Asset.ListenerGroupTags = MoveTemp(Pending.ListenerGroupTags);
+    RegisterCompiledTags(&Asset);
 	return true;
 }
 
@@ -2243,7 +2248,7 @@ void FQuestlineGraphCompiler::CompileOutputWiring(
             auto CheckExit = [this](UEdGraphPin* Pin) -> bool
             {
                 TSet<const UEdGraphNode*> V;
-                return ISimpleQuestEditorModule::Get().GetTraversalPolicy().HasDownstreamExit(Pin, V);
+                return (*TraversalPolicy).HasDownstreamExit(Pin, V);
             };
             bool bCompletesParent = false;
             for (UEdGraphPin* Pin : ContentNode->Pins)
@@ -2317,7 +2322,7 @@ TArray<FName> FQuestlineGraphCompiler::ResolveEntryTags(
 			if (UQuestlineNodeBase::GetPinRoleOf(Pin) == EQuestPinRole::AnyOutcomeOut && PinDests.Num() > 0)
 		    {
 		        TSet<FQuestEffectiveSource> ReachingSources;
-		        const auto& GraphTraversalPolicy = ISimpleQuestEditorModule::Get().GetTraversalPolicy();
+		        const auto& GraphTraversalPolicy = (*TraversalPolicy);
 		        GraphTraversalPolicy.CollectEntryReachingSources(Graph, ReachingSources);
 
 		        for (const FQuestEffectiveSource& Source : ReachingSources)
@@ -2703,7 +2708,7 @@ void FQuestlineGraphCompiler::CollectTransitiveParentSources(UEdGraph* InGraph, 
 	VisitedGraphs.Add(InGraph);
 
 	TSet<FQuestEffectiveSource> LocalSources;
-	ISimpleQuestEditorModule::Get().GetTraversalPolicy().CollectEntryReachingSources(InGraph, LocalSources);
+	(*TraversalPolicy).CollectEntryReachingSources(InGraph, LocalSources);
 
 	for (const FQuestEffectiveSource& Source : LocalSources)
 	{
@@ -2996,7 +3001,7 @@ int32 FQuestlineGraphCompiler::CompilePrerequisiteFromOutputPin(
 					*TagPrefix, *OutputPin->PinName.ToString()), Entry);
 				return INDEX_NONE;
 			}
-			const int32 LeafIndex = OutExpression.AddEntryLeaf(QuestTagName, Signal->Outcome, Source);
+			const int32 LeafIndex = OutExpression.AddEntryLeafFromSource(QuestTagName, Signal->Outcome, Source);
 			OutExpression.Nodes[LeafIndex].PendingQuestTagName = QuestTagName;
 			return LeafIndex;
 		}
@@ -3504,7 +3509,7 @@ void FQuestlineGraphCompiler::CollectActivationGroupMetadata(UEdGraph* Graph, co
 			TSet<const UEdGraphNode*> VisitedNodes;
 			for (const UEdGraphPin* Linked : ActivatePin->LinkedTo)
 			{
-				ISimpleQuestEditorModule::Get().GetTraversalPolicy().CollectEffectiveSources(Linked, SourcePins, VisitedNodes);
+				(*TraversalPolicy).CollectEffectiveSources(Linked, SourcePins, VisitedNodes);
 			}
 
 			for (const UEdGraphPin* SourcePin : SourcePins)
@@ -3548,7 +3553,7 @@ void FQuestlineGraphCompiler::CollectActivationGroupMetadata(UEdGraph* Graph, co
 
 			TSet<const UEdGraphPin*> Terminals;
 			TSet<const UEdGraphNode*> VisitedNodes;
-			ISimpleQuestEditorModule::Get().GetTraversalPolicy().CollectActivationTerminals(ForwardPin, Terminals, VisitedNodes);
+			(*TraversalPolicy).CollectActivationTerminals(ForwardPin, Terminals, VisitedNodes);
 
 			for (const UEdGraphPin* Terminal : Terminals)
 			{
@@ -4045,24 +4050,29 @@ void FQuestlineGraphCompiler::BuildRewardManifest(UQuestlineGraph* InGraph)
 FGameplayTag FQuestlineGraphCompiler::BindCompiledName(FName Name, bool bRequired)
 {
 	FGameplayTag Tag = FGameplayTag::RequestGameplayTag(Name, false);
-	if (Tag.IsValid() || !bRequired) return Tag;
-	if (VerificationCopy && !Name.IsNone())
+	if (Tag.IsValid()) return Tag;
+	if (!Name.IsNone() && (PlannedNames.Contains(Name) || (VerificationCopy && bRequired)))
 	{
 		UGameplayTagsManager::Get().ImportSingleGameplayTag(Tag, Name, true);
 		if (Tag.GetTagName() == Name)
 		{
-			bVerifiedByNameOnly = true;
+			if (VerificationCopy) bVerifiedByNameOnly = true;
 			return Tag;
 		}
 	}
+	if (!bRequired) return {};
 	AddError(FString::Printf(TEXT("Cannot bind required graph identity or prerequisite '%s'."), *Name.ToString()));
 	return {};
 }
 
 bool FQuestlineGraphCompiler::MaterializeGraphIdentities(UQuestlineGraph& Pending, bool bMaterialize)
 {
-	// Runtime resolution needs the published registry. A draft uses the same identity
-	// binder for node, alias and exit tags, including those the registry does not yet know.
+	// Before committing, only this graph's own names can be new. Missing external dependencies fail.
+	PlannedNames.Reset();
+	ON_SCOPE_EXIT { PlannedNames.Reset(); };
+	if (bMaterialize)
+		for (FName Key : Pending.CompiledQuestTags)
+			FQuestTagComposer::ForEachCompiledName(Key, [this](FName Name) { PlannedNames.Add(Name); });
 	for (const auto& [Name, Node] : Pending.CompiledNodes)
 	{
 		if (!Node || Name.ToString().StartsWith(TEXT("Util_"))) continue;

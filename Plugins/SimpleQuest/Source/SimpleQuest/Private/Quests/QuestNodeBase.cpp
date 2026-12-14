@@ -18,8 +18,24 @@ UWorld* UQuestNodeBase::GetWorld() const
     return CachedGameInstance.IsValid() ? CachedGameInstance->GetWorld() : nullptr;
 }
 
+FQuestRunToken UQuestNodeBase::CaptureOutput() const
+{
+    const auto* Game = CachedGameInstance.Get();
+    const auto* Manager = Game ? Game->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+    return Manager ? Manager->ReadExecution(this) : FQuestRunToken{};
+}
+
+bool UQuestNodeBase::CanDeliver(const FQuestRunToken& Run) const
+{
+    const auto* Game = CachedGameInstance.Get();
+    const auto* Manager = Game ? Game->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
+    return Manager ? Manager->IsCurrentRun(Run) : !Run.HasIssuer() && CachedGameInstance.IsExplicitlyNull();
+}
+
 void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
 {
+    if (!CanDeliver(CaptureOutput())) return;
+    LastIncomingEventID = PendingActivationContext.IncomingParams.OriginatingEventID;
     // Prerequisite bypass - a caller asked to activate ignoring prereqs (a deliberate jump / unlock / replay press).
     // Consume the one-shot flag and, crucially, cancel any deferral this instance is still holding from an earlier
     // armed activation. Without the cancel, that lingering subscription would fire a SECOND ActivateInternal later
@@ -45,7 +61,7 @@ void UQuestNodeBase::Activate(FGameplayTag InContextualTag)
     
     DeferActivation(InContextualTag);
     // Refusal observers can synchronously cancel this attempt or satisfy its prerequisites.
-    OnNodeActivationRefused.ExecuteIfBound(this, InContextualTag);
+    EmitOutput(OwnerOnNodeActivationRefused, OnNodeActivationRefused, this, InContextualTag);
 }
 
 void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
@@ -64,8 +80,12 @@ void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
     Path.Add(this);
     ON_SCOPE_EXIT { Path.Pop(EAllowShrinking::No); };
     const TGuardValue<FQuestRunToken> Run(ExecutingRun, Manager ? Manager->ReadExecution(this) : FQuestRunToken{});
+    if (!CanDeliver(ExecutingRun)) return;
+    ++OutputGeneration;
+    DeferredOutputRun = ExecutingRun;
     CancelDeferredActivation();
-    const FQuestObjectiveRuntimeContext Context = PendingActivationContext;
+    auto Context = PendingActivationContext;
+    if (LastIncomingEventID.IsValid()) Context.IncomingParams.OriginatingEventID = LastIncomingEventID;
     TGuardValue<const FQuestObjectiveRuntimeContext*> ActiveContext(ExecutingActivation, &Context);
     ActivateInternal(InContextualTag);
 }
@@ -73,7 +93,7 @@ void UQuestNodeBase::ExecuteActivation(FGameplayTag InContextualTag)
 TArray<FQuestObjectiveRuntimeContext> UQuestNodeBase::DrainPendingActivations()
 {
     TArray<FQuestObjectiveRuntimeContext> Accepted;
-    Swap(Accepted, PendingActivations);
+    Swap(Accepted, PendingEntryActivations);
     if (Accepted.IsEmpty()) Accepted.Add(PendingActivationContext);
     PendingActivationContext = {};
     return Accepted;
@@ -105,32 +125,49 @@ EPrereqTriState UQuestNodeBase::EvaluateActivationPrerequisites() const
 
 void UQuestNodeBase::ActivateInternal(FGameplayTag InContextualTag)
 {
-    OnNodeStarted.ExecuteIfBound(this, InContextualTag);
+    EmitOutput(OwnerOnNodeStarted, OnNodeStarted, this, InContextualTag);
 }
 
 void UQuestNodeBase::DeactivateInternal(FGameplayTag InContextualTag)
 {
+    ++OutputGeneration;
+    DeferredOutputRun = {};
     // Cancel any deferred prereq subscriptions that are still live
     CancelDeferredActivation();
     if (QueuesActivations()) PendingActivationContext = {};
-    PendingActivations.Reset();
+    PendingEntryActivations.Reset();
 }
 
 bool UQuestNodeBase::IsActivationCurrent() const
 {
-    const UGameInstance* Instance = CachedGameInstance.Get();
-    const auto* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
-    return !Manager || Manager->IsCurrentRun(ExecutingRun);
+    return CanDeliver(ExecutingRun);
+}
+
+FSimpleDelegate UQuestNodeBase::BindForwardActivation()
+{
+    const FQuestRunToken Run = OutputRun();
+    const auto Context = ExecutingActivation ? *ExecutingActivation : PendingActivationContext;
+    return FSimpleDelegate::CreateWeakLambda(this, [this, Run, Context, Attempt = OutputGeneration]
+    {
+        if (Attempt != OutputGeneration || !CanDeliver(Run)) return;
+        const TGuardValue<FQuestRunToken> Owner(ExecutingRun, Run);
+        const TGuardValue<const FQuestObjectiveRuntimeContext*> Input(ExecutingActivation, &Context);
+        ForwardActivation();
+    });
 }
 
 void UQuestNodeBase::ForwardActivation()
 {
+    // A native utility node can complete later. Never mint a fresh run for its response.
+    const TGuardValue<FQuestRunToken> Scope(ExecutingRun, OutputRun());
     if (!IsActivationCurrent()) return;
-    OnNodeForwardActivated.ExecuteIfBound(this);
+    EmitOutput(OwnerOnNodeForwardActivated, OnNodeForwardActivated, this);
 }
 
 void UQuestNodeBase::ResetTransientState()
 {
+    ++OutputGeneration;
+    DeferredOutputRun = {};
     // Handles reference a SignalSubsystem from the previous PIE session - now dead. Clearing the map without
     // unsubscribing is safe: the owning subsystem is gone, there's nothing left to unsubscribe from.
     PrereqSubscriptionHandles.Reset();
@@ -138,8 +175,9 @@ void UQuestNodeBase::ResetTransientState()
     DeferredContextualTag = FGameplayTag::EmptyTag;
     bWasGiverGated = false;
     bBypassPrerequisitesOnce = false;
+    LastIncomingEventID = {};
     PendingActivationContext = FQuestObjectiveRuntimeContext{};
-    PendingActivations.Reset();
+    PendingEntryActivations.Reset();
 }
 
 bool UQuestNodeBase::CancelDeferredActivation()
@@ -163,8 +201,9 @@ void UQuestNodeBase::EndRun()
     CancelDeferredActivation();
     bWasGiverGated = false;
     bBypassPrerequisitesOnce = false;
+    LastIncomingEventID = {};
     PendingActivationContext = FQuestObjectiveRuntimeContext{};
-    PendingActivations.Reset();
+    PendingEntryActivations.Reset();
 }
 
 void UQuestNodeBase::DeferActivation(FGameplayTag InContextualTag)
@@ -215,6 +254,12 @@ void UQuestNodeBase::OnPrereqFactAdded(FGameplayTag Channel, const FWorldStateFa
     *Channel.ToString(),
     *Event.StateTag.ToString());
 
+    if (auto* GI = CachedGameInstance.Get())
+        if (auto* State = GI->GetSubsystem<UQuestStateSubsystem>())
+        {
+            const auto Cause = State->GetPathFactWriteEventID(Event.StateTag);
+            if (Cause.IsValid()) LastIncomingEventID = Cause;
+        }
     TryActivateDeferred();
 }
 
@@ -237,6 +282,7 @@ void UQuestNodeBase::OnPrereqResolutionRecorded(FGameplayTag Channel, const FQue
         *Channel.ToString(),
         *Event.GetQuestTag().ToString(),
         Event.OriginatingEventID.IsValid() ? *Event.OriginatingEventID.AuthoredNodeGuid.ToString(EGuidFormats::Short) : TEXT("(invalid)"));
+    LastIncomingEventID = Event.OriginatingEventID;
     TryActivateDeferred();
 }
 
@@ -247,6 +293,7 @@ void UQuestNodeBase::OnPrereqEntryRecorded(FGameplayTag Channel, const FQuestEnt
         DeferredContextualTag.IsValid() ? *DeferredContextualTag.ToString() : TEXT("(utility)"),
         *Channel.ToString(),
         *Event.GetQuestTag().ToString());
+    LastIncomingEventID = Event.OriginatingEventID;
     TryActivateDeferred();
 }
 
@@ -263,7 +310,7 @@ void UQuestNodeBase::TryActivateDeferred()
 
     if (!bSatisfied)
     {
-        OnNodeActivationRefused.ExecuteIfBound(this, DeferredContextualTag);
+        EmitOutput(OwnerOnNodeActivationRefused, OnNodeActivationRefused, this, DeferredContextualTag);
         return;
     }
 

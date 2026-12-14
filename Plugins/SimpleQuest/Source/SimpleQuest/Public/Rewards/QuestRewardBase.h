@@ -35,6 +35,9 @@ class SIMPLEQUEST_API UQuestRewardBase : public UObject
 
 public:
 	/** Produces the deliveries of one invocation, including a reentrant invocation on the same instance. */
+	void DispatchTryGrantReward(const FQuestRewardActivationContext& Incoming);
+	TArray<FQuestRewardContext> TakePendingGrants() { return MoveTemp(CompletedGrants); }
+
 	TArray<FQuestRewardContext> CollectGrants(const FQuestRewardActivationContext& Incoming);
 
 		TArray<FQuestRewardPreview> DispatchDescribeReward(AActor* Viewer, FGameplayTag ResolvingQuestTag) const;
@@ -47,7 +50,8 @@ public:
 	 * declares them - and because both grant paths (the node, and the manager for questline-level rewards) go through
 	 * one implementation rather than two that can drift.
 	 */
-	bool ApplyModifiers(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming,
+	bool ApplyModifiers(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming) const;
+	bool ApplyModifiersForState(FQuestRewardContext& Grant, const FQuestRewardActivationContext& Incoming,
 		const class UQuestStateSubsystem* State = nullptr) const;
 
 #if WITH_EDITOR
@@ -139,5 +143,9 @@ private:
 	/** Grants queued by DeliverReward during TryGrantReward; owned by the innermost CollectGrants invocation. */
 	UPROPERTY()
 	TArray<FQuestRewardContext> PendingGrants;
+
+	// Unread batches are separate from the current invocation's output.
+	UPROPERTY(Transient)
+	TArray<FQuestRewardContext> CompletedGrants;
 	int32 CollectionDepth = 0;
 };

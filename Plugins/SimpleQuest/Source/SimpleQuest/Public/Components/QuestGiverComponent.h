@@ -259,9 +259,9 @@ public:
 	UFUNCTION(BlueprintCallable)
 	const FGameplayTagContainer& GetQuestTagsToGive() const { return QuestTagsToGive; }
 
-	/** Snapshot order for GiveAllQuests. The tag container is only a membership projection. */
+	/** The same runtime sequence that GiveAllQuests reads, including edits made by native subclasses. */
 	UFUNCTION(BlueprintPure, Category="QuestGiver")
-	const TArray<FGameplayTag>& GetOfferOrder() const { return SerializedOfferOrder; }
+	const TArray<FGameplayTag>& GetOfferOrder() const { return QuestTagsToGive.GetGameplayTagArray(); }
 
 	/** Compatibility with Blueprint assignments to QuestTagsToGive. */
 	UFUNCTION(BlueprintSetter)
@@ -281,8 +281,9 @@ public:
 	UFUNCTION(BlueprintCallable)
 	FGameplayTagContainer GetRegisteredQuestTagsToGive() const;
 
-protected:
 	virtual void Serialize(FArchive& Ar) override;
+
+protected:
 	virtual void PerformDeferredRegistration() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
@@ -330,7 +331,7 @@ protected:
 private:
 	friend class UQuestManagerSubsystem;
 
-	/** Ordered source of offers. Retain the previous archive name for existing packages. */
+	/** Explicit order for editor changes and Blueprint deltas. Mirrored to the runtime tag container on load. */
 	UPROPERTY(EditAnywhere, Category="Quest", meta=(DisplayName="Quest Tags To Give", Categories="SimpleQuest.Questline"))
 	TArray<FGameplayTag> SerializedOfferOrder;
 

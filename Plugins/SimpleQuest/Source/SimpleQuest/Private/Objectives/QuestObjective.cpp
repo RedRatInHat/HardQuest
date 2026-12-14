@@ -47,6 +47,12 @@ void UQuestObjective::DispatchOnObjectiveActivated(const FQuestObjectiveAuthored
 	OnObjectiveActivated(Authored, Runtime);
 }
 
+UQuestStep* UQuestObjective::LiveOwner() const
+{
+	auto* Step = GetTypedOuter<UQuestStep>();
+	return Step && Step->GetLiveObjective() == this ? Step : nullptr;
+}
+
 bool UQuestObjective::CanWriteProgress() const
 {
 	if (bIsReleased || bHasCompleted) return false;
@@ -54,39 +60,44 @@ bool UQuestObjective::CanWriteProgress() const
 	return !Step || Step->GetLiveObjective() == this;
 }
 
-bool UQuestObjective::Consume(EDelivery Expected)
-{
-	if (!CanWriteProgress()) return false;
-	// A detached objective has no live quest state (asset preview or standalone model).
-	if (!GetTypedOuter<UQuestStep>()) return true;
-	if (PendingDelivery != Expected) return false;
-	PendingDelivery = EDelivery::None;
-	return true;
-}
-
 void UQuestObjective::Deliver(FDeliveryKey, const FQuestObjectiveTriggerContext& Trigger)
 {
-	const TGuardValue<EDelivery> Scope(PendingDelivery, EDelivery::Trigger);
-	DispatchTryCompleteObjective(Trigger);
+	ExecuteTrigger(Trigger);
 }
 
 void UQuestObjective::Deliver(FDeliveryKey, const FSimpleQuestObjectiveSaveState& Progress)
 {
 	if (!CanWriteProgress()) return;
-	const TGuardValue<EDelivery> Scope(PendingDelivery, EDelivery::Restore);
+	const TGuardValue<bool> Scope(bRestoringProgress, true);
 	RestoreObjectiveState(Progress);
 }
 
 bool UQuestObjective::ConsumeRestore()
 {
-	return Consume(EDelivery::Restore);
+	if (!CanWriteProgress()) return false;
+	if (!GetTypedOuter<UQuestStep>()) return true;
+	return std::exchange(bRestoringProgress, false);
 }
 
 void UQuestObjective::DispatchTryCompleteObjective(const FQuestObjectiveTriggerContext& InContext)
 {
-	if (!Consume(EDelivery::Trigger)) return;
+	if (!CanWriteProgress()) return;
+	if (auto* Step = GetTypedOuter<UQuestStep>())
+	{
+		auto* GI = Step->GetWorld() ? Step->GetWorld()->GetGameInstance() : nullptr;
+		if (auto* Manager = GI ? GI->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
+			Manager->TriggerObjective(*this, InContext);
+		return;
+	}
+	ExecuteTrigger(InContext);
+}
+
+void UQuestObjective::ExecuteTrigger(const FQuestObjectiveTriggerContext& InContext)
+{
 	const auto Updating = GuardQuestStateChange();
-	const TGuardValue<FQuestObjectiveTriggerContext> Attempt(LastTriggerContext, InContext);
+	// Nested calls borrow the current context. The outer attempt owns the delayed response.
+	if (!ActiveTrigger) LastTriggerContext = InContext;
+	const TGuardValue<const FQuestObjectiveTriggerContext*> Attempt(ActiveTrigger, &InContext);
 	TryCompleteObjective(InContext);
 }
 
@@ -99,12 +110,13 @@ FQuestStateChange UQuestObjective::GuardQuestStateChange() const
 
 FQuestObjectiveTriggerContext UQuestObjective::ResolveTriggerContext(const FQuestObjectiveTriggerContext& AdopterContext) const
 {
+	const FQuestObjectiveTriggerContext& Origin = ActiveTrigger ? *ActiveTrigger : LastTriggerContext;
 	FQuestObjectiveTriggerContext Out = AdopterContext;
-	if (!Out.TriggeredActor) Out.TriggeredActor = LastTriggerContext.TriggeredActor;
-	if (!Out.Instigator.IsValid()) Out.Instigator = LastTriggerContext.Instigator;
-	if (!Out.CustomData.IsValid()) Out.CustomData = LastTriggerContext.CustomData;
-	if (!Out.CustomTag.IsValid()) Out.CustomTag = LastTriggerContext.CustomTag;
-	if (!Out.OriginatingTriggerComponent.IsValid()) Out.OriginatingTriggerComponent = LastTriggerContext.OriginatingTriggerComponent;
+	if (!Out.TriggeredActor) Out.TriggeredActor = Origin.TriggeredActor;
+	if (!Out.Instigator.IsValid()) Out.Instigator = Origin.Instigator;
+	if (!Out.CustomData.IsValid()) Out.CustomData = Origin.CustomData;
+	if (!Out.CustomTag.IsValid()) Out.CustomTag = Origin.CustomTag;
+	if (Origin.OriginatingTriggerComponent.IsValid()) Out.OriginatingTriggerComponent = Origin.OriginatingTriggerComponent;
 	return Out;
 }
 
@@ -114,9 +126,7 @@ void UQuestObjective::DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivation
 	if (Reason == EQuestObjectiveDeactivationReason::Interrupted) MarkReleased();
 	else OnObjectiveDeactivated();
 	// Clear cached identity after the subclass override has had its last chance to read it - keeps GetOwningStepTag()
-	// and GetDeactivationReason() honest after the Step releases this Objective. The Step also calls
-	// UnregisterActiveObjective on the QSS (see UQuestStep::DeactivateInternal / OnObjectiveComplete) so the
-	// live-objective registry stays in sync.
+	// and GetDeactivationReason() honest after the Step releases this Objective.
 	DeactivationReason = EQuestObjectiveDeactivationReason::Unspecified;
 	OwningStepTag = FGameplayTag();
 }
@@ -204,6 +214,8 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 	// placements supply NAME_None and depend on this fallback for back-compat; dynamic K2 placements supply an
 	// explicit PathIdentity from the node's authored PathName.
 	const FName ResolvedPath = PathIdentity.IsNone() ? OutcomeTag.GetTagName() : PathIdentity;
+	if (auto* Owner = LiveOwner()) Owner->OnObjectiveComplete(OutcomeTag, ResolvedPath);
+	if (bIsReleased) return;
 	OnQuestObjectiveComplete.Broadcast(OutcomeTag, ResolvedPath);
 
 	// No forced teardown. The Step releases its reference at the end of THIS frame (UQuestStep::ScheduleCompletedObjectiveRelease) -
@@ -217,6 +229,8 @@ void UQuestObjective::ReportProgress(const FQuestObjectiveTriggerContext& Progre
 	const auto Updating = GuardQuestStateChange();
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(ProgressContext);
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("ReportProgress: %d/%d - %s"), Effective.CurrentCount, Effective.RequiredCount, *GetFullName());
+	if (auto* Owner = LiveOwner()) Owner->OnObjectiveProgress(Effective);
+	if (bIsReleased) return;
 	OnQuestObjectiveProgress.Broadcast(Effective);
 }
 
@@ -228,6 +242,8 @@ void UQuestObjective::RefuseTrigger(FGameplayTag RefusalReason, const FQuestObje
 		*RefusalReason.ToString(),
 		Effective.TriggeredActor ? *Effective.TriggeredActor->GetName() : TEXT("(none)"),
 		*GetFullName());
+	if (auto* Owner = LiveOwner()) Owner->OnObjectiveRefused(RefusalReason, Effective);
+	if (bIsReleased) return;
 	OnQuestObjectiveRefused.Broadcast(RefusalReason, Effective);
 }
 
@@ -238,6 +254,8 @@ void UQuestObjective::PublishTriggerDeactivation(FGameplayTag OutcomeTag, const 
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("UQuestObjective::PublishTriggerDeactivation : Outcome=%s - %s"),
 		*OutcomeTag.ToString(),
 		*GetFullName());
+	if (auto* Owner = LiveOwner()) Owner->OnObjectiveTriggerDeactivation(OutcomeTag, Effective);
+	if (bIsReleased) return;
 	OnQuestObjectiveTriggerDeactivation.Broadcast(OutcomeTag, Effective);
 }
 
@@ -248,6 +266,8 @@ void UQuestObjective::PublishTriggerSatisfied(const FQuestObjectiveTriggerContex
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("UQuestObjective::PublishTriggerSatisfied : actor=%s - %s"),
 		Effective.TriggeredActor ? *Effective.TriggeredActor->GetName() : TEXT("null"),
 		*GetFullName());
+	if (auto* Owner = LiveOwner()) Owner->OnObjectiveTriggerSatisfied(Effective);
+	if (bIsReleased) return;
 	OnQuestObjectiveTriggerSatisfied.Broadcast(Effective);
 }
 

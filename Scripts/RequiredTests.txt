@@ -480,6 +480,7 @@ SimpleQuest.TagComposer.StripOutcomePrefix
 SimpleQuest.TagComposer.SwapNamespacePrefix
 SimpleUI.Typewriter.AppendDuringSkip
 SimpleUI.Typewriter.ClearDuringSkip
+SimpleUI.Typewriter.DelayDuringChar
 SimpleUI.Typewriter.EndIdentity
 SimpleUI.Typewriter.InsertDuringSkip
 SimpleUI.Typewriter.Instant

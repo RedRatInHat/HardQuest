@@ -14,7 +14,7 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FTypewriterQueueContract, "SimpleUI.Typewriter
 void FTypewriterQueueContract::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
     Names = Commands = { TEXT("Instant"), TEXT("AppendDuringSkip"), TEXT("ReplaceDuringSkip"),
-        TEXT("InsertDuringSkip"), TEXT("PauseFromEnd"), TEXT("ClearDuringSkip"), TEXT("InterruptStart"), TEXT("InterruptChar"), TEXT("PauseAndRelease"), TEXT("TimedDwell"), TEXT("EndIdentity") };
+        TEXT("InsertDuringSkip"), TEXT("PauseFromEnd"), TEXT("ClearDuringSkip"), TEXT("InterruptStart"), TEXT("InterruptChar"), TEXT("PauseAndRelease"), TEXT("TimedDwell"), TEXT("EndIdentity"), TEXT("DelayDuringChar") };
 }
 bool FTypewriterQueueContract::RunTest(const FString& Mode)
 {
@@ -43,6 +43,30 @@ bool FTypewriterQueueContract::RunTest(const FString& Mode)
     Text->SetDisplayDelayMinMax(Instant ? FVector2D::ZeroVector : FVector2D(1.0,1.0));
     Text->SetNextTextDelay(0);
     const FText Line = FText::FromString(TEXT("Same line"));
+    if (Mode == TEXT("DelayDuringChar"))
+    {
+        Events->AtChar = [Widget = Text.Get()] { Widget->SetDisplayDelayMinMax(FVector2D(0.1, 0.1)); };
+        Text->QueueText(Line);
+        TestEqual(TEXT("Only the first character is immediate"), Text->GetText().ToString().Len(), 1);
+        // The initial tick activates pending timers. Time advances on subsequent frames.
+        World->GetTimerManager().Tick(0.f);
+        ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Fixture, Text, Events, Frame = GFrameCounter, Early = true]() mutable
+        {
+            if (Frame == GFrameCounter) return false;
+            Frame = GFrameCounter;
+            Fixture->Game->GetWorld()->GetTimerManager().Tick(Early ? 0.05f : 0.10f);
+            if (Early)
+            {
+                TestEqual(TEXT("The new delay is not immediate"), Text->GetText().ToString().Len(), 1);
+                Early = false;
+                return false;
+            }
+            TestEqual(TEXT("A delay changed by the first observer controls the next character"), Text->GetText().ToString().Len(), 2);
+            Events->AtChar = nullptr;
+            return true;
+        }));
+        return !HasAnyErrors();
+    }
     if (Mode == TEXT("EndIdentity"))
 	{
 		enum class EEdit { Interrupt, Replace, Natural, Clear, Nested, Identical };

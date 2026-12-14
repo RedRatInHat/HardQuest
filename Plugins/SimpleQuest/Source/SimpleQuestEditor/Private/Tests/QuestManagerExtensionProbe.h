@@ -3,7 +3,38 @@
 #pragma once
 
 #include "Subsystems/QuestManagerSubsystem.h"
+#include "Quests/QuestNodeBase.h"
 #include "QuestManagerExtensionProbe.generated.h"
+
+// No knowledge of the built-in passive node classes is required for this hook.
+UCLASS(NotBlueprintable)
+class UQuestReplacementProbe : public UQuestNodeBase
+{
+	GENERATED_BODY()
+public:
+	void Init() { QuestContentGuid = AuthoredNodeGuid = FGuid::NewGuid(); }
+	static inline int32 Refreshes = 0;
+	static inline TWeakObjectPtr<UQuestReplacementProbe> Current;
+	// An active graph and a passive extension observe the same replacement independently.
+	UPROPERTY()
+	bool bPassive = false;
+	static inline TFunction<int32()> ReadPeer;
+	static inline int32 ValueOnReplacement = -1;
+	void OnQuestStateReplaced() override
+	{
+		if (bPassive)
+		{
+			ValueOnReplacement = ReadPeer ? ReadPeer() : -1;
+			return;
+		}
+		++Refreshes;
+		Current = this;
+	}
+	void ActivateInternal(FGameplayTag) override {} // Wait for an asynchronous response.
+	void Begin(FName Next) { NextNodesOnForward.Add(Next); Activate({}); }
+	void Resume() { ForwardActivation(); }
+	using UQuestNodeBase::BindForwardActivation;
+};
 
 // Consumer of the upstream manager API. Keep the override signatures independent
 // of the implementation. A same-named nonvirtual method must fail this build.
@@ -13,6 +44,17 @@ class UQuestManagerExtensionProbe : public UQuestManagerSubsystem
 	GENERATED_BODY()
 public:
 	mutable TArray<FName> Calls;
+	bool bAdjustPolicy = false;
+	mutable TSet<FSoftObjectPath> Filtered;
+	FSoftObjectPath Extra, Exclude;
+	const TSet<FSoftObjectPath>& GetKnownLoadedGraphPaths() const override
+	{
+		Calls.Add(TEXT("GetKnownLoadedGraphPaths"));
+		Filtered = Super::GetKnownLoadedGraphPaths();
+		if (!Extra.IsNull()) Filtered.Add(Extra);
+		Filtered.Remove(Exclude);
+		return Filtered;
+	}
 	TFunction<void()> BeforeStash;
 	TFunction<void()> AfterStash;
 	mutable TFunction<void()> AfterDeferred;
@@ -54,7 +96,7 @@ protected:
 		bool bBypassPrerequisites) override
 	{
 		Calls.Add(TEXT("ActivateNodeByTag"));
-		Super::ActivateNodeByTag(NodeTagName, Provenance, IncomingOutcomeTag, IncomingSourceTag, bBypassGiverGate, bBypassPrerequisites);
+		Super::ActivateNodeByTag(NodeTagName, Provenance, IncomingOutcomeTag, IncomingSourceTag, bBypassGiverGate, bAdjustPolicy ? !bBypassPrerequisites : bBypassPrerequisites);
 	}
 	FQuestAdvancementHold HoldQuestAdvancement(FGameplayTag QuestTag, FName Reason, bool bHoldDeactivation) override
 	{

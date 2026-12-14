@@ -14,14 +14,12 @@
 #include "Types/QuestRunToken.h"
 #include "QuestNodeBase.generated.h"
 
-
 struct FWorldStateFactAddedEvent;
 struct FWorldStateFactRemovedEvent;
 struct FQuestResolutionRecordedEvent;
 struct FQuestEntryRecordedEvent;
 
 class UQuestDisplayData;
-
 
 /**
  * A single source-filtered entry destination. DestTag is the step or sub-node to activate or deactivate when the parent quest
@@ -186,12 +184,10 @@ public:
      */
     DECLARE_DYNAMIC_DELEGATE_TwoParams(FOnNodeActivationRefused, UQuestNodeBase*, Node, FGameplayTag, InContextualTag);
 
-protected:
     FOnNodeStarted OnNodeStarted;
     FOnNodeCompleted OnNodeCompleted;
     FOnNodeActivationRefused OnNodeActivationRefused;
 
-public:
     virtual UWorld* GetWorld() const override;
     
     /**
@@ -223,7 +219,6 @@ public:
      * Fired by utility nodes (SetBlocked, ClearBlocked, GroupSignalSetter, GroupSignalGetter) instead of OnNodeStarted/OnNodeCompleted.
      * Manager chains NextNodesOnForward without writing any lifecycle facts.
      */
-protected:
     FOnNodeForwardActivated OnNodeForwardActivated;
 
     /**
@@ -232,9 +227,9 @@ protected:
      * progression or completion instead - see EPrerequisiteGateMode).
      */
     virtual void Activate(FGameplayTag InContextualTag);
+    const FOriginatingEventID& GetLastIncomingEventID() const { return LastIncomingEventID; }
     
     /** Resolve a raw, editor-time FName tag created by the graph compiler into the registered runtime FGameplayTag */
-public:
     void ResolveContextualTag(FName TagName);
 
     /**
@@ -246,6 +241,33 @@ public:
      */
     void ResolveAssetScopedAliasTags(const TArray<FName>& TagNames);
     
+private:
+    // The public single-cast delegates belong to extensions. Rebinding one cannot unhook the manager.
+    friend class UQuestStep;
+    FOnNodeStarted OwnerOnNodeStarted;
+    FOnNodeCompleted OwnerOnNodeCompleted;
+    FOnNodeActivationRefused OwnerOnNodeActivationRefused;
+    FOnNodeForwardActivated OwnerOnNodeForwardActivated;
+
+    FQuestRunToken DeferredOutputRun;
+    uint64 OutputGeneration = 0;
+    FQuestRunToken OutputRun() const { return ExecutingRun.HasIssuer() ? ExecutingRun : DeferredOutputRun; }
+    FQuestRunToken CaptureOutput() const;
+    bool CanDeliver(const FQuestRunToken& Run) const;
+
+    // A native extension may emit through the original delegate. Built-in nodes additionally
+    // retain the owner route when a consumer replaces the public single-cast listener.
+    template <class Delegate, class... Args>
+    void EmitOutput(const Delegate& Owner, const Delegate& Public, const Args&... Values)
+    {
+        const auto Run = CaptureOutput();
+        if (!CanDeliver(Run)) return;
+        const auto Listener = Public;
+        const bool bObserve = Listener.IsBound() && !(Listener == Owner);
+        Owner.ExecuteIfBound(Values...);
+        if (bObserve && CanDeliver(Run)) Listener.ExecuteIfBound(Values...);
+    }
+
 protected:
     /**
      * Called when prerequisites are confirmed satisfied. Sets ContextualTag and fires OnNodeStarted. Override in subclasses
@@ -274,6 +296,10 @@ protected:
      * so the manager can chain NextNodesOnForward. Utility nodes call this after completing their utility action.
      */
     virtual void ForwardActivation();
+
+    /** Bind at dispatch time for a timer or other delayed operation. A raw, parameterless
+     * ForwardActivation always refers to the current attempt and cannot identify a past one. */
+    FSimpleDelegate BindForwardActivation();
 
     /**
      * Clears every member set during an earlier Activate / Deactivate cycle. Called by
@@ -394,7 +420,7 @@ protected:
 
     /** Arrivals retained by containers and forwarding gates while their shared prerequisite is pending. */
     UPROPERTY(Transient)
-    TArray<FQuestObjectiveRuntimeContext> PendingActivations;
+    TArray<FQuestObjectiveRuntimeContext> PendingEntryActivations;
     virtual bool QueuesActivations() const { return false; }
     TArray<FQuestObjectiveRuntimeContext> DrainPendingActivations();
     void ForwardPendingActivations();
@@ -402,6 +428,7 @@ protected:
     /** Snapshot for a synchronous activation. Nested signal delivery can replace the pending request. */
     const FQuestObjectiveRuntimeContext* ExecutingActivation = nullptr;
     FQuestRunToken ExecutingRun;
+    FOriginatingEventID LastIncomingEventID;
 
     // Both containers and steps can own an offer. A step additionally advances this
     // generation when its objective starts or ends without replacing the root.
@@ -419,7 +446,6 @@ protected:
     }
     void ExecuteActivation(FGameplayTag InContextualTag);
     EPrereqTriState EvaluateActivationPrerequisites() const;
-
 
     /**
      * Routing table keyed by completion path identity. For static K2 placements PathIdentity equals the outcome

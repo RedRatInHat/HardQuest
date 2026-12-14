@@ -75,11 +75,16 @@ void USimpleCoreObserverComponent::RegisterFactObserver()
 	ObservedFacts.GetKeys(Keys);
 	ReconcileObservers(FactPass, Keys, ObservedFacts, InstalledFacts, SubscriptionHandlesByFact,
 		[this](auto Key) { UnregisterSingleObservedFact(Key); },
-		[this](auto Key, auto Settings) { RegisterSingleObservedFact(Key,Settings,false); },
+		[this](auto Key, auto Settings) { SubscribeObservedFact(Key,Settings,false); },
 		[this](auto Key, auto Settings, auto Handle) { ReplayFact(Key,Settings,Handle); });
 }
 
-void USimpleCoreObserverComponent::RegisterSingleObservedFact(const FGameplayTag& FactTag, const FObservedFactSettings& Settings, bool Replay)
+void USimpleCoreObserverComponent::RegisterSingleObservedFact(const FGameplayTag& FactTag, const FObservedFactSettings& Settings)
+{
+	SubscribeObservedFact(FactTag, Settings, true);
+}
+
+void USimpleCoreObserverComponent::SubscribeObservedFact(const FGameplayTag& FactTag, const FObservedFactSettings& Settings, bool Replay)
 {
 	UWorldStateSubsystem* WorldState = GetWorldState();
 	if (!WorldState) return;

@@ -24,39 +24,35 @@ class SIMPLEQUEST_API UQuestStep : public UQuestNodeBase
 
 	friend class FQuestlineGraphCompiler; 
 	friend class UQuestManagerSubsystem;
+	friend class UQuestObjective;
 
-private:
+public:
 	DECLARE_DYNAMIC_DELEGATE_TwoParams(FOnNodeProgress, UQuestStep*, Step, FQuestObjectiveTriggerContext, ProgressData);
 	FOnNodeProgress OnNodeProgress;
 
 	DECLARE_DYNAMIC_DELEGATE_ThreeParams(FOnNodeRefused, UQuestStep*, Step, FGameplayTag, RefusalReason, FQuestObjectiveTriggerContext, TriggerContext);
 		
 	/**
-	 * Fired by OnObjectiveRefused (forwarded from the live objective's OnQuestObjectiveRefused broadcast). Manager binds
-	 * and publishes FQuestTriggerResponseEvent(Refused) on the step's tag channel.
+	 * Extension notification. The manager publishes the refusal on the step tag separately.
 	 */
 	FOnNodeRefused OnNodeRefused;
 
 	DECLARE_DYNAMIC_DELEGATE_ThreeParams(FOnNodeTriggerDeactivation, UQuestStep*, Step, FGameplayTag, OutcomeTag, FQuestObjectiveTriggerContext, FinalContext);
 	
 	/**
-	 * Fired by OnObjectiveTriggerDeactivation (forwarded from the live objective's OnQuestObjectiveTriggerDeactivation
-	 * broadcast - manual fires only; the Completed / Interrupted auto-publishes happen manager-side adjacent to
-	 * FQuestEndedEvent / FQuestDeactivatedEvent). Manager binds and publishes FQuestTriggerDeactivatedEvent(Manual).
+	 * Extension notification for manual deactivation. The manager handles completion and interruption.
 	 */
 	FOnNodeTriggerDeactivation OnNodeTriggerDeactivation;
 
 	DECLARE_DYNAMIC_DELEGATE_TwoParams(FOnNodeTriggerSatisfied, UQuestStep*, Step, FQuestObjectiveTriggerContext, Context);
 
 	/**
-	 * Bound by the manager. Forwards the Objective's per-actor satisfaction signal so the manager publishes
-	 * FQuestTriggerSatisfiedEvent on the step's tag channel for Trigger Components to filter and react to.
+	 * Extension notification for per-actor satisfaction. The manager publishes FQuestTriggerSatisfiedEvent separately.
 	 */
 	FOnNodeTriggerSatisfied OnNodeTriggerSatisfied;
 	
 	virtual void Activate(FGameplayTag InContextualTag) override;
 
-public:
 	virtual bool IsStepNode() const override { return true; }
 	
 	/**
@@ -67,8 +63,16 @@ public:
 	 * restored WorldState marks Live. IncomingParams is the caller's saved runtime input (FQuestEntryArrival::
 	 * ActivationParamsSnapshot); the Step's authored config re-derives here from its own UPROPERTYs.
 	 */
+	void RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag);
+
 private:
-	bool RestoreObjective(const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InContextualTag);
+	bool RestoreObjectiveRuntime(const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InContextualTag);
+
+    // The public single-cast delegates belong to extensions. Rebinding one cannot unhook the manager.
+    FOnNodeProgress OwnerOnNodeProgress;
+    FOnNodeRefused OwnerOnNodeRefused;
+    FOnNodeTriggerDeactivation OwnerOnNodeTriggerDeactivation;
+    FOnNodeTriggerSatisfied OwnerOnNodeTriggerSatisfied;
 
 protected:
 	virtual void ActivateInternal(FGameplayTag InContextualTag) override;
@@ -109,8 +113,7 @@ protected:
 	UPROPERTY(VisibleDefaultsOnly, BlueprintReadOnly)
 	TArray<FGameplayTag> AncestorContainerTags;
 
-	
-private:
+public:
 	/**
 	 * The runtime half of the activation context handed to the objective - the caller's IncomingParams plus the
 	 * framework-stamped Provenance and IncomingOutcomeTag. Set in ActivateInternal before OnNodeStarted fires, so
@@ -154,19 +157,18 @@ private:
 	FQuestObjectiveAuthoredConfig BuildAuthoredConfig() const;
 
 	/**
-	 * Instantiates LiveObjective, wires its delegates, registers it with the state subsystem, and dispatches
+	 * Instantiates the live objective owned by this step and dispatches
 	 * OnObjectiveActivated. The instantiation half of activation with no lifecycle side effects - shared by the normal
 	 * ActivateInternal path and the save-restore RestoreObjective path.
 	 */
 	void InstantiateLiveObjective(const FQuestObjectiveAuthoredConfig& Authored, const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InContextualTag);
 
 	/**
-	 * Unbinds this Step from LiveObjective, marks the objective released, and drops the reference. The single place the
+	 * Drops the live association and marks the objective released. The single place the
 	 * Step lets go of an objective: at the end of the frame a completion happened in, immediately on interruption, and
 	 * defensively if a new activation arrives while an old objective is still held.
 	 */
 	void ReleaseLiveObjective();
-	void UnbindObjective(UQuestObjective& Objective);
 	void InterruptLiveObjective();
 
 	/**

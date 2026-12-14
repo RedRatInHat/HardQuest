@@ -13,6 +13,7 @@
 
 void UQuestStep::Activate(FGameplayTag InContextualTag)
 {
+	LastIncomingEventID = PendingActivationContext.IncomingParams.OriginatingEventID;
 	if (IsGiverGated())
 	{
 		// Giver semantics: prerequisites gate activation, same as base class.
@@ -73,21 +74,24 @@ void UQuestStep::InstantiateLiveObjective(const FQuestObjectiveAuthoredConfig& A
 
 	LiveObjective = NewObject<UQuestObjective>(this, ObjClass);
 
-	LiveObjective->OnQuestObjectiveComplete.AddDynamic(this, &UQuestStep::OnObjectiveComplete);
-	LiveObjective->OnQuestObjectiveProgress.AddDynamic(this, &UQuestStep::OnObjectiveProgress);
-	LiveObjective->OnQuestObjectiveRefused.AddDynamic(this, &UQuestStep::OnObjectiveRefused);
-	LiveObjective->OnQuestObjectiveTriggerDeactivation.AddDynamic(this, &UQuestStep::OnObjectiveTriggerDeactivation);
-	LiveObjective->OnQuestObjectiveTriggerSatisfied.AddDynamic(this, &UQuestStep::OnObjectiveTriggerSatisfied);
-
 	LiveObjective->DispatchOnObjectiveActivated(Authored, Runtime, InContextualTag);
 }
 
-bool UQuestStep::RestoreObjective(const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InContextualTag)
+void UQuestStep::RestoreObjective(const FQuestObjectiveActivationParams& IncomingParams, FGameplayTag InContextualTag)
+{
+	FQuestObjectiveRuntimeContext Runtime;
+	Runtime.IncomingParams = IncomingParams;
+	Runtime.Provenance = EQuestActivationProvenance::Restored;
+	RestoreObjectiveRuntime(Runtime, InContextualTag);
+}
+
+bool UQuestStep::RestoreObjectiveRuntime(const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InContextualTag)
 {
 	const uint64 Run = ++ActivationSerial;
 	// Rebuild the runtime context from the saved snapshot: the caller's incoming half, plus a Restored provenance stamp
 	// so the objective can suppress first-activation side effects. The authored half re-derives from this Step.
 	ReceivedRuntimeContext = Runtime;
+	LastIncomingEventID = Runtime.IncomingParams.OriginatingEventID;
 
 	InstantiateLiveObjective(BuildAuthoredConfig(), Runtime, InContextualTag);
 	return Run == ActivationSerial;
@@ -153,29 +157,32 @@ void UQuestStep::OnObjectiveComplete(FGameplayTag OutcomeTag, FName PathIdentity
 		CompletionContext = CompletingObjective->TakeCompletionContext();
 		CompletionForwardParams = CompletingObjective->TakeForwardActivationParams();
 	}
-	// Keep bindings through the rest of this frame so Blueprint work after Complete Objective still reaches the Step.
+	// Keep the live association through the rest of this frame so Blueprint work after Complete Objective still reaches the Step.
 	ScheduleCompletedObjectiveRelease();
-	if (bCurrentRun) OnNodeCompleted.ExecuteIfBound(this, OutcomeTag, PathIdentity);
+	if (bCurrentRun)
+	{
+		EmitOutput(OwnerOnNodeCompleted, OnNodeCompleted, this, OutcomeTag, PathIdentity);
+	}
 }
 
 void UQuestStep::OnObjectiveProgress(FQuestObjectiveTriggerContext ProgressContext)
 {
-	OnNodeProgress.ExecuteIfBound(this, ProgressContext);
+	EmitOutput(OwnerOnNodeProgress, OnNodeProgress, this, ProgressContext);
 }
 
 void UQuestStep::OnObjectiveRefused(FGameplayTag RefusalReason, FQuestObjectiveTriggerContext TriggerContext)
 {
-	OnNodeRefused.ExecuteIfBound(this, RefusalReason, TriggerContext);
+	EmitOutput(OwnerOnNodeRefused, OnNodeRefused, this, RefusalReason, TriggerContext);
 }
 
 void UQuestStep::OnObjectiveTriggerDeactivation(FGameplayTag OutcomeTag, FQuestObjectiveTriggerContext FinalContext)
 {
-	OnNodeTriggerDeactivation.ExecuteIfBound(this, OutcomeTag, FinalContext);
+	EmitOutput(OwnerOnNodeTriggerDeactivation, OnNodeTriggerDeactivation, this, OutcomeTag, FinalContext);
 }
 
 void UQuestStep::OnObjectiveTriggerSatisfied(FQuestObjectiveTriggerContext Context)
 {
-	OnNodeTriggerSatisfied.ExecuteIfBound(this, Context);
+	EmitOutput(OwnerOnNodeTriggerSatisfied, OnNodeTriggerSatisfied, this, Context);
 }
 
 void UQuestStep::ReleaseLiveObjective()
@@ -183,20 +190,7 @@ void UQuestStep::ReleaseLiveObjective()
 	if (!LiveObjective) return;
 	const TStrongObjectPtr<UQuestObjective> Finished(LiveObjective.Get());
 	LiveObjective = nullptr;
-	UnbindObjective(*Finished);
 	Finished->MarkReleased();
-}
-
-void UQuestStep::UnbindObjective(UQuestObjective& Objective)
-{
-	Objective.OnQuestObjectiveComplete.RemoveDynamic(this, &UQuestStep::OnObjectiveComplete);
-	Objective.OnQuestObjectiveProgress.RemoveDynamic(this, &UQuestStep::OnObjectiveProgress);
-	Objective.OnQuestObjectiveRefused.RemoveDynamic(this, &UQuestStep::OnObjectiveRefused);
-	Objective.OnQuestObjectiveTriggerDeactivation.RemoveDynamic(this, &UQuestStep::OnObjectiveTriggerDeactivation);
-	Objective.OnQuestObjectiveTriggerSatisfied.RemoveDynamic(this, &UQuestStep::OnObjectiveTriggerSatisfied);
-
-	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("UQuestStep::ReleaseLiveObjective : '%s' released '%s'"),
-		*GetContextualTag().ToString(), *Objective.GetName());
 }
 
 void UQuestStep::InterruptLiveObjective()
@@ -206,7 +200,6 @@ void UQuestStep::InterruptLiveObjective()
 	// Claim the old objective before calling author code. Its targets remain valid during the hook, and its
 	// Step delegates cannot mistake a late notification for progress from a replacement objective.
 	LiveObjective = nullptr;
-	UnbindObjective(*Objective);
 	Objective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Interrupted);
 }
 

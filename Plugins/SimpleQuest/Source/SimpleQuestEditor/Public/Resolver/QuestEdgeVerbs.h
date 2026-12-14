@@ -84,7 +84,7 @@ namespace QuestEdgeVerbs
 	}
 
 	/** Empty when the category names no known verb; the caller decides how to spell that. */
-	inline FString VerbForPinCategory(FName PinCategory, FName TargetCategory = NAME_None)
+	inline FString VerbForConnection(FName PinCategory, FName TargetCategory)
 	{
 		const TCHAR* DefaultVerb = nullptr;
 		for (const FEntry& E : All())
@@ -96,6 +96,11 @@ namespace QuestEdgeVerbs
 		if (!DefaultVerb) return FString();
 		if (TargetCategory.IsNone() || TargetCategory == DefaultTargetCategory(PinCategory)) return FString(DefaultVerb);
 		return FString::Printf(TEXT("%s@%s"), DefaultVerb, *TargetCategory.ToString());
+	}
+
+	inline FString VerbForPinCategory(FName PinCategory)
+	{
+		return VerbForConnection(PinCategory, NAME_None);
 	}
 
 	inline FName PinCategoryForVerb(const FString& Verb)

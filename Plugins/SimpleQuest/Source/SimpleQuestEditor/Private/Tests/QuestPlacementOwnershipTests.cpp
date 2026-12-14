@@ -4,6 +4,7 @@
 
 #include "Tests/QuestPlacementFixture.h"
 #include "Tests/QuestManagerExtensionProbe.h"
+#include "Quests/QuestStep.h"
 #include "GameFramework/SaveGame.h"
 #include "Kismet/GameplayStatics.h"
 #include "Settings/SimpleQuestSettings.h"
@@ -219,8 +220,39 @@ bool FQuestManagerExtension::RunTest(const FString&)
 	const FQuestWorld Game;
 	auto* Manager = Cast<UQuestManagerExtensionProbe>(Game.Instance->GetSubsystem<UQuestManagerSubsystem>());
 	if (!TestNotNull(TEXT("The configured subclass handles ordinary game commands"), Manager)) return false;
-	auto* Objective = Graph.Start(Game);
+	FCountingGraph Passive;
+	if (!Passive.Build()) return false;
+	Manager->Extra = FSoftObjectPath(Passive.Source.Graph);
+	for (auto* Definition : {Graph.Source.Graph, Passive.Source.Graph})
+	{
+		auto* Listener = NewObject<UQuestReplacementProbe>(Definition);
+		Listener->Init();
+		Listener->bPassive = Definition == Passive.Source.Graph;
+		auto& Nodes = const_cast<TMap<FName, TObjectPtr<UQuestNodeBase>>&>(Definition->GetCompiledNodes());
+		Nodes.Add(Listener->bPassive ? FName(TEXT("Util_PassiveProbe")) : FName(TEXT("Util_ReplacementProbe")), Listener);
+	}
+	UQuestReplacementProbe::ValueOnReplacement = -1;
+	UQuestReplacementProbe::ReadPeer = [&]()
+	{
+		const auto* Current = Graph.Get(Game);
+		return Current ? Current->GetCurrentElements() : 0;
+	};
+	ON_SCOPE_EXIT { UQuestReplacementProbe::ReadPeer = nullptr; };
+	UQuestReplacementProbe::Refreshes = 0;
+	Manager->bAdjustPolicy = true;
+	FQuestObjectiveActivationParams Params;
+	Params.Instigator = Game.World->SpawnActor<AActor>();
+	API::StartQuestline(Game.World, Graph.Source.Graph, Params);
+	Manager->bAdjustPolicy = false;
+	auto* Objective = Graph.Get(Game);
 	if (!TestNotNull(TEXT("The override can call the normal implementation"), Objective)) return false;
+	TestTrue(TEXT("A policy override keeps the originating actor"),
+		CastChecked<UQuestStep>(Objective->GetOuter())->GetReceivedRuntimeContext().IncomingParams.Instigator == Params.Instigator);
+	Manager->Exclude = FSoftObjectPath(Graph.Source.Graph);
+	FSimpleQuestSaveSnapshot Incomplete;
+	TestTrue(TEXT("A save cannot silently discard a live owner"),
+		API::TryCaptureWithoutAdvancing(Game.World, Incomplete) != EQuestSnapshotCaptureResult::Captured);
+	Manager->Exclude.Reset();
 	Objective->SetCurrentElements(2);
 	const auto Hold = API::HoldQuestAdvancement(Game.World, Graph.Tag, TEXT("Extension"));
 	API::ReleaseQuestAdvancement(Game.World, Hold);
@@ -228,10 +260,42 @@ bool FQuestManagerExtension::RunTest(const FString&)
 	API::CaptureQuestState(Game.World);
 	FSimpleQuestSaveSnapshot Saved;
 	if (!TestEqual(TEXT("Capture from subclass"), API::TryCaptureWithoutAdvancing(Game.World, Saved),
-		EQuestSnapshotCaptureResult::Captured) || !RestoreChecked(*this, Game.World, Saved)) return false;
+		EQuestSnapshotCaptureResult::Captured)) return false;
+	TestTrue(TEXT("The hook contributes a passive graph to the snapshot"), Saved.ActiveGraphs.Contains(Manager->Extra));
+	// Retain the failed assertion, but exercise replacement even with a broken graph selector.
+	auto Control = Saved;
+	Control.ActiveGraphs.AddUnique(Manager->Extra);
+	if (!RestoreChecked(*this, Game.World, Control)) return false;
+	TestEqual(TEXT("The passive extension reads the restored progress in the active graph"),
+		UQuestReplacementProbe::ValueOnReplacement, 2);
+	TestNull(TEXT("Restoring a passive graph does not start it"), Passive.Get(Game));
+	Manager->Extra.Reset();
+	TestEqual(TEXT("The replacement instance is refreshed once after registration"), UQuestReplacementProbe::Refreshes, 1);
+	TStrongObjectPtr<UQuestReplacementProbe> Waiting(UQuestReplacementProbe::Current.Get());
+	if (!Waiting) return false;
+	Waiting->Begin(Passive.Tag.GetTagName());
+	TestNull(TEXT("The extension can postpone its output"), Passive.Get(Game));
+	Waiting->Resume();
+	TestNotNull(TEXT("ForwardActivation can resume a current native node after Activate returns"), Passive.Get(Game));
+	API::DeactivateQuest(Game.World, Passive.Tag);
+	if (!TestNull(TEXT("The receiver can be reused"), Passive.Get(Game))) return false;
+	Waiting->Begin(Passive.Tag.GetTagName());
+	Waiting->OnNodeForwardActivated.ExecuteIfBound(Waiting.Get());
+	TestNotNull(TEXT("A native node can also emit the original output after returning"), Passive.Get(Game));
+	API::DeactivateQuest(Game.World, Passive.Tag);
+	if (!TestNull(TEXT("A new operation starts without the preceding receiver"), Passive.Get(Game))) return false;
 	auto* Resumed = Graph.Get(Game);
 	TestTrue(TEXT("The subclass resumes the same progress"), Resumed && Resumed->GetCurrentElements() == 2);
 	if (!CompleteInstance(Resumed, FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")))) return false;
+	Waiting->Begin(Passive.Tag.GetTagName());
+	const auto Old = Waiting->BindForwardActivation();
+	API::EndQuestlineRun(Game.World, Graph.Source.Graph);
+	Waiting->Begin(Passive.Tag.GetTagName());
+	const auto Current = Waiting->BindForwardActivation();
+	Old.ExecuteIfBound();
+	TestNull(TEXT("An old continuation cannot borrow the new activation"), Passive.Get(Game));
+	Current.ExecuteIfBound();
+	TestNotNull(TEXT("The current continuation still advances the graph"), Passive.Get(Game));
 	API::ResetQuestRunState(Game.World, Graph.Tag);
 	API::EndQuestlineRun(Game.World, Graph.Source.Graph);
 	for (FName Hook : TArray<FName>{TEXT("ActivateQuestlineGraph"), TEXT("RegisterQuestlineGraph"), TEXT("ActivateNodeByTag"),
@@ -247,10 +311,21 @@ bool FQuestManagerExtension::RunTest(const FString&)
 	Before(TEXT("CaptureDeferredActivations"), TEXT("CaptureObjectiveStates"));
 	Before(TEXT("StashPendingRestore"), TEXT("RestorePendingGraphs"));
 	Before(TEXT("RestorePendingGraphs"), TEXT("RestoreQuestlineGraph"));
+	// New Game starts in a world that still has registrations. Travel removes the source
+	// registry immediately and has no destination until the map opens.
+	API::ResetQuestState(Game.World);
+	TestEqual(TEXT("A custom passive node receives New Game"), UQuestReplacementProbe::Refreshes, 2);
+	TestEqual(TEXT("The passive extension recomputes against the empty world"), UQuestReplacementProbe::ValueOnReplacement, 0);
+	Waiting->Resume();
+	TestNull(TEXT("The old response is retired by New Game"), Passive.Get(Game));
+	Waiting->Begin(Passive.Tag.GetTagName());
+	Waiting->Resume();
+	TestNull(TEXT("Removed native nodes cannot obtain a new execution"), Passive.Get(Game));
 	TestTrue(TEXT("Requesting a travel restore calls the configured manager"), API::TryApplyQuestSnapshot(Game.World, Saved, true));
 	TestTrue(TEXT("Travel callback reached"), Manager->Calls.Contains(TEXT("ArmRestoreOnNextLevelLoad")));
 	TestTrue(TEXT("Capture drained the hold"), Manager->Calls.Contains(TEXT("ReleaseAllQuestAdvancementHolds")));
 	API::ResetQuestState(Game.World);
+	TestEqual(TEXT("An unloaded map never receives the destination notification"), UQuestReplacementProbe::Refreshes, 2);
 	Manager->Calls.Reset();
 	for (auto* Hook : {&Manager->AfterStash, &Manager->BeforeStash})
 	{

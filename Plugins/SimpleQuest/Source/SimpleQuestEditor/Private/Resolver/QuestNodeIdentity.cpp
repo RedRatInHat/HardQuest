@@ -227,7 +227,7 @@ void ForEachQuestInstancedChild(
 
 FString QuestEdgeVerb(FName PinCategory, FName TargetCategory)
 {
-	const FString Verb = QuestEdgeVerbs::VerbForPinCategory(PinCategory, TargetCategory);
+	const FString Verb = QuestEdgeVerbs::VerbForConnection(PinCategory, TargetCategory);
 	// The "wire:" spelling stays HERE rather than in the shared table: it is this path's way of writing down a category it
 	// does not have a verb for, and the import direction has no matching parser for it. An asymmetry worth leaving visible
 	// rather than burying in a table that would then look bidirectional.

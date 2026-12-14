@@ -550,10 +550,10 @@ int32 FPrerequisiteExpression::AddPathLeaf(FName NodeTagName, FName PathIdentity
 
 int32 FPrerequisiteExpression::AddEntryLeaf(FName NodeTagName, const FGameplayTag& OutcomeTag)
 {
-	return AddEntryLeaf(NodeTagName, OutcomeTag, NAME_None);
+	return AddEntryLeafFromSource(NodeTagName, OutcomeTag, NAME_None);
 }
 
-int32 FPrerequisiteExpression::AddEntryLeaf(FName NodeTagName, const FGameplayTag& OutcomeTag, FName EntrySource)
+int32 FPrerequisiteExpression::AddEntryLeafFromSource(FName NodeTagName, const FGameplayTag& OutcomeTag, FName EntrySource)
 {
 	FPrerequisiteExpressionNode Node;
 	Node.Type = EPrerequisiteExpressionType::Leaf_Entry;

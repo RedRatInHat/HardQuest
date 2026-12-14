@@ -395,10 +395,14 @@ public:
 	/** Exact placement first. Alias-only requests must identify one placement. */
 	UFUNCTION(BlueprintCallable, Category = "Quest|Source")
 	UQuestObjective* GetActiveObjectiveForTag(FGameplayTag QueryTag) const;
+	// Compatibility lookup only. Gameplay delivery resolves a unique live placement in the manager.
+	void RegisterActiveObjective(UQuestObjective* Objective, const TArray<FGameplayTag>& TagSet);
+	void UnregisterActiveObjective(UQuestObjective* Objective);
 
 	/** Explicit group query. Does not grant authority to mutate the matching placements. */
 	UFUNCTION(BlueprintPure, Category = "Quest|Source")
 	TArray<FGameplayTag> GetActiveObjectivePlacements(FGameplayTag QueryTag) const;
+	UQuestObjective* GetObjectiveAtPlacement(FGameplayTag Address) const;
 
 	// ── Source registry writes (framework infrastructure) ─────────────────────────────────────────────────
 	//
@@ -511,6 +515,7 @@ public:
 	uint64 GetSessionGeneration() const { return SessionGeneration; }
 
 private:
+	TMap<FGameplayTag, TWeakObjectPtr<UQuestObjective>> ActiveObjectivesByTag;
 	friend class UQuestManagerSubsystem;
 	FSimpleQuestSaveSnapshot ReadRegistry() const;
 	enum class EFactScope : uint8 { Quests, QuestsAndShared };

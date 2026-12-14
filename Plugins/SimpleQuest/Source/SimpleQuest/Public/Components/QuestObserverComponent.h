@@ -305,7 +305,8 @@ protected:
 	 * Subscribe + source-register + catch up ONE tag. Shared by RegisterQuestObserver's loop and the runtime
 	 * AddObservedTag path; captures the bus handles into SubscriptionHandlesByTag.
 	 */
-	void RegisterSingleObservedTag(const FGameplayTag& QuestTag, const FObservedQuestEventSettings& Settings, bool Replay = true);
+	void RegisterSingleObservedTag(const FGameplayTag& QuestTag, const FObservedQuestEventSettings& Settings, TSet<FGameplayTag>* CaughtUpThisPass = nullptr);
+	void SubscribeObservedTag(const FGameplayTag& QuestTag, const FObservedQuestEventSettings& Settings, bool Replay, TSet<FGameplayTag>* CaughtUpThisPass = nullptr);
 	TMap<FGameplayTag,FObservedQuestEventSettings> InstalledQuests;
 
 	/** Unsubscribe (by stored handle) + source-unregister + clear bookkeeping for ONE tag. */

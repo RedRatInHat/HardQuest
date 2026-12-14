@@ -1,0 +1,25 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1",
+  "FriendlyName": "Quest compatibility probe",
+  "EnabledByDefault": true,
+  "CanContainContent": false,
+  "Plugins": [
+    {
+      "Name": "SimpleQuest",
+      "Enabled": true
+    },
+    {
+      "Name": "SimpleCore",
+      "Enabled": true
+    }
+  ],
+  "Modules": [
+    {
+      "Name": "QuestCompatibility",
+      "Type": "Editor",
+      "LoadingPhase": "PostEngineInit"
+    }
+  ]
+}

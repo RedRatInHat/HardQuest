@@ -113,6 +113,9 @@ struct FQuestRestoreOperation
 	bool bBatchInFlight = false;
 	int32 ManualInFlight = 0;
 	bool bIndexed = false;
+	// A restoration can finish through travel, immediate apply or an empty batch.
+	// Its callbacks are committed once, independent of the number of finish paths.
+	bool bRefreshedNodes = false;
 	TMap<FGuid, FSoftObjectPath> LegacyOwners;
 	FString Failure;
 	UPROPERTY(Transient)
@@ -197,7 +200,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FQuestGrantFailure, FQuestRewardCon
  * limited public surface; "State Subsystem" denotes a public query registry the manager writes to via friend access.
  * See UQuestStateSubsystem for the read-side counterpart and the two-layer state architecture rationale.
  */
-UCLASS(Blueprintable)
+UCLASS(Blueprintable, Config=Game)
 class SIMPLEQUEST_API UQuestManagerSubsystem : public UGameInstanceSubsystem
 {
 	GENERATED_BODY()
@@ -245,6 +248,7 @@ public:
     bool ApplySession(const FSimpleQuestSaveSnapshot& Snapshot, bool OnTravel);
     bool HasOutstandingAdvancement() const;
     bool QueryObjectiveAt(FGameplayTag Address, class UQuestObjective*& Out) const;
+	void TriggerObjective(UQuestObjective& Objective, const FQuestObjectiveTriggerContext& Context);
 private:
 
 
@@ -486,7 +490,7 @@ protected:
 	 * the save snapshot (CaptureQuestState) so RestoreQuestState can drive graph restore off the save itself rather than
 	 * a caller-maintained asset list. A superset of the graphs with live state - dormant entries restore to a no-op.
 	 */
-	virtual const TSet<FSoftObjectPath>& GetKnownLoadedGraphPaths() const { return KnownLoadedGraphPaths; }
+	virtual const TSet<FSoftObjectPath>& GetKnownLoadedGraphPaths() const { return bSelectingSnapshot ? CapturePaths : KnownLoadedGraphPaths; }
 
 	/** Stashes the snapshot's active-graph list + deferred-activation set + objective states for a level-transition restore. */
 	virtual void StashPendingRestore(const TArray<FSoftObjectPath>& Graphs, const TMap<FGuid, FQuestObjectiveRuntimeContext>& Deferred,
@@ -614,6 +618,11 @@ private:
 	TSet<FSoftObjectPath> SessionRoots;
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UQuestlineGraph>> RestartListeners;
+	// Passive definitions inherited by a new game are environment, not a resumed run.
+	TSet<FSoftObjectPath> EnvironmentPaths;
+	// The legacy virtual getter returns a reference. Its backing storage must outlive a capture.
+	mutable TSet<FSoftObjectPath> CapturePaths;
+	mutable bool bSelectingSnapshot = false;
 	void ReleaseRegistrations();
 
 	/** One active advancement hold. Plain struct, not reflected - it holds no UObject references, so GC has no stake. */
@@ -741,6 +750,14 @@ private:
     };
     TMap<FGuid, FIssuedAction> IssuedActions;
     TSet<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
+	friend class UQuestRewardRecipientComponent;
+	struct FRewardPublication
+	{
+		FGuid Id;
+		uint64 Session;
+		TArray<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
+	};
+	const FRewardPublication* PublishingReward = nullptr;
     FQuestCommandTicket Issue(FIssuedAction Action);
     bool ConsumeReply(FQuestCommandTicket Ticket, const FQuestDeactivateRequestEvent* Request);
     bool AllowsGameplayCommand(const FQuestEventPayload* Origin = nullptr) const;

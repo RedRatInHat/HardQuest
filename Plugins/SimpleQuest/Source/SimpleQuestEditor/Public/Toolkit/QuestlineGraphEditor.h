@@ -21,9 +21,10 @@ class SQuestlineOutlinerPanel;
 class UQuestlineGraph;
 
 
-class FQuestlineGraphEditor : public FAssetEditorToolkit, public FEditorUndoClient
+class SIMPLEQUESTEDITOR_API FQuestlineGraphEditor : public FAssetEditorToolkit, public FEditorUndoClient
 {
 public:
+	void AddGraphEditorPinActionsToContextMenu(FToolMenuSection& InSection) const override;
 	virtual ~FQuestlineGraphEditor() override;
 	void InitQuestlineGraphEditor(const EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& InitToolkitHost, UQuestlineGraph* InQuestlineGraph);
 
@@ -266,7 +267,7 @@ private:
 	bool CanNavigateForward() const;
 	bool IsOwnedGraph(const UEdGraph* Graph) const;
 	bool CanEditActiveGraph() const;
-	void AddGraphEditorPinActionsToContextMenu(FToolMenuSection& InSection) const override;
+
 	
 	TArray<TWeakObjectPtr<UEdGraph>> GraphBackwardStack;						// backwards-looking stack of opened graphs
 	TArray<TWeakObjectPtr<UEdGraph>> GraphForwardStack;			// populates when using 'back' button, cleared on NavigateTo
