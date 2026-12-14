@@ -7,6 +7,15 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Quest graph editing
+
+- Each open graph routes standard editing and layout commands through its own Unreal graph editor.
+  Node and pin menus use the same command context as shortcuts. Mixed cuts preserve nodes that
+  cannot be duplicated. Read-only graphs allow inspection and copying.
+- The graph panel gives the host toolkit first refusal on shortcuts. Drawing previews expose the
+  source pin to legacy listeners. During menu insertion the action takes the pin from Unreal,
+  then clears it so the next edit cannot inherit the previous source.
+
 ### Documentation
 
 - **The README is now a short introduction, and the reference moved to
