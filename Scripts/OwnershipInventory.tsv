@@ -1599,7 +1599,7 @@ surface	Plugins/SimpleQuest/Source/SimpleQuest/Public/Objectives/CountingQuestOb
 surface	Plugins/SimpleQuest/Source/SimpleQuest/Public/Objectives/Examples/InteractAllTargetsObjective.h	progress	5a0c49be885d4b133b6c
 surface	Plugins/SimpleQuest/Source/SimpleQuest/Public/Objectives/QuestObjective.h	objective	42778533feca36ebd78e
 surface	Plugins/SimpleQuest/Source/SimpleQuest/Public/Quests/Quest.h	container	611787b20dda350df93a
-surface	Plugins/SimpleQuest/Source/SimpleQuest/Public/Quests/QuestNodeBase.h	placement	dbb24ebf0aed0b077c87
+surface	Plugins/SimpleQuest/Source/SimpleQuest/Public/Quests/QuestNodeBase.h	placement	bc24c4e974754316490d
 surface	Plugins/SimpleQuest/Source/SimpleQuest/Public/Quests/QuestStep.h	activation	0f5d17ed89cac2cafe22
 surface	Plugins/SimpleQuest/Source/SimpleQuest/Public/Quests/QuestlineGraph.h	placement	e5684e4db023d3f6e717
 surface	Plugins/SimpleQuest/Source/SimpleQuest/Public/Quests/Types/QuestAdvancementHold.h	hold	dc090946095beee488c0
