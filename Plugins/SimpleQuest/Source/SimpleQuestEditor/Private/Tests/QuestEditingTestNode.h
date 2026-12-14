@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Events/QuestEndedEvent.h"
+#include "Events/QuestDeactivatedEvent.h"
 #include "Events/QuestTriggerDeactivatedEvent.h"
 #include "Components/QuestGiverComponent.h"
 #include "Events/QuestBlockedEvent.h"
@@ -87,6 +88,9 @@ public:
 
 	UFUNCTION()
 	void OnFactRemoved(FGameplayTag Fact) { RemovedFacts.Add(Fact); }
+
+	FQuestDeactivatedEvent LastDeactivation;
+	void ObserveDeactivation(FGameplayTag, const FQuestDeactivatedEvent& Event) { LastDeactivation = Event; }
 
 	FQuestEventPayload LastStarted;
 	void Observe(FGameplayTag, const FQuestStartedEvent& Event)

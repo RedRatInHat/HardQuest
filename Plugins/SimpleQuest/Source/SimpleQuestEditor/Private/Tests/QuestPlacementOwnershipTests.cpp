@@ -183,6 +183,19 @@ bool FQuestSignalRequestLifetime::RunTest(const FString&)
 	TestFalse(TEXT("A fresh external clear is still accepted"), Facts->HasFact(Block));
 	Post(TEXT("SimpleQuest.Channel.Deactivate"), FQuestDeactivateRequestEvent(A.Tag, EDeactivationSource::External));
 	TestNull(TEXT("A fresh external deactivation still works"), A.Get(Game));
+
+	// A current reply must keep the request's attribution just like a fresh external command.
+	API::ResetQuestState(Game.World);
+	const TStrongObjectPtr<UQuestEditingStartObserver> Sender(NewObject<UQuestEditingStartObserver>());
+	Signals->SubscribeMessage(A.Tag, Sender.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+	Signals->SubscribeMessage(A.Tag, Sender.Get(), &UQuestEditingStartObserver::ObserveDeactivation, FSignalRoutingDefaults::ExactOnly);
+	if (!A.Start(Game) || !TestTrue(TEXT("Current start issued a reply"), Sender->LastStarted.Cancellation.IsValid())) return false;
+	auto Reply = Sender->LastStarted;
+	Reply.OriginTag = Block;
+	Post(TEXT("SimpleQuest.Channel.Deactivate"), FQuestDeactivateRequestEvent(A.Tag, EDeactivationSource::Internal, Reply));
+	TestNull(TEXT("A current attributed cancellation still works"), A.Get(Game));
+	TestTrue(TEXT("The subscriber sees the supplied source"), Sender->LastDeactivation.Source == EDeactivationSource::Internal);
+	TestTrue(TEXT("The subscriber sees the supplied origin"), Sender->LastDeactivation.Payload.OriginTag == Reply.OriginTag);
 	return !HasAnyErrors();
 }
 
