@@ -9,7 +9,6 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "TimerManager.h"
-#include "UObject/Stack.h"
 #include "Serialization/ArchiveReplaceObjectRef.h"
 #include "Quests/QuestPrereqRuleNode.h"
 #include "Quests/ActivationGroupListenerNode.h"
@@ -198,30 +197,50 @@ void UQuestManagerSubsystem::RegisterRecipient(UQuestRewardRecipientComponent& C
     else if (Component.GetWorld() == GetWorld() && Component.IsRegistered()) Recipients.Add(&Component);
 }
 
-bool UQuestManagerSubsystem::DeliverReward(FRewardAuthority, FQuestRewardContext& Grant)
+EQuestGrantResult UQuestManagerSubsystem::DeliverReward(FRewardAuthority, FQuestRewardContext& Grant, bool bRequired)
 {
-    if (!AllowsGameplayCommand()) return false;
     const auto Session = GetSessionGeneration();
+    const auto Current = [&] { return Session == GetSessionGeneration() && AllowsGameplayCommand(); };
+    if (!Current()) return EQuestGrantResult::Superseded;
     Grant.DeliveryId = FGuid::NewGuid();
-    TWeakObjectPtr<UQuestRewardRecipientComponent> Receiver;
-    const auto Candidates = Recipients.Array();
-    for (const auto& Weak : Candidates)
+    const auto Failure = [&](EQuestGrantResult Reason)
     {
-        auto* Component = Weak.Get();
-        if (!Component || Component->GetWorld() != GetWorld() || !Recipients.Contains(Weak) ||
-            !Component->ListensTo(Grant.RewardType)) continue;
-        const bool bMatch = Component->DoesRewardTargetMe(Grant);
-        if (Session != GetSessionGeneration()) return false;
-        if (!bMatch) continue;
-        if (!Receiver.IsExplicitlyNull()) return false;
-        Receiver = Weak;
+        OnRewardFailed.Broadcast(Grant, Reason);
+        return Reason;
+    };
+    TArray<TWeakObjectPtr<UQuestRewardRecipientComponent>> Observers;
+    TWeakObjectPtr<UQuestRewardRecipientComponent> Handler;
+    const auto Present = [&](const TWeakObjectPtr<UQuestRewardRecipientComponent>& Candidate)
+    {
+        return Candidate.IsValid() && Candidate->IsRegistered() && Candidate->GetWorld() == GetWorld() && Recipients.Contains(Candidate);
+    };
+    // Match once. A Blueprint predicate may unregister a peer or replace the session.
+    for (const auto& Candidate : Recipients.Array())
+    {
+        if (!Present(Candidate) || !Candidate->ListensTo(Grant.RewardType)) continue;
+        const bool Matches = Candidate->DoesRewardTargetMe(Grant);
+        if (!Current()) return EQuestGrantResult::Superseded;
+        if (Matches && Present(Candidate)) Observers.Add(Candidate);
     }
-    // A grant with no configured game endpoint remains a notification for legacy observers.
-    if (Receiver.IsExplicitlyNull()) return true;
-    if (!Receiver.IsValid() || !Recipients.Contains(Receiver) || !Receiver->ApplyQuestReward(Grant)) return false;
-    if (Session != GetSessionGeneration()) return false;
-    if (Receiver.IsValid() && Recipients.Contains(Receiver)) Receiver->OnRewardGranted.Broadcast(Grant);
-    return Session == GetSessionGeneration();
+    if (bRequired)
+    {
+        for (const auto& Candidate : Observers)
+        {
+            if (!Present(Candidate) || !Candidate->bAppliesRewards) continue;
+            if (Handler.IsValid()) return Failure(EQuestGrantResult::MultipleHandlers);
+            Handler = Candidate;
+        }
+        if (!Handler.IsValid()) return Failure(EQuestGrantResult::MissingHandler);
+        const bool Accepted = Handler->ApplyQuestReward(Grant);
+        if (!Current()) return EQuestGrantResult::Superseded;
+        if (!Accepted) return Failure(EQuestGrantResult::Rejected);
+    }
+    for (const auto& Candidate : Observers)
+    {
+        if (Present(Candidate)) Candidate->OnRewardGranted.Broadcast(Grant);
+        if (!Current()) return EQuestGrantResult::Superseded;
+    }
+    return bRequired ? EQuestGrantResult::Applied : EQuestGrantResult::Notified;
 }
 
 FQuestRunToken UQuestManagerSubsystem::ObservePlacement(FGameplayTag Address) const
@@ -248,20 +267,6 @@ bool UQuestManagerSubsystem::FireGroup(FRoleCommand, const UQuestNodeBase& Sette
 void UQuestManagerSubsystem::Trigger(FRoleCommand, TArray<FGameplayTag> Channels, FInstancedStruct Payload)
 {
     PublishTriggerToLiveSteps(MoveTemp(Channels), MoveTemp(Payload));
-}
-
-bool UQuestManagerSubsystem::IsGameInput(const UObject* Source) const
-{
-    if (!IsValid(Source) || !GetWorld() || Source->GetWorld() != GetWorld()) return false;
-    // Passing a World pin from a Blueprint must not impersonate a native game host.
-    const FFrame* Frame = FFrame::GetThreadLocalTopStackFrame();
-    // Reflected native delegates also push a frame. Only a script frame supplies a Blueprint self.
-    if (Frame && Frame->Node && !Frame->Node->HasAnyFunctionFlags(FUNC_Native))
-    {
-        if (Frame->Object != Source) return false;
-    }
-    else if (Source == GetWorld() || Source == GetGameInstance()) return true;
-    return TrustedGameInputClasses.Contains(FSoftClassPath(Source->GetClass()));
 }
 
 bool UQuestManagerSubsystem::AllowsGameplayCommand(const FQuestEventPayload* Origin) const
@@ -1508,7 +1513,7 @@ void UQuestManagerSubsystem::ResetQuestState()
             if (auto* Graph = GetRunRoot(*Pair.Value)) RestartListeners.AddUnique(Graph);
     }
     ON_SCOPE_EXIT { RestartListeners.Reset(); };
-    if (!QuestStateSubsystem->ReplaceRegistry(FSimpleQuestSaveSnapshot())) return;
+    if (!QuestStateSubsystem->ReplaceRegistry(FSimpleQuestSaveSnapshot(), UQuestStateSubsystem::EFactScope::Quests)) return;
 
     // And nothing is left staged to restore over it on the next level load.
     RejectedSnapshot.Reset();
@@ -1517,7 +1522,7 @@ void UQuestManagerSubsystem::ResetQuestState()
     DisarmRestoreOnNextLevelLoad();
 
     UE_LOG(LogSimpleQuestActivation, Log,
-        TEXT("ResetQuestState: SimpleQuest is at a new game - no facts, no history, quest time zero, no restore staged."));
+        TEXT("ResetQuestState: SimpleQuest is at a new game - no quest facts, no history, quest time zero, no restore staged."));
 }
 
 void UQuestManagerSubsystem::HandleSnapshotApplying()
@@ -5165,20 +5170,25 @@ void UQuestManagerSubsystem::LoadGraphForSession(uint64 Session, const TSoftObje
     TFunction<void(UQuestlineGraph*)> Complete)
 {
     if (!QuestStateSubsystem || Session != GetSessionGeneration()) return;
-    UQuestlineGraph* Resident = Graph.Get();
-    if (Resident || Graph.IsNull())
+    auto Deliver = [this, Session, Graph, Complete = MoveTemp(Complete)]() mutable
     {
-        Complete(Resident);
-        return;
-    }
-
-    // A subsystem can outlive its GameInstance shutdown until GC. A weak callback alone cannot
-    // distinguish that period, or a replacement snapshot loaded by the same subsystem.
-    UAssetManager::GetStreamableManager().RequestAsyncLoad(Graph.ToSoftObjectPath(),
-        FStreamableDelegate::CreateWeakLambda(this, [this, Session, Graph, Complete = MoveTemp(Complete)]()
+        auto Reply = [Owner = TWeakObjectPtr<UQuestManagerSubsystem>(this), Session, Graph, Complete = MoveTemp(Complete)]()
         {
-            if (QuestStateSubsystem && Session == GetSessionGeneration()) Complete(Graph.Get());
-        }));
+            if (Owner.IsValid() && Owner->QuestStateSubsystem && Session == Owner->GetSessionGeneration()) Complete(Graph.Get());
+        };
+#if WITH_DEV_AUTOMATION_TESTS
+        if (HoldLoadResponse)
+        {
+            auto Hold = MoveTemp(HoldLoadResponse);
+            Hold(MoveTemp(Reply));
+            return;
+        }
+#endif
+        Reply();
+    };
+    if (Graph.Get() || Graph.IsNull()) { Deliver(); return; }
+    UAssetManager::GetStreamableManager().RequestAsyncLoad(Graph.ToSoftObjectPath(),
+        FStreamableDelegate::CreateWeakLambda(this, MoveTemp(Deliver)));
 }
 
 void UQuestManagerSubsystem::WarmReachableGraphs(UQuestlineGraph* Graph)

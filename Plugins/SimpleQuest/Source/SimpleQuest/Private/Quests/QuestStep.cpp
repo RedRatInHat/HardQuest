@@ -60,13 +60,16 @@ FQuestObjectiveAuthoredConfig UQuestStep::BuildAuthoredConfig() const
 
 void UQuestStep::InstantiateLiveObjective(const FQuestObjectiveAuthoredConfig& Authored, const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InContextualTag)
 {
+	const uint64 Run = ActivationSerial;
 	UClass* ObjClass = QuestObjective.LoadSynchronous();
-	if (!ObjClass) return;
+	if (!ObjClass || Run != ActivationSerial) return;
 
 	// A prior objective can still be here: a completion releases at the end of its frame, and a chain that loops back
 	// to this Step lands inside that frame. Release it properly rather than overwriting the pointer and leaving it
 	// holding our bindings with nothing left to release it.
 	ReleaseLiveObjective();
+	// Releasing a target can synchronously consume the new run's own cancellation.
+	if (Run != ActivationSerial || LiveObjective) return;
 
 	LiveObjective = NewObject<UQuestObjective>(this, ObjClass);
 
@@ -178,9 +181,10 @@ void UQuestStep::OnObjectiveTriggerSatisfied(FQuestObjectiveTriggerContext Conte
 void UQuestStep::ReleaseLiveObjective()
 {
 	if (!LiveObjective) return;
-	UnbindObjective(*LiveObjective);
-	LiveObjective->MarkReleased();
+	const TStrongObjectPtr<UQuestObjective> Finished(LiveObjective.Get());
 	LiveObjective = nullptr;
+	UnbindObjective(*Finished);
+	Finished->MarkReleased();
 }
 
 void UQuestStep::UnbindObjective(UQuestObjective& Objective)
@@ -204,7 +208,6 @@ void UQuestStep::InterruptLiveObjective()
 	LiveObjective = nullptr;
 	UnbindObjective(*Objective);
 	Objective->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Interrupted);
-	Objective->MarkReleased();
 }
 
 void UQuestStep::ScheduleCompletedObjectiveRelease()

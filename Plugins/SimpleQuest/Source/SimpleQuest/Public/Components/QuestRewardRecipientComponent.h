@@ -29,8 +29,8 @@ struct FRewardTypeSubscription
 	ESignalRoutingMode Routing = FSignalRoutingDefaults::HierarchicalSubscribe;
 };
 
-/** Synchronous quest effect endpoint. Register one matching component per intended target.
- * Public reward messages are for observation and cannot invoke this endpoint. */
+/** A matching component observes accepted grants. Exactly one matching component must
+ * opt in and implement ApplyQuestReward for a grant requiring acknowledgement. */
 UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent))
 class SIMPLEQUEST_API UQuestRewardRecipientComponent : public USimpleCoreObserverComponent
 {
@@ -51,7 +51,11 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Reward", meta = (Categories = "SimpleQuest.Reward"))
 	TMap<FGameplayTag, FRewardTypeSubscription> ReactsToRewardTypes;
 
-	/** A request without an explicit target requires a unique matching recipient. */
+	/** Implement ApplyQuestReward to accept required grants. Observers leave this unchecked. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Reward")
+	bool bAppliesRewards = false;
+
+	/** Select the observers and potential handlers for this grant. */
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Reward")
 	bool DoesRewardTargetMe(const FQuestRewardContext& Grant) const;
 

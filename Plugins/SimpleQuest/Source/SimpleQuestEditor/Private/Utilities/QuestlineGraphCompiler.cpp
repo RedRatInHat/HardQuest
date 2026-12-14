@@ -800,6 +800,7 @@ bool FQuestlineGraphCompiler::ValidateIdentityOwner(const UQuestlineGraph& Sourc
 bool FQuestlineGraphCompiler::Compile(UQuestlineGraph* InGraph)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(FQuestlineGraphCompiler_Compile);
+    bVerifiedByNameOnly = false;
 
     bHasErrors = false;
     Messages.Reset();
@@ -1197,7 +1198,7 @@ bool FQuestlineGraphCompiler::PublishCompiledGraph(UQuestlineGraph& Asset, UQues
 	{
 		if (bHasRegistry) ISimpleQuestEditorModule::Get().RegisterCompiledTags(Package->GetName(), Asset.CompiledQuestTags);
 	};
-	if (bHasRegistry && !MaterializeGraphIdentities(Pending))
+	if (!MaterializeGraphIdentities(Pending, bHasRegistry || VerificationCopy))
 	{
 		RestoreRegisteredTags();
 		return false;
@@ -2833,11 +2834,7 @@ void FQuestlineGraphCompiler::ResolvePrerequisiteTags(const UQuestlineGraph& Gra
 	const auto BindTag = [&](FName& Name, FGameplayTag& Value, bool bRequired)
 	{
 		if (Name.IsNone()) return;
-		Value = FGameplayTag::RequestGameplayTag(Name, false);
-		if (bRequired && !Value.IsValid())
-		{
-			AddError(FString::Printf(TEXT("Cannot bind prerequisite: tag '%s' was not registered."), *Name.ToString()));
-		}
+		Value = BindCompiledName(Name, bRequired);
 		Name = NAME_None;
 	};
 	const auto BindExpression = [&](FPrerequisiteExpression& Expression)
@@ -3775,26 +3772,7 @@ void FQuestlineGraphCompiler::ComputeContainerReachability(UQuestlineGraph* InGr
 
     TRACE_CPUPROFILER_EVENT_SCOPE(FQuestlineGraphCompiler_ComputeContainerReachability);
 
-	// Resolve each compiled node's runtime ContextualTag field from its compiled FName key, plus any asset-scoped
-	// alias FNames the compiler stamped during CompileNodeRegistration. ContextualTag and aliases are runtime
-	// FGameplayTags normally populated by UQuestManagerSubsystem::ActivateQuestlineGraph at PIE start; at compile
-	// time they're default-empty, which would silently break Steps 2 and 3 below (the InnerStepTags back-fill and
-	// the routing walk both compare against ContextualTag). Both resolvers are idempotent - runtime calls them
-	// again at graph load with no side effects beyond re-assignment. Skip Util_ keys - utility nodes use a
-	// GUID-derived FName that isn't a registered gameplay tag.
-	for (const auto& Pair : InGraph->CompiledNodes)
-	{
-		if (Pair.Value && !Pair.Key.ToString().StartsWith(TEXT("Util_")))
-		{
-			Pair.Value->ResolveContextualTag(Pair.Key);
-			if (const TArray<FName>* AliasFNames = CompiledAliasFNamesByContextualTag.Find(Pair.Key))
-			{
-				Pair.Value->ResolveAssetScopedAliasTags(*AliasFNames);
-			}
-		}
-	}
-	
-    // ---- Step 1: Per-Step ancestor chain (innermost-first) via ImmediateContainerByTag walk ----
+	// Contextual tags and aliases have been bound together with the exits before publication.
     for (const auto& Pair : InGraph->CompiledNodes)
     {
         UQuestStep* Step = Cast<UQuestStep>(Pair.Value);
@@ -3803,7 +3781,8 @@ void FQuestlineGraphCompiler::ComputeContainerReachability(UQuestlineGraph* InGr
         FName Cursor = ImmediateContainerByTag.FindRef(Pair.Key);
         while (Cursor != NAME_None)
         {
-            const FGameplayTag CursorTag = FGameplayTag::RequestGameplayTag(Cursor, /*bErrorIfNotFound=*/false);
+            const auto* Ancestor = InGraph->CompiledNodes.FindRef(Cursor).Get();
+            const FGameplayTag CursorTag = Ancestor ? Ancestor->GetContextualTag() : FGameplayTag{};
             if (CursorTag.IsValid())
             {
                 Step->AncestorContainerTags.Add(CursorTag);
@@ -4061,29 +4040,65 @@ void FQuestlineGraphCompiler::BuildRewardManifest(UQuestlineGraph* InGraph)
 	}
 }
 
-bool FQuestlineGraphCompiler::MaterializeGraphIdentities(UQuestlineGraph& Pending)
+// Bind one named plan in both modes. Inspection must never register missing names.
+// UE's serialized-name path retains the spelling, including in the compiled dump.
+FGameplayTag FQuestlineGraphCompiler::BindCompiledName(FName Name, bool bRequired)
 {
-	auto RequireTag = [&](FName Identity)
+	FGameplayTag Tag = FGameplayTag::RequestGameplayTag(Name, false);
+	if (Tag.IsValid() || !bRequired) return Tag;
+	if (VerificationCopy && !Name.IsNone())
 	{
-		const FGameplayTag Tag = FGameplayTag::RequestGameplayTag(Identity, false);
-		if (!Tag.IsValid())
+		UGameplayTagsManager::Get().ImportSingleGameplayTag(Tag, Name, true);
+		if (Tag.GetTagName() == Name)
 		{
-			AddError(FString::Printf(TEXT("Cannot publish questline: required identity '%s' was not registered."),
-				*Identity.ToString()));
+			bVerifiedByNameOnly = true;
+			return Tag;
 		}
-		return Tag;
-	};
-	RequireTag(Pending.CompiledIdentityTag);
+	}
+	AddError(FString::Printf(TEXT("Cannot bind required graph identity or prerequisite '%s'."), *Name.ToString()));
+	return {};
+}
+
+bool FQuestlineGraphCompiler::MaterializeGraphIdentities(UQuestlineGraph& Pending, bool bMaterialize)
+{
+	// Runtime resolution needs the published registry. A draft uses the same identity
+	// binder for node, alias and exit tags, including those the registry does not yet know.
+	for (const auto& [Name, Node] : Pending.CompiledNodes)
+	{
+		if (!Node || Name.ToString().StartsWith(TEXT("Util_"))) continue;
+		Node->ContextualTag = BindCompiledName(Name, bMaterialize);
+		Node->NodeInfo.QuestTag = Node->ContextualTag;
+		Node->AssetScopedAliasTags.Reset();
+		if (const auto* Aliases = CompiledAliasFNamesByContextualTag.Find(Name))
+		{
+			for (const FName Alias : *Aliases)
+			{
+				const auto Tag = BindCompiledName(Alias, bMaterialize);
+				if (Tag.IsValid()) Node->AssetScopedAliasTags.Add(Tag);
+			}
+		}
+	}
+	if (!bMaterialize) return !bHasErrors;
+	// Compiled keys include node, alias and path names that are never bound by the exit pass.
+	// A published parent can still contain new placements with unpublished keys.
+	if (VerificationCopy)
+	{
+		bVerifiedByNameOnly |= Pending.CompiledQuestTags.ContainsByPredicate([](FName Key)
+		{
+			return !FGameplayTag::RequestGameplayTag(Key, false).IsValid();
+		});
+	}
+	BindCompiledName(Pending.CompiledIdentityTag);
 	ResolvePrerequisiteTags(Pending);
 	for (const auto& [Placement, Identity] : LinkedAssetIdentities)
 	{
-		Placement->LinkedInnerIdentityTag = RequireTag(Identity);
+		Placement->LinkedInnerIdentityTag = BindCompiledName(Identity);
 	}
 	auto Materialize = [&](const TArray<FNamedGraphResolution>& Names, TArray<FQuestGraphResolution>& Out)
 	{
 		for (const FNamedGraphResolution& Resolution : Names)
 		{
-			const FGameplayTag Tag = RequireTag(Resolution.Identity);
+			const FGameplayTag Tag = BindCompiledName(Resolution.Identity);
 			if (Tag.IsValid()) Out.Add({Tag, Resolution.Outcome, Resolution.PlacementTagName});
 		}
 	};

@@ -3,6 +3,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Resolver/Verification/QuestCompiledModelDump.h"
 #include "Resolver/QuestGraphStaging.h"
 #include "Objectives/Examples/InteractAllTargetsObjective.h"
 #include "Misc/EngineVersionComparison.h"
@@ -20,6 +21,7 @@
 #include "BlueprintAsync/QuestLifecycleObserver.h"
 #include "Quests/QuestPrereqRuleNode.h"
 #include "Subsystems/QuestManagerSubsystem.h"
+#include "Events/QuestClearBlockRequestEvent.h"
 #include "Components/QuestRewardRecipientComponent.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraphNode_Comment.h"
@@ -59,6 +61,7 @@
 #include "PackageTools.h"
 #include "Quests/QuestNodeBase.h"
 #include "Quests/QuestStep.h"
+#include "Quests/Quest.h"
 #include "Quests/QuestRewardNode.h"
 #include "Quests/Types/QuestAdvancementHold.h"
 #include "Quests/Types/QuestResolutionRecord.h"
@@ -4040,6 +4043,145 @@ bool FQuestCrossAssetFactFollowsRename::RunTest(const FString& Scenario)
 		Receiver.Graph->GetCompiledSourceHash() == ConsumerHash && Game.IsActive(*Receiver.Graph, TEXT("First")));
 }
 
+// D01. Diagnostic only: record the behavior of an explicit restore requested during registry publication.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRegistryDiagnostic, "SimpleQuest.Save.RegistryReentryDiagnostic", QuestCompilePublicationTests::Flags)
+bool FQuestRegistryDiagnostic::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	FCountingGraph Graph;
+	const FQuestWorld Origin;
+	if (!Graph.Build() || !Graph.Start(Origin)) return false;
+	Graph.Get(Origin)->SetCurrentElements(2);
+	FSimpleQuestSaveSnapshot Saved;
+	if (API::TryCaptureWithoutAdvancing(Origin.World, Saved) != EQuestSnapshotCaptureResult::Captured) return false;
+	for (bool Delayed : {false, true})
+	for (bool Manual : {false, true})
+	{
+		const FQuestWorld Target;
+		auto* State = Target.Instance->GetSubsystem<UQuestStateSubsystem>();
+		TFunction<void()> Reply;
+		if (Delayed)
+		{
+			Target.Instance->GetSubsystem<UQuestManagerSubsystem>()->HoldLoadResponse =
+				[&Reply](TFunction<void()> Deliver) { Reply = MoveTemp(Deliver); };
+		}
+		bool Sent = false, Early = false;
+		const auto Subscription = State->OnAnyRegistryChanged.AddLambda([&]
+		{
+			if (Sent) return;
+			Sent = true;
+			FString Reason;
+			Early = API::IsQuestRestoreComplete(Target.World, Reason);
+			if (Manual) API::RestoreQuestline(Target.World, Graph.Source.Graph);
+		});
+		API::TryApplyQuestSnapshot(Target.World, Saved, false);
+		State->OnAnyRegistryChanged.Remove(Subscription);
+		API::RestoreQuestGraphs(Target.World);
+		if (Delayed)
+		{
+			if (!TestTrue(TEXT("The actual loader supplied its answer"), !!Reply)) return false;
+			Reply();
+		}
+		FSimpleQuestSaveSnapshot Next;
+		const auto Status = API::TryCaptureWithoutAdvancing(Target.World, Next);
+		int32 Progress = Graph.Get(Target) ? Graph.Get(Target)->GetCurrentElements() : -1;
+		AddInfo(FString::Printf(TEXT("D01 delayed=%d manual=%d notified=%d early=%d progress=%d capture=%d placements=%d"),
+			Delayed, Manual, Sent, Early, Progress, Status == EQuestSnapshotCaptureResult::Captured, Next.RequiredPlacements.Num()));
+		if (!Manual) TestTrue(TEXT("Standard restore keeps 2/3 and capture"), Sent && !Early && Progress == 2 &&
+			Status == EQuestSnapshotCaptureResult::Captured && Next.RequiredPlacements.Num() == 1);
+	}
+	return !HasAnyErrors();
+}
+
+// T08. Exercise QuickStart's real UFUNCTIONs and physical save files.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestSlotOwner, "SimpleQuest.Save.QuickStartSlotOwners", QuestCompilePublicationTests::Flags)
+bool FQuestSlotOwner::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	const FQuestWorld Game;
+	auto* Type = FindObject<UClass>(nullptr, TEXT("/Script/SimpleQuest.QuickStartSaveGame"));
+	auto* Service = Game.Instance->GetSubsystemBase(FindObjectChecked<UClass>(nullptr, TEXT("/Script/SimpleQuest.QuickStartSaveSubsystem")));
+	const auto* Field = FindFProperty<FStructProperty>(Type, TEXT("Snapshot"));
+	if (!Service || !Field) return false;
+	const auto Command = [&](FName Name, const FString& Slot)
+	{
+		auto* Func = Service->FindFunctionChecked(Name);
+		FStructOnScope Params(Func);
+		*FindFProperty<FStrProperty>(Func, TEXT("SlotName"))->ContainerPtrToValuePtr<FString>(Params.GetStructMemory()) = Slot;
+		Service->ProcessEvent(Func, Params.GetStructMemory());
+		auto* Result = CastField<FBoolProperty>(Func->GetReturnProperty());
+		return Result && Result->GetPropertyValue_InContainer(Params.GetStructMemory());
+	};
+	const auto Bytes = [](const FString& Slot)
+	{
+		TArray<uint8> Image;
+		UGameplayStatics::LoadDataFromSlot(Image, Slot, 0);
+		return Image;
+	};
+	auto* State = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+	const auto Fact = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	for (bool Reverse : {false,true})
+	{
+		const FString A = UniqueName(), B = A + TEXT(".v2"), C = B + TEXT(".v2");
+		ON_SCOPE_EXIT { for (const auto& Path : {A,B,C}) if (UGameplayStatics::DoesSaveGameExist(Path,0)) UGameplayStatics::DeleteGameInSlot(Path,0); };
+		const auto Store = [&](const FString& Name, int32 Value)
+		{
+			State->RestoreFacts({{Fact,Value}});
+			Command(TEXT("RequestSave"), Name);
+			TestTrue(TEXT("Owner sees own slot"), Command(TEXT("HasSave"), Name));
+		};
+		Store(Reverse ? B : A, Reverse ? 20 : 10);
+		TestFalse(TEXT("A single file has only one logical name"), Command(TEXT("HasSave"), Reverse ? A : B));
+		const auto First = Bytes(Reverse ? C : B);
+		Store(Reverse ? A : B, Reverse ? 10 : 20);
+		TestTrue(TEXT("Neighbor bytes unchanged"), First.Num() && Bytes(Reverse ? C : B) == First);
+		for (const auto& Name : {A,B})
+		{
+			State->RestoreFacts({});
+			Command(TEXT("RequestLoad"), Name);
+			TestEqual(TEXT("Load selects the logical owner"), State->GetFactValue(Fact), Name == A ? 10 : 20);
+			USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+		}
+	}
+	for (int32 Schema : {1,2,3,99,0,-1,-2,-3,-4})
+	{
+		const FString A = UniqueName(), B = A + TEXT(".v2");
+		ON_SCOPE_EXIT { if (UGameplayStatics::DoesSaveGameExist(B,0)) UGameplayStatics::DeleteGameInSlot(B,0); };
+		TArray<uint8> Image;
+		if (Schema == 0)
+		{
+			if (!FFileHelper::LoadFileToArray(Image, *(FPaths::ProjectDir() / TEXT("Scripts/Fixtures/HardQuest-v1.sav")))) return false;
+		}
+		else if (Schema == -4)
+		{
+			if (!FFileHelper::LoadFileToArray(Image, *(FPaths::ProjectDir() / TEXT("Scripts/Fixtures/HardQuest-v2.sav")))) return false;
+		}
+		else if (Schema == -1) Image = {0,0,0,0};
+		else
+		{
+			auto* File = UGameplayStatics::CreateSaveGameObject(Type);
+			auto& Snapshot = *Field->ContainerPtrToValuePtr<FSimpleQuestSaveSnapshot>(File);
+			Snapshot.Version = Schema < 0 ? FSimpleQuestSaveSnapshot::CurrentVersion : Schema;
+			if (Schema == -2)
+				if (auto* Owner = FindFProperty<FStrProperty>(Type, TEXT("LogicalSlot")))
+					*Owner->ContainerPtrToValuePtr<FString>(File) = TEXT("another owner");
+			if (!UGameplayStatics::SaveGameToMemory(File, Image)) return false;
+			if (Schema == -3) Image.Pop(); // Retain the header and schema, truncate the payload.
+		}
+		if (!UGameplayStatics::SaveDataToSlot(Image,B,0)) return false;
+		TestEqual(TEXT("Owner under suffix convention"), Command(TEXT("HasSave"), A), Schema == 2 || Schema == 3 || Schema == -4);
+		TestEqual(TEXT("Owner under literal convention"), Command(TEXT("HasSave"), B), Schema == 1 || Schema == 0);
+		if (Schema == 3) continue;
+		for (int32 Attempt = 0; Attempt < 2; ++Attempt)
+		{
+			Command(TEXT("RequestSave"), A);
+			TestTrue(TEXT("A refused write preserves every byte"), Image == Bytes(B));
+		}
+	}
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestSaveDuringColdStart, "SimpleQuest.Save.ColdStartUsesItsOwnSession",
 	QuestCompilePublicationTests::Flags)
 bool FQuestSaveDuringColdStart::RunTest(const FString&)
@@ -4086,6 +4228,10 @@ bool FQuestSaveDuringColdStart::RunTest(const FString&)
 		return false;
 	}
 	// Reuse the cold package before the first load. A hold can launch a manual restore while capture is draining it.
+	// T09. Hold actual load completions, including the inline fast path when the package is resident.
+	using FAnswer = TFunction<void()>;
+	const auto NestedReply = MakeShared<FAnswer>();
+	const auto RetiredReply = MakeShared<FAnswer>();
 	const auto Restoring = MakeShared<FQuestWorld>();
 	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Temp/") + UniqueName()));
 	Source.Graph->SetQuestlineID(UniqueName());
@@ -4099,6 +4245,8 @@ bool FQuestSaveDuringColdStart::RunTest(const FString&)
 	const auto Hold = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(Restoring->World,
 		StepTag(*Source.Graph, TEXT("First")), TEXT("Cutscene"));
 	const TStrongObjectPtr<UQuestEditingStartObserver> Receiver(NewObject<UQuestEditingStartObserver>());
+	Restoring->Instance->GetSubsystem<UQuestManagerSubsystem>()->HoldLoadResponse =
+		[NestedReply](FAnswer Answer) { *NestedReply = MoveTemp(Answer); };
 	Receiver->FirstStart = [World = Restoring->World, Cold] { USimpleQuestBlueprintLibrary::RestoreQuestline(World, Cold); };
 	Restoring->Instance->GetSubsystem<USignalSubsystem>()->SubscribeMessage(StepTag(*Source.Graph, TEXT("Second")),
 		Receiver.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
@@ -4126,6 +4274,20 @@ bool FQuestSaveDuringColdStart::RunTest(const FString&)
 		Cleanup();
 		return false;
 	}
+	const FString Existing = Slot + TEXT("_existing");
+	// Make an erroneous rewrite observable even if the test world has not advanced its clock.
+	auto* Facts = Cancelled->Instance->GetSubsystem<UWorldStateSubsystem>();
+	const auto Marker = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	Facts->RestoreFacts({{Marker, 37}});
+	FStructOnScope Previous(Request);
+	*FindFProperty<FStrProperty>(Request, TEXT("SlotName"))->ContainerPtrToValuePtr<FString>(Previous.GetStructMemory()) = Existing;
+	Save->ProcessEvent(Request, Previous.GetStructMemory());
+	TArray<uint8> Before;
+	if (!TestTrue(TEXT("A complete save before a request"), UGameplayStatics::LoadDataFromSlot(Before, Existing + TEXT(".v2"), 0)
+		&& UGameplayStatics::LoadGameFromMemory(Before) != nullptr)) { Cleanup(); return false; }
+	Facts->RestoreFacts({});
+	Cancelled->Instance->GetSubsystem<UQuestManagerSubsystem>()->HoldLoadResponse =
+		[RetiredReply](FAnswer Answer) { *RetiredReply = MoveTemp(Answer); };
 	USimpleQuestBlueprintLibrary::StartQuestline(Cancelled->World, Cold);
 	FSimpleQuestSaveSnapshot Snapshot;
 	TestEqual(TEXT("An accepted cold start keeps capture busy"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(Cancelled->World, Snapshot),
@@ -4133,20 +4295,32 @@ bool FQuestSaveDuringColdStart::RunTest(const FString&)
 	FStructOnScope Arguments(Request);
 	*FindFProperty<FStrProperty>(Request, TEXT("SlotName"))->ContainerPtrToValuePtr<FString>(Arguments.GetStructMemory()) = Slot;
 	Save->ProcessEvent(Request, Arguments.GetStructMemory());
+	Save->ProcessEvent(Request, Previous.GetStructMemory());
 	USimpleQuestBlueprintLibrary::ResetQuestState(Cancelled->World);
 	USimpleQuestBlueprintLibrary::StartQuestline(Accepted->World, Cold);
 	// Asset validation and async completion can span several frames. Wait on the observable
 	// outcomes, and only retry Busy. A missing graph on a successful capture must fail immediately.
 	const double Deadline = FPlatformTime::Seconds() + 10.0;
-	ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Cancelled, Accepted, Restoring, Slot, Target, Cleanup, Cold, Deadline, Successor = Steps[1]->QuestGuid]
+	ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Cancelled, Accepted, Restoring, Slot, Target, Cleanup, Cold, Deadline, NestedReply, RetiredReply, Existing, Before, Successor = Steps[1]->QuestGuid]
 	{
 		const auto* Started = USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Accepted->World, Target);
-		if (!Started && FPlatformTime::Seconds() < Deadline) return false;
+		if ((!Started || !*NestedReply || !*RetiredReply) && FPlatformTime::Seconds() < Deadline) return false;
+		ON_SCOPE_EXIT
+		{
+			for (const auto& Name : {Existing, Slot, Slot + TEXT("_live")})
+				for (auto Suffix : {TEXT(""),TEXT(".v2")})
+					if (UGameplayStatics::DoesSaveGameExist(Name + Suffix,0)) UGameplayStatics::DeleteGameInSlot(Name + Suffix,0);
+			Cleanup();
+		};
+		if (!TestTrue(TEXT("Both loader responses arrived"), !!*NestedReply && !!*RetiredReply)) return true;
+		(*RetiredReply)();
+		(*NestedReply)();
 		FSimpleQuestSaveSnapshot Result;
 		const auto Restored = USimpleQuestBlueprintLibrary::TryCaptureQuestState(Restoring->World, Result);
-		if (Restored == EQuestSnapshotCaptureResult::Busy && FPlatformTime::Seconds() < Deadline) return false;
-		ON_SCOPE_EXIT { Cleanup(); };
 		Cancelled->Instance->GetTimerManager().Tick(0.016f);
+		TArray<uint8> After;
+		TestTrue(TEXT("Reset preserves previous slot bytes"), UGameplayStatics::LoadDataFromSlot(After, Existing + TEXT(".v2"), 0) && Before == After);
+		TestFalse(TEXT("No literal legacy slot"), UGameplayStatics::DoesSaveGameExist(Existing,0));
 		TestFalse(TEXT("QuickStart never writes a requested slot from a replacement session"), (UGameplayStatics::DoesSaveGameExist(Slot, 0) || UGameplayStatics::DoesSaveGameExist(Slot + TEXT(".v2"), 0)));
 		TestNull(TEXT("The old async callback does not restart the reset session"),
 			USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Cancelled->World, Target));
@@ -4157,6 +4331,13 @@ bool FQuestSaveDuringColdStart::RunTest(const FString&)
 		for (const auto& Work : Result.RequiredPlacements)
 			bFoundSuccessor |= Work.Value.Placement == Successor && Work.Value.bLive;
 		TestTrue(TEXT("The source step survives registering the cold graph"), bFoundSuccessor);
+		auto* Class = FindObject<UClass>(nullptr, TEXT("/Script/SimpleQuest.QuickStartSaveSubsystem"));
+		auto* Live = Accepted->Instance->GetSubsystemBase(Class);
+		auto* Action = Live->FindFunctionChecked(TEXT("RequestSave"));
+		FStructOnScope Params(Action);
+		*FindFProperty<FStrProperty>(Action, TEXT("SlotName"))->ContainerPtrToValuePtr<FString>(Params.GetStructMemory()) = Slot + TEXT("_live");
+		Live->ProcessEvent(Action, Params.GetStructMemory());
+		TestNotNull(TEXT("Independent cold start wrote readable bytes"), UGameplayStatics::LoadGameFromSlot(Slot + TEXT("_live.v2"),0));
 		TestEqual(TEXT("Capture resumes after all starts finish"), USimpleQuestBlueprintLibrary::TryCaptureQuestState(Accepted->World, Result),
 			EQuestSnapshotCaptureResult::Captured);
 		return true;
@@ -4876,6 +5057,98 @@ bool FQuestReplyLifetimeTest::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+// T03. Real node/terminal paths, not just the underlying dispatch API.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestGrantContractTest, "SimpleQuest.Ownership.RewardDelivery", QuestCompilePublicationTests::Flags)
+bool FQuestGrantContractTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	enum class ECase { Apply, Last, None, Two, Reject, Partial, ResetAfter, Broadcast };
+	const auto XP = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Reward.Experience"));
+	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	for (bool Final : {false, true})
+	for (auto Mode : {ECase::Apply, ECase::Last, ECase::None, ECase::Two, ECase::Reject, ECase::Partial, ECase::ResetAfter, ECase::Broadcast})
+	{
+		QuestTestFixtures::FCompileFixture Fixture(*(TEXT("/Temp/") + UniqueName()));
+		Fixture.Graph->SetQuestlineID(UniqueName());
+		UEdGraph& Graph = *Fixture.Graph->QuestlineEdGraph;
+		auto* First = StartFirst(*Fixture.Graph);
+		const bool Required = Mode != ECase::Broadcast;
+		if (Final)
+		{
+			auto* Exit = AddNode<UQuestlineNode_Exit>(Graph);
+			Exit->OutcomeTag = Solved;
+			if (!Wire(First, TEXT("Any Outcome"), Exit, TEXT("Outcome"))) return false;
+			AddXP(*Fixture.Graph, Solved, 10);
+			if (Mode == ECase::Partial) AddXP(*Fixture.Graph, Solved, 10);
+			for (auto& Reward : Fixture.Graph->QuestlineRewards.FindChecked(Solved).Rewards) Reward->bRequiresApplication = Required;
+		}
+		else
+		{
+			TArray<UQuestlineNode_Step*> Steps;
+			Graph.GetNodesOfClass(Steps);
+			auto* Grant = AddNode<UQuestlineNode_Reward>(Graph);
+			if (!Wire(First, TEXT("Any Outcome"), Grant, TEXT("Enter")) || !Wire(Grant, TEXT("Forward"), Steps[1], TEXT("Activate"))) return false;
+			for (int32 I = 0; I < (Mode == ECase::Partial ? 2 : 1); ++I)
+			{
+				auto* Reward = NewObject<UXPReward>(Grant);
+				Reward->RewardGuid = FGuid::NewGuid();
+				Reward->bRequiresApplication = Required;
+				FindFProperty<FIntProperty>(UXPReward::StaticClass(), TEXT("Amount"))->SetPropertyValue_InContainer(Reward, 10);
+				Grant->Rewards.Add(Reward);
+			}
+		}
+		FQuestlineGraphCompiler Compiler;
+		if (!Compiler.Compile(Fixture.Graph)) return false;
+		const FQuestWorld Game;
+		auto* Actor = Game.World->SpawnActor<AActor>();
+		auto* Other = Game.World->SpawnActor<AActor>();
+		const auto Attach = [&](AActor* Owner, bool Apply, FGameplayTag Tag)
+		{
+			auto* Component = NewObject<UQuestInventoryProbe>(Owner);
+			Component->ReactsToRewardTypes.Add(Tag);
+			Component->bAppliesRewards = Apply;
+			Component->OnRewardGranted.AddDynamic(Component, &UQuestInventoryProbe::Notify);
+			Owner->AddInstanceComponent(Component);
+			Component->RegisterComponent();
+			return Component;
+		};
+		auto* One = Attach(Actor, Mode != ECase::None && Mode != ECase::Last, XP);
+		auto* Hud = Attach(Actor, false, XP.RequestDirectParent());
+		auto* Two = Attach(Actor, Mode == ECase::Two || Mode == ECase::Last, XP);
+		auto* Foreign = Attach(Other, true, XP);
+		if (!Actor->HasActorBegunPlay()) Actor->DispatchBeginPlay();
+		if (!Other->HasActorBegunPlay()) Other->DispatchBeginPlay();
+		One->RejectAt = Mode == ECase::Reject ? 1 : Mode == ECase::Partial ? 2 : 0;
+		auto* Manager = Game.Instance->GetSubsystem<UQuestManagerSubsystem>();
+		Manager->OnRewardFailed.AddDynamic(One, &UQuestInventoryProbe::Failed);
+		One->AfterApply = [&]
+		{
+			FSimpleQuestSaveSnapshot Partial;
+			TestEqual(TEXT("During inventory application"), API::TryCaptureWithoutAdvancing(Game.World, Partial), EQuestSnapshotCaptureResult::Busy);
+			if (Mode == ECase::ResetAfter) API::ResetQuestState(Game.World);
+		};
+		API::StartQuestline(Game.World, Fixture.Graph);
+		if (!Complete(Game, *Fixture.Graph, TEXT("First"), Solved, Actor)) return false;
+		const bool Reset = Mode == ECase::ResetAfter;
+		const bool Failure = Mode == ECase::None || Mode == ECase::Two || Mode == ECase::Reject || Mode == ECase::Partial;
+		const int32 Paid = !Failure || Mode == ECase::Partial ? 1 : 0;
+		const int32 Notified = Reset ? 0 : Paid;
+		TestEqual(TEXT("One committed effect per accepted item"), One->Balance + Two->Balance, Required ? 10 * Paid : 0);
+		TestEqual(TEXT("HUD listens via parent"), Hud->Grants, Notified);
+		TestEqual(TEXT("Two distinct exact listeners"), One->Grants + Two->Grants, 2 * Notified);
+		TestEqual(TEXT("Foreign actor sees nothing"), Foreign->Balance + Foreign->Grants, 0);
+		TestEqual(TEXT("Exactly one explicit failure"), One->Failures.Num(), Failure ? 1 : 0);
+		if (Failure && One->Failures.Num()) TestEqual(TEXT("Failure reason"), One->Failures[0],
+			Mode == ECase::None ? EQuestGrantResult::MissingHandler : Mode == ECase::Two ? EQuestGrantResult::MultipleHandlers : EQuestGrantResult::Rejected);
+		if (Final)
+			TestEqual(TEXT("Terminal record remains committed unless reset"), Game.Instance->GetSubsystem<UQuestStateSubsystem>()->GetResolutionCount(Fixture.Graph->GetIdentityTag()), Reset ? 0 : 1);
+		else
+			TestEqual(TEXT("Required failure stops Forward"), Game.IsActive(*Fixture.Graph, TEXT("Second")), !Failure && !Reset);
+	}
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestEffectIsolationTest, "SimpleQuest.Ownership.EffectIsolation", QuestCompilePublicationTests::Flags)
 bool FQuestEffectIsolationTest::RunTest(const FString&)
 {
@@ -5013,6 +5286,201 @@ bool FQuestRevocationDirectTest::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+// T05. A successful comparison of two empty exit arrays is not evidence.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestExitVerification, "SimpleQuest.Compile.VerificationOwners", QuestCompilePublicationTests::Flags)
+bool FQuestExitVerification::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	QuestTestFixtures::FCompileFixture Source(*(TEXT("/Temp/") + UniqueName()));
+	Source.Graph->SetQuestlineID(UniqueName());
+	auto& Graph = *Source.Graph->QuestlineEdGraph;
+	auto* Step = StartFirst(*Source.Graph);
+	Step->ObjectiveClass = UQuestCompileSolvedObjective::StaticClass();
+	Step->RefreshOutcomePins();
+	auto* Fact = AddNode<UQuestlineNode_PrerequisiteFactTag>(Graph);
+	Fact->FactTag = Solved;
+	auto* Gate = AddNode<UQuestlineNode_PrereqGate>(Graph);
+	if (!Wire(Step, Solved.GetTagName(), Gate, TEXT("Enter")) || !Wire(Fact, TEXT("Exit"), Gate, TEXT("Prerequisites"))) return false;
+	for (auto* Node : {static_cast<UEdGraphNode*>(Step), static_cast<UEdGraphNode*>(Gate)})
+	{
+		auto* End = AddNode<UQuestlineNode_Exit>(Graph);
+		End->OutcomeTag = Solved;
+		if (!Wire(Node, Node == Step ? TEXT("Any Outcome") : TEXT("Forward"), End, TEXT("Outcome"))) return false;
+	}
+	AssignMissingPlacementIds(*Source.Graph);
+	FQuestlineGraphCompiler Compiler;
+	if (!Compiler.Compile(Source.Graph)) return false;
+	const auto Root = Source.Graph->GetIdentityTag();
+	const bool Dirty = Source.Package->IsDirty();
+	const auto Check = [&](UQuestlineGraph* Model)
+	{
+		int32 Any = 0, Forward = 0, Named = 0;
+		for (const auto& Pair : Model->GetCompiledNodes())
+		{
+			auto* Node = Pair.Value.Get();
+			const auto CheckExit = [&](const FQuestGraphResolution& Exit)
+			{
+				TestTrue(TEXT("Independent owner and outcome"), Exit.GraphTag == Root && Exit.OutcomeTag == Solved && Exit.PlacementTagName == Root.GetTagName());
+			};
+			for (const auto& Exit : Node->GetResolvedGraphsOnAnyOutcome()) { ++Any; CheckExit(Exit); }
+			for (const auto& Exit : Node->GetResolvedGraphsOnForward()) { ++Forward; CheckExit(Exit); }
+			if (const auto* Path = Node->GetNextNodesByPath().Find(Solved.GetTagName())) Named += Path->NodeTags.Num();
+		}
+		TestEqual(TEXT("One unconditional exit"), Any, 1);
+		TestEqual(TEXT("One conditional exit"), Forward, 1);
+		TestEqual(TEXT("One named gate edge"), Named, 1);
+	};
+	Check(Source.Graph);
+	int32 Count = 0;
+	auto* Copy = QuestGraphStaging::Copy(*Source.Graph);
+	if (!Copy || !Compiler.CompileForVerification(*Copy, *Source.Graph)) return false;
+	Check(Copy);
+	const auto Clean = RenderQuestCompiledModel(*Copy, Count);
+	for (const auto& Pair : Copy->GetCompiledNodes())
+	{
+		auto& Exits = const_cast<TArray<FQuestGraphResolution>&>(Pair.Value->GetResolvedGraphsOnForward());
+		if (Exits.Num() == 1) Exits[0].PlacementTagName = TEXT("WrongOwner");
+	}
+	const auto Corrupt = RenderQuestCompiledModel(*Copy, Count);
+	TestTrue(TEXT("Field-specific owner mismatch"), Clean != Corrupt && Corrupt.ContainsByPredicate([](const FString& Row)
+		{ return Row.Contains(TEXT("ResolvedGraphsOnForward")) && Row.Contains(TEXT("WrongOwner")); }));
+	if (!Compiler.CompileForVerification(*Copy, *Source.Graph)) return false;
+	TestTrue(TEXT("Repeat rebuilds the real exit"), Clean == RenderQuestCompiledModel(*Copy, Count));
+	TestEqual(TEXT("Inspection preserved author"), Source.Package->IsDirty(), Dirty);
+
+	// Each placement has its own address but resolves the same authored graph.
+	QuestTestFixtures::FCompileFixture Parent(*(TEXT("/Temp/") + UniqueName()));
+	Parent.Graph->SetQuestlineID(UniqueName());
+	auto& ParentGraph = *Parent.Graph->QuestlineEdGraph;
+	for (const TCHAR* Label : {TEXT("Left"), TEXT("Right")})
+	{
+		auto* Link = AddNode<UQuestlineNode_LinkedQuestline>(ParentGraph);
+		Link->NodeLabel = FText::FromString(Label);
+		Link->LinkedGraph = Source.Graph;
+		Link->RebuildOutcomePinsFromLinkedGraph();
+		if (!Wire(EntryOf(ParentGraph), TEXT("Entered"), Link, TEXT("Activate"))) return false;
+		AssignMissingPlacementIds(*Parent.Graph);
+		if (FCString::Strcmp(Label, TEXT("Left")) == 0 && !Compiler.Compile(Parent.Graph)) return false;
+	}
+	// The root and the referenced asset exist, but the second placement is new.
+	const auto Missing = FName(*(Parent.Graph->GetIdentityTag().ToString() + TEXT(".Right.First")));
+	auto* Draft = QuestGraphStaging::Copy(*Parent.Graph);
+	if (!Draft || !Compiler.CompileForVerification(*Draft, *Parent.Graph)) return false;
+	TestTrue(TEXT("Known registered root is insufficient to claim full verification"),
+		Draft->GetCompiledNodes().Contains(Missing) && Compiler.VerifiedByNameOnly());
+	TestFalse(TEXT("Verification did not publish draft names"), FGameplayTag::RequestGameplayTag(Missing, false).IsValid());
+	if (!Compiler.Compile(Parent.Graph)) return false;
+	auto* Nested = QuestGraphStaging::Copy(*Parent.Graph);
+	if (!Nested || !Compiler.CompileForVerification(*Nested, *Parent.Graph)) return false;
+	for (const auto* Model : {Parent.Graph, Nested, Draft})
+	{
+		for (const TCHAR* Label : {TEXT("Left"), TEXT("Right")})
+		{
+			const auto Placement = Parent.Graph->GetIdentityTag().ToString() + TEXT(".") + Label;
+			const auto* Node = Model->GetCompiledNodes().FindRef(FName(*(Placement + TEXT(".First")))).Get();
+			if (!TestNotNull(TEXT("Known placed node"), Node)) return false;
+			const auto& Routes = Node->GetResolvedGraphsOnAnyOutcome();
+			const auto* StepNode = Cast<UQuestStep>(Node);
+			const auto* Container = Cast<UQuest>(Model->GetCompiledNodes().FindRef(FName(*Placement)).Get());
+			if (!StepNode || !Container) return false;
+			const auto Key = FGameplayTag::RequestGameplayTag(FName(*(Placement + TEXT(".First"))));
+			const auto Ancestor = FGameplayTag::RequestGameplayTag(FName(*Placement));
+			TestEqual(TEXT("Contextual step"), Node->GetContextualTag(), Key);
+			TestTrue(TEXT("Alias of the authored component"), Node->GetAssetScopedAliasTags().Contains(
+				FGameplayTag::RequestGameplayTag(FName(*(Root.ToString() + TEXT(".First"))))));
+			TestTrue(TEXT("Ancestor of the placement"), StepNode->GetAncestorContainerTags().Contains(Ancestor));
+			TestTrue(TEXT("Container owns the placed step"), Container->GetInnerStepTags().Contains(Key));
+			TestTrue(TEXT("Entry can reach it"), Container->GetReachableStepsForEntry({}, NAME_None).Contains(Key));
+			const auto* DefaultPin = Container->GetReachableStepsByActivatePin().Find(NAME_None);
+			TestTrue(TEXT("Default pin can reach it"), DefaultPin && DefaultPin->StepTags.Contains(Key));
+			TestTrue(TEXT("Placed exit resolves to authored child at the expected address"), Routes.Num() == 1 &&
+				Routes[0].PlacementTagName == FName(*Placement) && Routes[0].GraphTag == Root && Routes[0].OutcomeTag == Solved);
+		}
+	}
+	return !HasAnyErrors();
+}
+
+// T02. Two distinct activations may highlight the same actor or class.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestTargetLeaseTest, "SimpleQuest.Ownership.TargetLifetime", QuestCompilePublicationTests::Flags)
+bool FQuestTargetLeaseTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	enum class EClaims { Single, SharedObserver, DistinctObservers, SilentFirst, SilentLast };
+	for (const auto Claims : {EClaims::Single, EClaims::SharedObserver, EClaims::DistinctObservers, EClaims::SilentFirst, EClaims::SilentLast})
+	for (bool ByClass : {false, true})
+	for (bool Reverse : {false, true})
+	{
+		FCountingGraph A, B;
+		if (!A.Build(UQuestEditingObjectiveProbe::StaticClass()) || !B.Build(UQuestEditingObjectiveProbe::StaticClass())) return false;
+		const FQuestWorld Game;
+		UObject* Target = ByClass ? static_cast<UObject*>(AActor::StaticClass()) : Game.World->SpawnActor<AActor>();
+		const bool Shared = Claims != EClaims::Single;
+		TStrongObjectPtr<UQuestEditingObjectiveProbe> Sink(NewObject<UQuestEditingObjectiveProbe>());
+		TStrongObjectPtr<UQuestEditingObjectiveProbe> Peer(NewObject<UQuestEditingObjectiveProbe>());
+		const auto Begin = [&](FCountingGraph& Graph)
+		{
+			auto* Owner = Cast<UQuestEditingObjectiveProbe>(Graph.Start(Game));
+			if (Owner)
+			{
+				auto* Observer = Claims == EClaims::DistinctObservers && &Graph == &B ? Peer.Get() : Sink.Get();
+				const bool Silent = (Claims == EClaims::SilentFirst && &Graph == &A) || (Claims == EClaims::SilentLast && &Graph == &B);
+				if (!Silent) Owner->OnEnableTarget.AddDynamic(Observer, &UQuestEditingObjectiveProbe::RecordTarget);
+				if (!Silent) Owner->OnInterruptedDeactivation = [=] { Owner->SetTarget(Target, false); };
+				Owner->SetTarget(Target, true);
+			}
+			return Owner;
+		};
+		auto* First = Begin(A);
+		auto* Other = Shared ? Begin(B) : nullptr;
+		if (!First || !Target || (Shared && !Other)) return false;
+		TestEqual(TEXT("One physical enable"), Sink->TargetTransitions, TArray<bool>{true});
+		const bool OtherFirst = Shared && Reverse;
+		API::DeactivateQuest(Game.World, OtherFirst ? B.Tag : A.Tag);
+		auto* Retired = OtherFirst ? Other : First;
+		TestEqual(TEXT("One interrupt"), Retired->Interruptions, 1);
+		Retired->SetTarget(Target, false);
+		Retired->SetTarget(Target, true);
+		if (Shared)
+		{
+			TestEqual(TEXT("A surviving owner keeps its highlight"), Sink->TargetTransitions, TArray<bool>{true});
+			API::DeactivateQuest(Game.World, OtherFirst ? A.Tag : B.Tag);
+		}
+		TestTrue(TEXT("Actual target, including classes"), Sink->LastTarget == Target);
+		TestEqual(TEXT("Exactly one disable on final teardown"), Sink->TargetTransitions, TArray<bool>{true, false});
+		TestTrue(TEXT("No orphan disable for the second observer"), Peer->TargetTransitions.IsEmpty());
+	}
+	// Completing a step keeps its objective alive until the end of the frame.
+	FCountingGraph Replay;
+	SetReplay(*Replay.Source.Graph, true);
+	if (!Replay.Build(UQuestEditingObjectiveProbe::StaticClass())) return false;
+	const FQuestWorld Game;
+	auto* Manager = Game.Instance->GetSubsystem<UQuestManagerSubsystem>();
+	TStrongObjectPtr<UQuestEditingStartObserver> Observer(NewObject<UQuestEditingStartObserver>());
+	Game.Instance->GetSubsystem<USignalSubsystem>()->SubscribeMessage(Replay.Tag, Observer.Get(),
+		&UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
+	auto* First = Cast<UQuestEditingObjectiveProbe>(Replay.Start(Game));
+	if (!First) return false;
+	TStrongObjectPtr<UQuestEditingObjectiveProbe> Listener(NewObject<UQuestEditingObjectiveProbe>());
+	First->OnEnableTarget.AddDynamic(Listener.Get(), &UQuestEditingObjectiveProbe::RecordTarget);
+	First->SetTarget(Game.World, true);
+	bool Cancelled = false;
+	Listener->OnTargetReleased = [&] { Cancelled = Manager->SubmitReply(Observer->LastStarted.Cancellation); };
+	First->SetCurrentElements(2);
+	if (!First->CompleteByAddingProgress(FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")))) return false;
+	const auto Before = UQuestEditingObjectiveProbe::Activations;
+	API::ActivateQuest(Game.World, Replay.Tag, {}, false);
+	Listener->OnTargetReleased = nullptr;
+	TestEqual(TEXT("A second start was issued in the same frame"), Observer->Starts, 2);
+	TestTrue(TEXT("Accepted the new activation's own cancellation"), Cancelled);
+	TestEqual(TEXT("Release callback ran for the actual target"), Listener->TargetTransitions, TArray<bool>{true, false});
+	TestEqual(TEXT("Cancelled activation does not invoke author code"), UQuestEditingObjectiveProbe::Activations, Before);
+	TestFalse(TEXT("No live fact after cancellation"), API::IsQuestLive(Game.World, Replay.Tag));
+	TestNull(TEXT("No objective after accepted cancellation"), Replay.Get(Game));
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRuleCycleTest, "SimpleQuest.Ownership.RuleCycle", QuestCompilePublicationTests::Flags)
 bool FQuestRuleCycleTest::RunTest(const FString&)
 {
@@ -5101,6 +5569,85 @@ bool FQuestPendingFactTest::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+// T07. A quest reset does not own shared facts or a different producer's in-flight event.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestFactOwnershipTest, "SimpleQuest.Ownership.FactDelivery", QuestCompilePublicationTests::Flags)
+bool FQuestFactOwnershipTest::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using API = USimpleQuestBlueprintLibrary;
+	const auto Shared = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	FCountingGraph Graph;
+	if (!Graph.Build()) return false;
+	const auto Owned = FQuestTagComposer::ResolveStateFactTag(Graph.Tag, EQuestStateLeaf::Blocked);
+	if (!Owned.IsValid()) return false;
+	for (bool External : {false,true})
+	for (bool Remove : {false,true})
+	for (bool Reverse : {false,true})
+	{
+		const FQuestWorld Game;
+		auto* World = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+		auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
+		const auto Tag = External ? Shared : Owned;
+		const auto Add = [&] { if (External) World->AddFact(Tag); else API::SetQuestBlocked(Game.World, Graph.Tag, {}, false); };
+		if (Remove) Add();
+		TStrongObjectPtr<UQuestEditingStartObserver> A(NewObject<UQuestEditingStartObserver>()), B(NewObject<UQuestEditingStartObserver>());
+		int32 Delivered[2] = {};
+		for (int32 Index : {0,1})
+		{
+			auto* Sink = (Index == int32(Reverse)) ? A.Get() : B.Get();
+			Sink->FirstStart = [&,Index]
+			{
+				++Delivered[Index];
+				if (Index == 0) API::ResetQuestState(Game.World);
+			};
+			if (Remove) Signals->SubscribeMessage(Tag, Sink, &UQuestEditingStartObserver::ObserveFactRemoved, FSignalRoutingDefaults::ExactOnly);
+			else Signals->SubscribeMessage(Tag, Sink, &UQuestEditingStartObserver::ObserveFact, FSignalRoutingDefaults::ExactOnly);
+		}
+		if (!Remove) Add();
+		else if (External) World->RemoveFact(Tag);
+		else API::ClearQuestBlocked(Game.World, Graph.Tag);
+		TestEqual(TEXT("First listener resets the session"), Delivered[0], 1);
+		TestEqual(TEXT("Only delivery for the replaced owner stops"), Delivered[1], External ? 1 : 0);
+		TestEqual(TEXT("Reset keeps unrelated data"), World->HasFact(Shared), External && !Remove);
+	}
+	const FQuestWorld Game;
+	auto* World = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+	auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
+	const auto Base = TEXT("SimpleQuest.Automation.") + UniqueName();
+	FGameplayTag A, A2, B, Common;
+	const FScopedFixtureGameplayTags Tags(TEXT("SimpleQuest"), TEXT("SimpleQuest"), {
+		{A, *(Base+TEXT(".First.One"))},{A2, *(Base+TEXT(".First.Two"))},
+		{B, *(Base+TEXT(".Second.One"))},{Common, *(Base+TEXT(".Common"))}});
+	const auto Owner = World->ReserveProjection(Base + TEXT(".First."));
+	const auto Other = World->ReserveProjection(Base + TEXT(".Second."));
+	World->CommitProjection(Owner, {A,A2}, 1);
+	World->CommitProjection(Other, {B}, 1);
+	World->AddFact(Common);
+	TStrongObjectPtr<UQuestEditingStartObserver> Sink(NewObject<UQuestEditingStartObserver>());
+	const auto RootTag = A.RequestDirectParent().RequestDirectParent();
+	auto Handle = Signals->SubscribeMessage(RootTag, Sink.Get(), &UQuestEditingStartObserver::ObserveFact);
+	TArray<FGameplayTag> Seen;
+	World->ReplayFacts(RootTag, FSignalRoutingDefaults::HierarchicalSubscribe, Handle, [&](FGameplayTag Key)
+	{
+		Seen.Add(Key);
+		if (Seen.Num() == 1) World->RestoreProjection(Owner, {{A,2},{A2,2}});
+	});
+	TestTrue(TEXT("Replay skips replaced keys but keeps all independent keys"),
+		Seen.Num() && Seen.Contains(B) && Seen.Contains(Common) && Seen.Num() == ((Seen[0] == A || Seen[0] == A2) ? 3 : 2));
+	TestEqual(TEXT("Other writer preserved"), World->GetFactValue(B), 1);
+	TestEqual(TEXT("Unreserved fact preserved"), World->GetFactValue(Common), 1);
+	Seen.Reset();
+	World->ReplayFacts(RootTag, FSignalRoutingDefaults::HierarchicalSubscribe, Handle, [&](FGameplayTag Key)
+	{
+		Seen.Add(Key);
+		Signals->UnsubscribeFromChannel(RootTag, Sink.Get());
+	});
+	TestEqual(TEXT("Unsubscribed replay stops"), Seen.Num(), 1);
+	World->RestoreFacts({});
+	TestTrue(TEXT("Full shared load respects projections"), !World->HasFact(Common) && World->HasFact(B) && World->HasFact(A));
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestReplyModelTest, "SimpleQuest.Ownership.ReplyTrace", QuestCompilePublicationTests::Flags)
 bool FQuestReplyModelTest::RunTest(const FString&)
 {
@@ -5169,12 +5716,14 @@ bool FQuestCommandOriginTest::RunTest(const FString&)
 	Game.Instance->GetSubsystem<USignalSubsystem>()->SubscribeMessage(A.Tag, Listener.Get(), &UQuestEditingStartObserver::Observe, FSignalRoutingDefaults::ExactOnly);
 	if (!A.Start(Game) || !Caller || !Listener->Starts) return false;
 	const auto OldReply = Listener->LastStarted;
+	auto* Manager = Game.Instance->GetSubsystem<UQuestManagerSubsystem>();
+	const auto RetiredStart = Manager->PrepareRestart(B.Source.Graph);
+	if (!TestTrue(TEXT("A restart was actually issued"), RetiredStart.IsValid())) return false;
 	bool Replied = false;
 	Game.World->GetTimerManager().SetTimerForNextTick([&]
 	{
 		API::DeactivateQuest(Game.World, A.Tag, OldReply);
-		API::DeactivateQuest(Caller, A.Tag);
-		API::StartQuestline(Caller, B.Source.Graph);
+		TestFalse(TEXT("Deferred start belongs to the previous session"), Manager->SubmitReply(RetiredStart));
 		Replied = true;
 	});
 	API::ResetQuestState(Game.World);
@@ -5183,12 +5732,39 @@ bool FQuestCommandOriginTest::RunTest(const FString&)
 	NewObjective->SetCurrentElements(2);
 	Game.World->GetTimerManager().Tick(0.01f);
 	TestTrue(TEXT("The delayed callback ran"), Replied);
-	TestTrue(TEXT("An ordinary actor cannot reissue a fresh command after reset"),
+	TestTrue(TEXT("A delayed reply cannot cancel the replacement at 2/3"),
 		A.Get(Game) == NewObjective && NewObjective->GetCurrentElements() == 2);
-	TestNull(TEXT("Untrusted input cannot start a different graph"), B.Get(Game));
-	API::DeactivateQuest(Caller, A.Tag, Listener->LastStarted);
+	TestNull(TEXT("Retired work cannot start the neighboring graph"), B.Get(Game));
+	const auto Live = Listener->LastStarted;
+	API::DeactivateQuest(Caller, B.Tag, Live);
+	TestTrue(TEXT("Wrong addressee does not consume a reply"), A.Get(Game) == NewObjective);
+	API::DeactivateQuest(Caller, A.Tag, Live);
 	TestNull(TEXT("A listener can return the current request"), A.Get(Game));
-	if (!B.Start(Game)) return false;
+	TestFalse(TEXT("The same reply is spent"), Game.Instance->GetSubsystem<UQuestManagerSubsystem>()->SubmitReply(Live.Cancellation));
+
+	// T01. A new request has the same semantics from a game actor, a new BP or its child.
+	API::StartQuestline(Caller, B.Source.Graph);
+	TestNotNull(TEXT("An ordinary actor can start a new graph"), B.Get(Game));
+	API::SetQuestBlocked(Game.World, B.Tag, {}, false);
+	TestTrue(TEXT("Initially blocked for the public channel"), API::IsQuestBlocked(Game.World, B.Tag));
+	Game.Instance->GetSubsystem<USignalSubsystem>()->PublishMessage(
+		FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Channel.ClearBlockRequest")), FQuestClearBlockRequestEvent(B.Tag));
+	TestFalse(TEXT("A fresh SimpleCore request still works"), API::IsQuestBlocked(Game.World, B.Tag));
+	UClass* Parent = AActor::StaticClass();
+	for (int32 Index = 0; Index != 2; ++Index)
+	{
+		const auto Name = FName(*(TEXT("BP_Input_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+		auto* BP = FKismetEditorUtilities::CreateBlueprint(Parent, CreatePackage(*(TEXT("/Temp/") + Name.ToString())), Name, BPTYPE_Normal);
+		if (!BP || !BP->GeneratedClass) return false;
+		Parent = BP->GeneratedClass.Get();
+		auto* Button = Game.World->SpawnActor<AActor>(Parent);
+		if (!Button) return false;
+		API::SetQuestBlocked(Game.World, B.Tag, {}, false);
+		TestTrue(TEXT("World sets block"), API::IsQuestBlocked(Button, B.Tag));
+		API::ClearQuestBlocked(Button, B.Tag);
+		TestFalse(TEXT("New Blueprint clears the same block without configuration"), API::IsQuestBlocked(Game.World, B.Tag));
+		API::ClearQuestBlocked(Game.World, B.Tag);
+	}
 	API::DeactivateQuest(Game.World, B.Tag);
 	TestNull(TEXT("Fresh game input still works"), B.Get(Game));
 	return !HasAnyErrors();

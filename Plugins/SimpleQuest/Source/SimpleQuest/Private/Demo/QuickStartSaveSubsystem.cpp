@@ -11,6 +11,46 @@
 #include "BlueprintFunctionLibs/SimpleQuestBlueprintLibrary.h"
 #include "Subsystems/QuestStateSubsystem.h"
 
+namespace
+{
+	// v1 wrote literal names. v2 and v3 append one suffix, even if the name already ends
+	// in .v2. Never remove a suffix from an unversioned user's logical name.
+	struct FQuickStartSlot
+	{
+		FString Destination;
+		UQuickStartSaveGame* Read = nullptr;
+		bool bCanWrite = false;
+	};
+
+	FQuickStartSlot ResolveSlot(const FString& Name)
+	{
+		FQuickStartSlot Slot;
+		if (Name.IsEmpty()) return Slot;
+		Slot.Destination = Name + TEXT(".v2");
+		for (const FString& Path : {Slot.Destination, Name})
+		{
+			const bool AtDestination = Path == Slot.Destination;
+			if (!UGameplayStatics::DoesSaveGameExist(Path, 0))
+			{
+				if (AtDestination) Slot.bCanWrite = true;
+				continue;
+			}
+			TArray<uint8> Bytes;
+			if (!UGameplayStatics::LoadDataFromSlot(Bytes, Path, 0) || Bytes.Num() < 8) return Slot;
+			auto* File = Cast<UQuickStartSaveGame>(UGameplayStatics::LoadGameFromMemory(Bytes));
+			if (!File || !File->WasReadCompletely() || !FSimpleQuestSaveSnapshot::SupportsVersion(File->Snapshot.Version)) return Slot;
+			FString Owner = Path;
+			if (File->Snapshot.Version >= 2 && !Owner.RemoveFromEnd(TEXT(".v2"), ESearchCase::CaseSensitive)) return Slot;
+			if (Owner.IsEmpty() || (!File->LogicalSlot.IsEmpty() && !File->LogicalSlot.Equals(Owner, ESearchCase::CaseSensitive))) return Slot;
+			if (!Name.Equals(Owner, ESearchCase::CaseSensitive)) continue;
+			Slot.Read = File;
+			if (AtDestination) Slot.bCanWrite = File->Snapshot.Version == FSimpleQuestSaveSnapshot::CurrentVersion;
+			break;
+		}
+		return Slot;
+	}
+}
+
 void UQuickStartSaveSubsystem::ForEachLiveTarget(TFunctionRef<void(UObject&)> Visit)
 {
 	for (int32 Index = SaveTargets.Num() - 1; Index >= 0; --Index)
@@ -78,17 +118,14 @@ void UQuickStartSaveSubsystem::SaveForSession(const FString& SlotName, uint64 Ge
 		IQuickStartSaveTarget::Execute_CaptureSaveData(&Target, Save);
 	});
 
-	const FString TargetSlot = SlotName + TEXT(".v2");
-	if (UGameplayStatics::DoesSaveGameExist(TargetSlot, 0))
+	Save->LogicalSlot = SlotName;
+	const auto Slot = ResolveSlot(SlotName);
+	if (!Slot.bCanWrite)
 	{
-		const auto* Current = Cast<UQuickStartSaveGame>(UGameplayStatics::LoadGameFromSlot(TargetSlot, 0));
-		if (!Current || Current->Snapshot.Version != FSimpleQuestSaveSnapshot::CurrentVersion)
-		{
-			UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Refusing to overwrite incompatible slot '%s'."), *TargetSlot);
-			return;
-		}
+		UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Refusing to overwrite incompatible or occupied slot '%s'. Choose another name."), *Slot.Destination);
+		return;
 	}
-	if (State->GetSessionGeneration() == Generation && UGameplayStatics::SaveGameToSlot(Save, TargetSlot, 0))
+	if (State->GetSessionGeneration() == Generation && UGameplayStatics::SaveGameToSlot(Save, Slot.Destination, 0))
 	{
 		UE_LOG(LogSimpleQuestActivation, Log, TEXT("RequestSave: wrote slot '%s' from level '%s'."), *SlotName, *Save->LevelName.ToString());
 	}
@@ -96,9 +133,7 @@ void UQuickStartSaveSubsystem::SaveForSession(const FString& SlotName, uint64 Ge
 
 void UQuickStartSaveSubsystem::RequestLoad(const FString& SlotName)
 {
-	const FString NewSlot = SlotName + TEXT(".v2");
-	const auto& ReadSlot = UGameplayStatics::DoesSaveGameExist(NewSlot, 0) ? NewSlot : SlotName;
-	UQuickStartSaveGame* Save = Cast<UQuickStartSaveGame>(UGameplayStatics::LoadGameFromSlot(ReadSlot, 0));
+	UQuickStartSaveGame* Save = ResolveSlot(SlotName).Read;
 	if (!Save)
 	{
 		UE_LOG(LogSimpleQuestActivation, Warning, TEXT("RequestLoad: no save in slot '%s'."), *SlotName);
@@ -129,7 +164,7 @@ void UQuickStartSaveSubsystem::RequestLoad(const FString& SlotName)
 
 bool UQuickStartSaveSubsystem::HasSave(const FString& SlotName) const
 {
-	return UGameplayStatics::DoesSaveGameExist(SlotName + TEXT(".v2"), 0) || UGameplayStatics::DoesSaveGameExist(SlotName, 0);
+	return ResolveSlot(SlotName).Read != nullptr;
 }
 
 bool UQuickStartSaveSubsystem::RegisterSaveTarget(const TScriptInterface<IQuickStartSaveTarget>& Target)

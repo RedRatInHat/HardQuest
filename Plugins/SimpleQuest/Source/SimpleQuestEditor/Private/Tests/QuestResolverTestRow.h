@@ -35,6 +35,17 @@ struct FQuestResolverTestRow : public FTableRowBase
 
 	UPROPERTY()
 	FGameplayTag outcome;
+
+	// Set only during the row-publication test and only for its own table.
+	static inline const UDataTable* WatchImport = nullptr;
+	virtual void OnPostDataImport(const UDataTable* Table, const FName RowName, TArray<FString>& Problems) override
+	{
+		if (WatchImport && WatchImport == Table)
+		{
+			amount = -1;
+			Problems.Add(TEXT("Applying reviewed rows must not invoke a source-file import."));
+		}
+	}
 };
 
 USTRUCT()

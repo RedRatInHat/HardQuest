@@ -4537,6 +4537,82 @@ struct FRowWrite
 };
 }
 
+// T04. Exercise the editor's first public notification, including re-entrant edits.
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestRowPublication, "SimpleQuest.Resolver.RowPublish", TestFlags)
+void FQuestRowPublication::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
+{
+	Names = Commands = {TEXT("Mixed"), TEXT("Edit"), TEXT("Delete"), TEXT("Conflict"), TEXT("Field"), TEXT("UpdateOnly")};
+}
+bool FQuestRowPublication::RunTest(const FString& Mode)
+{
+	QuestTestFixtures::FRowWrite Rows;
+	const FName B(TEXT("kill_boss"));
+	FQuestResolverTestRow Preserve;
+	Preserve.amount = 31;
+	Rows.Table->AddRow(TEXT("extra"), Preserve);
+	FDataTableRowHandle Ref;
+	Ref.DataTable = Rows.Table.Get();
+	Ref.RowName = B;
+	const bool UpdateOnly = Mode == TEXT("UpdateOnly");
+	if (!UpdateOnly)
+	{
+		AddRow(Rows.Content(), TEXT("added"), {{TEXT("type"), TEXT("step")}, {TEXT("label"), TEXT("new")}});
+		AddRow(Rows.Content(), TEXT("last"), {{TEXT("type"), TEXT("step")}, {TEXT("label"), TEXT("last")}});
+	}
+	Rows.Prepare();
+	const auto Original = Rows.Table->GetRowNames();
+	TestEqual(TEXT("No preview write"), Original.Num(), 2);
+	TestEqual(TEXT("No preview change"), Rows.Find()->label, FString(TEXT("Slay the boss")));
+	const bool Conflict = Mode == TEXT("Conflict") || Mode == TEXT("Field");
+	if (Mode == TEXT("Conflict")) Rows.Table->FindRow<FQuestResolverTestRow>(B,TEXT("edit"))->label = TEXT("manual");
+	if (Mode == TEXT("Field"))
+	{
+		if (!Rows.Plan.Entries[0].Changes.Num()) return false;
+		Rows.Plan.Entries[0].Changes[0].Property = TEXT("missingField");
+	}
+	int32 Notices = 0;
+	const auto Handle = Rows.Table->OnDataTableChanged().AddLambda([&]
+	{
+		if (++Notices != 1) return;
+		auto* Changed = Rows.Table->FindRow<FQuestResolverTestRow>(B,TEXT("handler"),false);
+		TestTrue(TEXT("First notification sees full plan"), (UpdateOnly || (Rows.Find(TEXT("added")) && Rows.Find(TEXT("last")))) &&
+			Changed && Changed->label == TEXT("Kill the boss"));
+		if ((Mode == TEXT("Edit") || UpdateOnly) && Changed) Changed->amount = 8;
+		if (Mode == TEXT("Delete")) Rows.Table->RemoveRow(B);
+	});
+	{
+		TGuardValue<const UDataTable*> Watch(FQuestResolverTestRow::WatchImport, Rows.Table.Get());
+		FScopedTransaction Tx(INVTEXT("Apply reviewed row changes"));
+		Rows.Apply();
+	}
+	Rows.Table->OnDataTableChanged().Remove(Handle);
+	TestEqual(TEXT("Expected refusal"), Rows.Result.bRefused, Conflict);
+	if (Conflict)
+	{
+		TestEqual(TEXT("No notice"), Notices, 0);
+		TestEqual(TEXT("Plan unchanged"), Rows.Table->GetRowNames(), Original);
+		TestEqual(TEXT("Original/manual label survives"), Rows.Find()->label, FString(Mode == TEXT("Conflict") ? TEXT("manual") : TEXT("Slay the boss")));
+		return !HasAnyErrors();
+	}
+	TestTrue(TEXT("Delivered change"), Notices > 0);
+	if (Mode == TEXT("Delete")) return TestNull(TEXT("No resurrection"), Rows.Find()) && !HasAnyErrors();
+	if (!Rows.Find() || (!UpdateOnly && !Rows.Find(TEXT("added"))) || !Rows.Find(TEXT("extra"))) return false;
+	TestTrue(TEXT("Row handle resolves after structure change"), Ref.GetRow<FQuestResolverTestRow>(TEXT("check")) == Rows.Find());
+	TestEqual(TEXT("Neighbor preserved"), Rows.Find(TEXT("extra"))->amount, 31);
+	if (!UpdateOnly) TestEqual(TEXT("Default"), Rows.Find(TEXT("added"))->amount, 0);
+	TestEqual(TEXT("Handler edit wins"), Rows.Find()->amount, (Mode == TEXT("Edit") || UpdateOnly) ? 8 : 7);
+	const auto Now = Rows.Table->GetRowNames();
+	TestTrue(TEXT("Existing order"), Now.Num() == (UpdateOnly ? 2 : 4) && Now[0] == Original[0] && Now[1] == Original[1]);
+	if (!GEditor || !TestTrue(TEXT("One undo"), GEditor->UndoTransaction())) return false;
+	TestEqual(TEXT("Keys restored"), Rows.Table->GetRowNames(), Original);
+	if (!Rows.Find()) return false;
+	TestEqual(TEXT("Content restored"), Rows.Find()->label, FString(TEXT("Slay the boss")));
+	if (!TestTrue(TEXT("One redo"), GEditor->RedoTransaction())) return false;
+	TestEqual(TEXT("Order restored"), Rows.Table->GetRowNames(), Now);
+	TestTrue(TEXT("Mixed update restored"), Rows.Find() && Rows.Find()->label == TEXT("Kill the boss"));
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRowReviewTest, "SimpleQuest.Resolver.RowApplyReviewedValues", TestFlags)
 bool FQuestRowReviewTest::RunTest(const FString&)
 {

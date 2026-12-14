@@ -79,7 +79,7 @@ void UQuestStateSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	{
 		for (auto* Type : {FQuestEventBase::StaticStruct(), FQuestlineStartRequestEvent::StaticStruct(),
 			FQuestActivationGroupTriggeredEvent::StaticStruct(), FQuestTriggerFiredEvent::StaticStruct(),
-			FQuestRewardGrantedEvent::StaticStruct(), FWorldStateFactAddedEvent::StaticStruct(), FWorldStateFactRemovedEvent::StaticStruct()})
+			FQuestRewardGrantedEvent::StaticStruct()})
 			Signals->BindLifetime(Type, Delivery.ToSharedRef());
 	}
 	if (auto* State = GetGameInstance()->GetSubsystem<UWorldStateSubsystem>())
@@ -997,7 +997,7 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 	return ReplaceRegistry(Snapshot);
 }
 
-bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot)
+bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot, EFactScope Scope)
 {
 	if (!FSimpleQuestSaveSnapshot::SupportsVersion(Snapshot.Version) || bApplyingSnapshot || bCapturingSnapshot) return false;
 	const TGuardValue<bool> Applying(bApplyingSnapshot, true);
@@ -1046,7 +1046,8 @@ bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snaps
 				int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
 				RestoredCount = FMath::Max(RestoredCount, Count);
 			}
-			WorldState->RestoreProjection(ProjectionKey, Facts);   // Layer 1 - fires OnAnyFactChanged
+			if (Scope == EFactScope::QuestsAndShared) WorldState->RestoreSnapshot(ProjectionKey, Facts);
+			else WorldState->RestoreProjection(ProjectionKey, Facts);
 		}
 	}
 

@@ -74,6 +74,10 @@ public:
 	UPROPERTY()
 	FGuid RewardGuid;
 
+	/** Requires one matching effect handler. Unchecked rewards are notifications only. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Reward")
+	bool bRequiresApplication = false;
+
 	virtual void PostLoad() override;
 	virtual void PreSave(FObjectPreSaveContext SaveContext) override;
 
@@ -114,8 +118,8 @@ protected:
 	
 	/**
 	 * Emit one grant - "send the struct out." Queues it for the reward node to finalize (fill lineage, default Recipient)
-	 * and publish on the InRewardType channel. Call from within TryGrantReward. void - a grant's result never gates graph
-	 * flow, and pub/sub means the publisher can't know its recipients.
+	 * and publish on the InRewardType channel. Call from within TryGrantReward. The node attempts each queued
+	 * grant after collection. Only mandatory grants require a synchronous handler before forwarding.
 	 *
 	 * @param InRewardType  the kind granted (the publish channel; e.g. SimpleQuest.Reward.Currency.Gold)
 	 * @param InPayload     the recipient-facing payload struct (rides FQuestRewardContext::CustomData)

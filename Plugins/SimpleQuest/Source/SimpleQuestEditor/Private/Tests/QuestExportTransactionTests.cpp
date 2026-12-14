@@ -64,49 +64,72 @@ bool FQuestExportTransactionContract::RunTest(const FString& Format)
     TMap<FString,FString> Changed = Original;
     Changed.Add(TEXT("added.") + Format.ToLower(), TEXT("added"));
     for (auto& Pair : Changed) Pair.Value += TEXT(" modified");
-    for (int32 Stop : {0, 1, Changed.Num()})
+    // T06. The author's file shares the extension and directory, but is not part of the publication.
+    const FString Extra = TEXT("Extra.") + Format.ToLower();
+    if (!Write(Dir / Extra, TEXT("author"))) return false;
+    Original.Add(Extra, TEXT("author"));
+    const auto Full = Changed;
+    for (bool Prune : {false, true})
     {
+        if (Prune && Previous.Files.Num() < 2) continue;
+        Changed = Full;
+        if (Prune) Changed.Remove(Previous.Files.Last());
+        for (int32 Stop : {0, 1, Changed.Num()})
         {
-            FQuestExportTransaction Transaction(Dir), Contender(Dir);
-            if (!TestTrue(TEXT("Writable destination"), Transaction.Open(Error))) return false;
-            TestFalse(TEXT("Concurrent publication refused"), Contender.Open(Error));
-            Transaction.Interrupt = [Stop](int32 Index){ return Index == Stop; };
-            int32 Removed = 0;
-            FQuestExportMarker Marker = Previous;
-            TestFalse(TEXT("Interrupted operation cannot succeed"), Transaction.Publish(Changed, Previous, Marker, Removed, Error));
-        }
-        // HQ-TX. Never erase a later edit, even if recovery would otherwise be possible.
-        const FString JournalPath = Dir + TEXT(".quest-pending");
-        const FString MarkerPath = Dir / GQuestExportMarkerName;
-        const FString EditedPath = Stop == 1 ? MarkerPath : Dir / Previous.Files[0];
-        TArray<uint8> BeforeEdit;
-        if (!FFileHelper::LoadFileToArray(BeforeEdit, *EditedPath) ||
-            !Write(EditedPath, Stop == 1 ? TEXT("Owned=false") : TEXT("edited after interruption"))) return false;
-        auto Contents = [&]
-        {
-            TMap<FString, TArray<uint8>> Bytes;
-            for (const auto& Name : QuestExportFilesIn(Dir))
-                FFileHelper::LoadFileToArray(Bytes.Add(Name), *(Dir / Name));
-            return Bytes;
-        };
-        const auto AtConflict = Contents();
-        TMap<FString,FString> Untrusted;
-        TestFalse(TEXT("A read refuses conflicting recovery"), QuestDataFormatIO::ReadFilesFromFolder(
-            Dir, Format.ToLower(), Untrusted, Error));
-        {
+            {
+                FQuestExportTransaction Transaction(Dir), Contender(Dir);
+                if (!TestTrue(TEXT("Writable destination"), Transaction.Open(Error))) return false;
+                TestFalse(TEXT("Concurrent publication refused"), Contender.Open(Error));
+                Transaction.Interrupt = [Stop](int32 Index){ return Index == Stop; };
+                int32 Removed = 0;
+                FQuestExportMarker Marker = Previous;
+                TestFalse(TEXT("Interrupted operation cannot succeed"), Transaction.Publish(Changed, Previous, Marker, Removed, Error));
+            }
+            const FString Edit = FString::Printf(TEXT("independent %d"), Stop);
+            if (!Write(Dir / Extra, Edit)) return false;
+            Original[Extra] = Edit;
+            for (int32 Read = 0; Read != 2; ++Read)
+            {
+                TMap<FString,FString> Visible;
+                TestTrue(TEXT("Prior owned image plus current independent file"), QuestDataFormatIO::ReadFilesFromFolder(
+                    Dir, Format.ToLower(), Visible, Error) && Original.OrderIndependentCompareEqual(Visible));
+            }
+            // HQ-TX. Never erase a later edit, even if recovery would otherwise be possible.
+            const FString JournalPath = Dir + TEXT(".quest-pending");
+            const FString MarkerPath = Dir / GQuestExportMarkerName;
+            const FString EditedPath = Stop == 1 ? MarkerPath : Dir / Previous.Files[0];
+            TArray<uint8> BeforeEdit;
+            if (!FFileHelper::LoadFileToArray(BeforeEdit, *EditedPath) ||
+                !Write(EditedPath, Stop == 1 ? TEXT("Owned=false") : TEXT("edited after interruption"))) return false;
+            auto Contents = [&]
+            {
+                TMap<FString, TArray<uint8>> Bytes;
+                for (const auto& Name : QuestExportFilesIn(Dir))
+                    FFileHelper::LoadFileToArray(Bytes.Add(Name), *(Dir / Name));
+                return Bytes;
+            };
+            const auto AtConflict = Contents();
+            TMap<FString,FString> Untrusted;
+            TestFalse(TEXT("A read refuses conflicting recovery"), QuestDataFormatIO::ReadFilesFromFolder(
+                Dir, Format.ToLower(), Untrusted, Error));
+            {
+                FQuestExportTransaction Writer(Dir);
+                TestFalse(TEXT("A writer refuses conflicting recovery"), Writer.Open(Error));
+            }
+            if (!TestTrue(TEXT("No partial rollback before conflict detection"),
+                !Error.IsEmpty() && Files.FileExists(*JournalPath) && AtConflict.OrderIndependentCompareEqual(Contents()))) return false;
+            if (!FFileHelper::SaveArrayToFile(BeforeEdit, *EditedPath)) return false;
+            TMap<FString,FString> Restored;
+            TestTrue(TEXT("Reopen recovers complete previous set"), QuestDataFormatIO::ReadFilesFromFolder(
+                Dir, Format.ToLower(), Restored, Error) && Original.OrderIndependentCompareEqual(Restored));
+            TestTrue(TEXT("A read never consumes the journal"), Files.FileExists(*JournalPath));
             FQuestExportTransaction Writer(Dir);
-            TestFalse(TEXT("A writer refuses conflicting recovery"), Writer.Open(Error));
+            TestTrue(TEXT("Only the next writer performs recovery"), Writer.Open(Error) && !Files.FileExists(*JournalPath));
+            FString Live;
+            TestTrue(TEXT("Recovery preserves the independent edit"), FFileHelper::LoadFileToString(Live, *(Dir / Extra)) && Live == Edit);
         }
-        if (!TestTrue(TEXT("No partial rollback before conflict detection"),
-            !Error.IsEmpty() && Files.FileExists(*JournalPath) && AtConflict.OrderIndependentCompareEqual(Contents()))) return false;
-        if (!FFileHelper::SaveArrayToFile(BeforeEdit, *EditedPath)) return false;
-        TMap<FString,FString> Restored;
-        TestTrue(TEXT("Reopen recovers complete previous set"), QuestDataFormatIO::ReadFilesFromFolder(
-            Dir, Format.ToLower(), Restored, Error) && Original.OrderIndependentCompareEqual(Restored));
-        TestTrue(TEXT("A read never consumes the journal"), Files.FileExists(*JournalPath));
-        FQuestExportTransaction Writer(Dir);
-        TestTrue(TEXT("Only the next writer performs recovery"), Writer.Open(Error) && !Files.FileExists(*JournalPath));
     }
+    Changed = Full;
     // Even if a recovery copy is lost, recovery must not infer that the original never existed.
     {
         FQuestExportTransaction Interrupted(Dir);

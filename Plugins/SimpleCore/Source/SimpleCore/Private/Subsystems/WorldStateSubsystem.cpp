@@ -16,8 +16,7 @@ void UWorldStateSubsystem::AddFact(const FGameplayTag Tag, const EFactBroadcastM
 	{
 		if (USignalSubsystem* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
 		{
-			for (auto& Active : PublishedDuringReplay) Active.Add(Tag);
-			Signals->PublishMessage(Tag, FWorldStateFactAddedEvent(Tag));
+			PublishFact(*Signals, Tag, true);
 		}
 	}
 	UE_LOG(LogSimpleCore, Verbose, TEXT("WorldState::AddFact: '%s' count=%d broadcast=%s"),
@@ -51,7 +50,7 @@ void UWorldStateSubsystem::RemoveFactContributions(FGameplayTag Tag, int32 Amoun
 	{
 		if (USignalSubsystem* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
 		{
-			Signals->PublishMessage(Tag, FWorldStateFactRemovedEvent(Tag));
+			PublishFact(*Signals, Tag, false);
 		}
 	}
 	UE_LOG(LogSimpleCore, Verbose, TEXT("WorldState::RemoveFact: '%s' remaining=%d broadcast=%s"),
@@ -75,7 +74,7 @@ void UWorldStateSubsystem::ClearFact(const FGameplayTag Tag, const bool bSuppres
 	{
 		if (USignalSubsystem* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
 		{
-			Signals->PublishMessage(Tag, FWorldStateFactRemovedEvent(Tag));
+			PublishFact(*Signals, Tag, false);
 		}
 	}
 
@@ -103,10 +102,12 @@ void UWorldStateSubsystem::ReplayFacts(FGameplayTag Channel, ESignalRoutingMode 
 	GetFactsMatching(Channel, Routing, Snapshot);
 	if (Snapshot.IsEmpty()) return;
 	PublishedDuringReplay.AddDefaulted();
-	const uint64 Generation = LoadGeneration;
+	const auto Generations = ProjectionGenerations;
 	for (FGameplayTag Tag : Snapshot)
 	{
-		if (Generation != LoadGeneration || !Signals->IsSubscribed(Channel, Handle)) break;
+		if (!Signals->IsSubscribed(Channel, Handle)) break;
+		const auto Writer = WriterFor(Tag);
+		if (Generations.FindRef(Writer) != ProjectionGenerations.FindRef(Writer)) continue;
 		if (HasFact(Tag) && !PublishedDuringReplay.Last().Contains(Tag)) Deliver(Tag);
 	}
 	PublishedDuringReplay.Pop(EAllowShrinking::No);
@@ -165,25 +166,43 @@ FGuid UWorldStateSubsystem::ReserveProjection(const FString& Prefix)
 
 void UWorldStateSubsystem::RestoreProjection(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot)
 {
+	ReplaceFacts(Writer, Snapshot, false);
+}
+
+void UWorldStateSubsystem::RestoreSnapshot(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot)
+{
+	ReplaceFacts(Writer, Snapshot, true);
+}
+
+void UWorldStateSubsystem::ReplaceFacts(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot, bool bIncludeShared)
+{
 	if (Writer.IsValid() && !Projections.FindKey(Writer)) return;
-	auto Candidate = WorldFacts;
-	auto CanReplace = [&](FGameplayTag Tag)
+	auto Owns = [&](FGameplayTag Tag)
 	{
 		const auto Owner = WriterFor(Tag);
-		return !Owner.IsValid() || Owner == Writer;
+		return Owner == Writer || (bIncludeShared && !Owner.IsValid());
 	};
+	auto Candidate = WorldFacts;
 	for (auto It = Candidate.CreateIterator(); It; ++It)
-		if (CanReplace(It.Key())) It.RemoveCurrent();
+		if (Owns(It.Key())) It.RemoveCurrent();
 	for (const auto& Pair : Snapshot)
-		if (CanReplace(Pair.Key)) Candidate.Add(Pair.Key, Pair.Value);
-	++LoadGeneration;
-	if (Writer.IsValid())
-	{
-		++ProjectionGenerations.FindOrAdd(Writer);
-		PendingProjections.Remove(Writer);
-	}
+		if (Owns(Pair.Key)) Candidate.Add(Pair.Key, Pair.Value);
+	++ProjectionGenerations.FindOrAdd(Writer);
+	if (Writer.IsValid() && bIncludeShared) ++ProjectionGenerations.FindOrAdd(FGuid{});
+	PendingProjections.Remove(Writer);
 	WorldFacts = MoveTemp(Candidate);
 	OnAnyFactChanged.Broadcast();
+}
+
+void UWorldStateSubsystem::PublishFact(USignalSubsystem& Signals, FGameplayTag Tag, bool Added)
+{
+	const auto Writer = WriterFor(Tag);
+	const auto Generation = ProjectionGenerations.FindRef(Writer);
+	if (Added) for (auto& Replay : PublishedDuringReplay) Replay.Add(Tag);
+	const auto Payload = Added ? FInstancedStruct::Make<FWorldStateFactAddedEvent>(Tag)
+		: FInstancedStruct::Make<FWorldStateFactRemovedEvent>(Tag);
+	Signals.DispatchOnChannels({Tag}, Payload, false,
+		[this, Writer, Generation] { return ProjectionGenerations.FindRef(Writer) == Generation; });
 }
 
 void UWorldStateSubsystem::CommitProjection(FGuid Writer, const TArray<FGameplayTag>& Tags, int32 Delta)
@@ -249,10 +268,10 @@ void UWorldStateSubsystem::PublishProjection(FGuid Writer, const FPendingProject
 			if (HasFact(Tag) == Pending.Before.FindChecked(Tag)) continue;
 			if (HasFact(Tag))
 			{
-				for (auto& Active : PublishedDuringReplay) Active.Add(Tag);
-				Signals->PublishMessage(Tag, FWorldStateFactAddedEvent(Tag));
+
+				PublishFact(*Signals, Tag, true);
 			}
-			else Signals->PublishMessage(Tag, FWorldStateFactRemovedEvent(Tag));
+			else PublishFact(*Signals, Tag, false);
 		}
 	}
 	if (Generation == ProjectionGenerations.FindRef(Writer)) OnAnyFactChanged.Broadcast();

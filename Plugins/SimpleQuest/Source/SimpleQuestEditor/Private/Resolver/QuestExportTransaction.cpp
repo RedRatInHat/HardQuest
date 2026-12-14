@@ -88,13 +88,27 @@ bool FQuestExportTransaction::Acquire(FString& Error)
     return true;
 }
 
-bool FQuestExportTransaction::OpenForRead(FString& Source, FString& Error)
+bool FQuestExportTransaction::OpenForRead(FReadView& View, FString& Error)
 {
     FString Work;
     TArray<FString> Names;
     bWritable = false;
     if (!Acquire(Error) || !Inspect(Work, Names, Error)) return false;
-    Source = Work.IsEmpty() ? Dir : Work / TEXT("before");
+    View = {};
+    View.MarkerFolder = Work.IsEmpty() ? Dir : Work / TEXT("before");
+    // Only the journal's write set is virtualized. New files are hidden until commit,
+    // removed files read from the backup, unrelated files come from the live folder.
+    TSet<FString> Reserved;
+    for (const auto& Name : Names)
+    {
+        Reserved.Add(Name.ToLower());
+        const auto Prior = View.MarkerFolder / Name;
+        if (IFileManager::Get().FileExists(*Prior)) View.Paths.Add(Name, Prior);
+    }
+    TArray<FString> Live;
+    IFileManager::Get().FindFiles(Live, *(Dir / TEXT("*")), true, false);
+    for (const auto& Name : Live)
+        if (!Reserved.Contains(Name.ToLower())) View.Paths.Add(Name, Dir / Name);
     return true;
 }
 

@@ -76,6 +76,7 @@ SimpleQuest.Compile.SaveDoesNotPublishUnsavedNeighbor.ThenSaveChild
 SimpleQuest.Compile.SavedPlacementReservesIdentity
 SimpleQuest.Compile.Topology.Extension
 SimpleQuest.Compile.Topology.SingleCondition
+SimpleQuest.Compile.VerificationOwners
 SimpleQuest.Compile.WildcardPrerequisiteIgnoresOrphan
 SimpleQuest.GraphEditor.ApplyChecksReconstructedEdges.HiddenJson
 SimpleQuest.GraphEditor.ApplyChecksReconstructedEdges.HiddenTsv
@@ -166,6 +167,7 @@ SimpleQuest.Ownership.CrossBoundary.SignalRequest
 SimpleQuest.Ownership.DefinitionChange
 SimpleQuest.Ownership.DirectCommandsInCleanup
 SimpleQuest.Ownership.EffectIsolation
+SimpleQuest.Ownership.FactDelivery
 SimpleQuest.Ownership.GameAdapter
 SimpleQuest.Ownership.HoldAuthority
 SimpleQuest.Ownership.IndependentProjection
@@ -176,10 +178,12 @@ SimpleQuest.Ownership.ReplyLifetime
 SimpleQuest.Ownership.ReplyTrace
 SimpleQuest.Ownership.RequiredProgress
 SimpleQuest.Ownership.Revocation
+SimpleQuest.Ownership.RewardDelivery
 SimpleQuest.Ownership.RoundTrip
 SimpleQuest.Ownership.RuleCycle
 SimpleQuest.Ownership.SignalDelivery
 SimpleQuest.Ownership.StartReservation
+SimpleQuest.Ownership.TargetLifetime
 SimpleQuest.Ownership.TargetPartition
 SimpleQuest.Ownership.TriggerProjection
 SimpleQuest.PrerequisiteExpression.AddEntryLeaf
@@ -332,6 +336,12 @@ SimpleQuest.Resolver.RowApplyUndoRestoresTheTable
 SimpleQuest.Resolver.RowApplyWritesOnlyWhatThePlanNames
 SimpleQuest.Resolver.RowPlanClaimsOnlyWhatItKeys
 SimpleQuest.Resolver.RowPlanRefusesUnwritableAndAmbiguous
+SimpleQuest.Resolver.RowPublish.Conflict
+SimpleQuest.Resolver.RowPublish.Delete
+SimpleQuest.Resolver.RowPublish.Edit
+SimpleQuest.Resolver.RowPublish.Field
+SimpleQuest.Resolver.RowPublish.Mixed
+SimpleQuest.Resolver.RowPublish.UpdateOnly
 SimpleQuest.Resolver.StructChildPlansAndApplies
 SimpleQuest.Resolver.UnsetPayloadImportsSilently
 SimpleQuest.Resolver.Validate.RefusesDuplicateChildKey
@@ -442,6 +452,8 @@ SimpleQuest.Save.Entry.ImportedRoots.ImportedRootsLegacyForward
 SimpleQuest.Save.Entry.ImportedRoots.ImportedRootsLegacyMixed
 SimpleQuest.Save.Entry.ImportedRoots.ImportedRootsLegacyReverse
 SimpleQuest.Save.Entry.ImportedRoots.ImportedRootsOwnTheirSaveState
+SimpleQuest.Save.QuickStartSlotOwners
+SimpleQuest.Save.RegistryReentryDiagnostic
 SimpleQuest.Save.Restore.ReplacedFromActivation
 SimpleQuest.Save.Restore.RequiredData
 SimpleQuest.Save.Schema.ActivePlacement

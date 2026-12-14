@@ -55,10 +55,15 @@ TArray<FQuestRewardPreview> UQuestRewardNode::ResolveAdvertisedFromManifest(
 
 void UQuestRewardNode::GrantRewardSet(const TArray<TObjectPtr<UQuestRewardBase>>& Rewards, const FQuestRewardActivationContext& Incoming, USignalSubsystem* Signals)
 {
+	TryGrantRewardSet(Rewards, Incoming, Signals);
+}
+
+bool UQuestRewardNode::TryGrantRewardSet(const TArray<TObjectPtr<UQuestRewardBase>>& Rewards, const FQuestRewardActivationContext& Incoming, USignalSubsystem* Signals)
+{
 	if (!Signals)
 	{
 		UE_LOG(LogSimpleQuestActivation, Warning, TEXT("GrantRewardSet: no SignalSubsystem - %d reward(s) not published."), Rewards.Num());
-		return;
+		return false;
 	}
 	const UGameInstance* Instance = Signals->GetGameInstance();
 	auto* Manager = Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
@@ -70,17 +75,17 @@ void UQuestRewardNode::GrantRewardSet(const TArray<TObjectPtr<UQuestRewardBase>>
 	const auto Attempts = Rewards;
 	for (UQuestRewardBase* Reward : Attempts)
 	{
-		if (!IsCurrent()) return;
+		if (!IsCurrent()) return false;
 		if (!IsValid(Reward)) continue;
 
 		for (FQuestRewardContext& Grant : Reward->CollectGrants(Incoming))
 		{
-			if (!IsCurrent()) return;
+			if (!IsCurrent()) return false;
 			// Modifiers run BEFORE the validity check and before lineage is stamped. Before the check so one test
 			// covers both what the reward produced and what a modifier turned it into; before the stamp so provenance
 			// is written last and a modifier cannot corrupt it.
 			if (!Reward->ApplyModifiers(Grant, Incoming, State)) continue;
-			if (!IsCurrent()) return;
+			if (!IsCurrent()) return false;
 
 			if (!Grant.RewardType.IsValid())
 			{
@@ -99,11 +104,17 @@ void UQuestRewardNode::GrantRewardSet(const TArray<TObjectPtr<UQuestRewardBase>>
 			UE_LOG(LogSimpleQuestActivation, Log, TEXT("GrantRewardSet: granting '%s' (recipient: %s)"),
 				*Grant.RewardType.ToString(), Grant.Recipient.IsValid() ? TEXT("targeted") : TEXT("broadcast / instigator"));
 
-			if (Manager && !Manager->DeliverReward(UQuestManagerSubsystem::FRewardAuthority{}, Grant)) continue;
-			if (!IsCurrent()) return;
+			if (Manager)
+			{
+				const auto Delivery = Manager->DeliverReward(UQuestManagerSubsystem::FRewardAuthority{}, Grant, Reward->bRequiresApplication);
+				if (Delivery != EQuestGrantResult::Notified && Delivery != EQuestGrantResult::Applied) return false;
+			}
+			else if (Reward->bRequiresApplication) return false;
+			if (!IsCurrent()) return false;
 			Signals->PublishMessage(Grant.RewardType, FQuestRewardGrantedEvent(Grant));
 		}
 	}
+	return IsCurrent();
 }
 
 void UQuestRewardNode::ActivateInternal(FGameplayTag InContextualTag)
@@ -118,7 +129,5 @@ void UQuestRewardNode::ActivateInternal(FGameplayTag InContextualTag)
 
 	UGameInstance* GI = CachedGameInstance.Get();
 	USignalSubsystem* Signals = GI ? GI->GetSubsystem<USignalSubsystem>() : nullptr;
-	GrantRewardSet(Rewards, Incoming, Signals);
-
-	ForwardActivation();
+	if (TryGrantRewardSet(Rewards, Incoming, Signals)) ForwardActivation();
 }

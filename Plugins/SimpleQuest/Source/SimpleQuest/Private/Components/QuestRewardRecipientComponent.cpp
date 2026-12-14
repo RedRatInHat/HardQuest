@@ -35,7 +35,8 @@ bool UQuestRewardRecipientComponent::ListensTo(FGameplayTag Type) const
 
 bool UQuestRewardRecipientComponent::ApplyQuestReward_Implementation(const FQuestRewardContext& Grant)
 {
-	return true;
+	// An opted-in component still has to confirm that it actually applied the grant.
+	return false;
 }
 
 bool UQuestRewardRecipientComponent::DoesRewardTargetMe_Implementation(const FQuestRewardContext& Grant) const

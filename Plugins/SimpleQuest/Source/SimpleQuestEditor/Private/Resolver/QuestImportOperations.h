@@ -117,6 +117,7 @@ struct FQuestCreateOutcome
 	FString AssetPath;
 	int32 NodeCount = 0;
 	bool bCompiled = false;
+	bool bVerifiedByNameOnly = false;
 };
 
 /**

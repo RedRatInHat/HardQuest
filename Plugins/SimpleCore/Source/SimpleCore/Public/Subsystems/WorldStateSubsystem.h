@@ -141,6 +141,8 @@ public:
 
 	void CommitProjection(FGuid Writer, const TArray<FGameplayTag>& Tags, int32 Delta);
 	void RestoreProjection(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot);
+	/** Restore a complete snapshot including shared facts. Other reserved writers stay untouched. */
+	void RestoreSnapshot(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot);
 
     /**
      * Every fact currently true at or under Channel, honoring the same routing rule the bus uses on delivery, sorted
@@ -229,7 +231,8 @@ private:
     TMap<FGameplayTag, int32> WorldFacts;
 	TMap<FString, FGuid> Projections;
 	FGuid WriterFor(FGameplayTag Key) const;
-	uint64 LoadGeneration = 0;
+	void PublishFact(class USignalSubsystem& Signals, FGameplayTag Tag, bool Added);
+	void ReplaceFacts(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot, bool bIncludeShared);
 	TMap<FGuid, uint64> ProjectionGenerations;
 	struct FPendingProjection
 	{

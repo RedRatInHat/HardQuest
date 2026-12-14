@@ -7,7 +7,35 @@
 #include "Objectives/CountingQuestObjective.h"
 #include "Quests/Types/QuestRewardPayloads.h"
 #include "Rewards/XPReward.h"
+#include "Components/QuestRewardRecipientComponent.h"
+#include "Subsystems/QuestManagerSubsystem.h"
 #include "QuestCompileRewardObserver.generated.h"
+
+UCLASS()
+class UQuestInventoryProbe : public UQuestRewardRecipientComponent
+{
+	GENERATED_BODY()
+public:
+	int32 Balance = 0;
+	int32 Grants = 0;
+	int32 Attempts = 0;
+	int32 RejectAt = 0;
+	TArray<EQuestGrantResult> Failures;
+	TFunction<void()> AfterApply;
+	UFUNCTION()
+	void Notify(FQuestRewardContext Grant) { ++Grants; }
+	UFUNCTION()
+	void Failed(FQuestRewardContext Grant, EQuestGrantResult Reason) { Failures.Add(Reason); }
+	virtual bool ApplyQuestReward_Implementation(const FQuestRewardContext& Grant) override
+	{
+		if (++Attempts == RejectAt) return false;
+		const auto* Amount = Grant.CustomData.GetPtr<FQuestRewardAmount>();
+		if (!Amount) return false;
+		Balance += Amount->Amount;
+		if (AfterApply) AfterApply();
+		return true;
+	}
+};
 
 UCLASS()
 class UQuestCompileRewardObserver : public UObject

@@ -80,6 +80,7 @@ public:
 
 	/** Run normal diagnostics on a transient reconstruction without claiming the author's identity. */
 	bool CompileForVerification(UQuestlineGraph& Copy, const UQuestlineGraph& Author);
+	bool VerifiedByNameOnly() const { return bVerifiedByNameOnly; }
 
 protected:
 	/**
@@ -165,6 +166,8 @@ protected:
 	
 	virtual void RegisterCompiledTags(UQuestlineGraph* InGraph);
 
+	bool bVerifiedByNameOnly = false;
+	FGameplayTag BindCompiledName(FName Name, bool bRequired = true);
 	void ResolvePrerequisiteTags(const UQuestlineGraph& Graph);
 	
 private:
@@ -237,7 +240,7 @@ private:
 		TArray<FName>& OutTags, TArray<FQuestBoundaryCompletion>& OutBoundaries,
 		TMap<FName, TArray<TWeakObjectPtr<const UEdGraphNode>>>* OutVisitedExits,
 		TArray<FName>& OutDeactivations);
-	bool MaterializeGraphIdentities(UQuestlineGraph& Pending);
+	bool MaterializeGraphIdentities(UQuestlineGraph& Pending, bool bMaterialize);
 
 	/**
 	 * Per-compile accumulators for ActivationGroup signal-side dependencies. Populated during CompileNode-

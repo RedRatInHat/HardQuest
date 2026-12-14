@@ -21,6 +21,7 @@
 #include "Quests/Types/QuestAdvancementHold.h"
 #include "Quests/Types/SimpleQuestObjectiveSaveState.h"
 #include "Quests/Types/SimpleQuestSaveSnapshot.h"
+#include "Quests/Types/QuestRewardContext.h"
 #include "QuestManagerSubsystem.generated.h"
 
 class UQuestRewardRecipientComponent;
@@ -153,6 +154,13 @@ struct FQuestRestoreOperation
 	}
 };
 
+UENUM(BlueprintType)
+enum class EQuestGrantResult : uint8
+{
+    Notified, Applied, MissingHandler, MultipleHandlers, Rejected, Superseded
+};
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FQuestGrantFailure, FQuestRewardContext, Grant, EQuestGrantResult, Reason);
+
 /**
  * Opaque orchestration subsystem for the SimpleQuest runtime. Owns the activation cascade, the lifecycle state machine,
  * the giver-component registry, and the event-handler graph that ties them together. Friend-only writer to
@@ -190,7 +198,7 @@ struct FQuestRestoreOperation
  * limited public surface; "State Subsystem" denotes a public query registry the manager writes to via friend access.
  * See UQuestStateSubsystem for the read-side counterpart and the two-layer state architecture rationale.
  */
-UCLASS(Blueprintable, config = Game)
+UCLASS(Blueprintable)
 class SIMPLEQUEST_API UQuestManagerSubsystem : public UGameInstanceSubsystem
 {
 	GENERATED_BODY()
@@ -214,16 +222,17 @@ public:
     void Give(FRoleCommand, UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context);
     bool FireGroup(FRoleCommand, const UQuestNodeBase& Setter, const FQuestActivationGroupTriggeredEvent& Event);
 
+    UPROPERTY(BlueprintAssignable, Category="Quest|Reward")
+    FQuestGrantFailure OnRewardFailed;
+
     void RegisterRecipient(UQuestRewardRecipientComponent& Component, bool bListening);
     class FRewardAuthority
     {
         friend class UQuestRewardNode;
         FRewardAuthority() {}
     };
-    bool DeliverReward(FRewardAuthority, FQuestRewardContext& Grant);
+    EQuestGrantResult DeliverReward(FRewardAuthority, FQuestRewardContext& Grant, bool bRequired);
 
-    /** Entry point for the project adapter. An observer must return its issued ticket instead. */
-    bool IsGameInput(const UObject* Source) const;
     FQuestCommandTicket PrepareRestart(TSoftObjectPtr<UQuestlineGraph> Root);
     FQuestCommandTicket PrepareCancellation(FGameplayTag Address);
     UFUNCTION(BlueprintCallable, Category="Quest|Commands")
@@ -736,9 +745,6 @@ private:
         FGameplayTag Target;
         TSoftObjectPtr<UQuestlineGraph> Restart;
     };
-    // Exact classes only. Game input entry points are an integration decision, never inherited by callbacks.
-    UPROPERTY(Config)
-    TArray<FSoftClassPath> TrustedGameInputClasses;
     TMap<FGuid, FIssuedAction> IssuedActions;
     TSet<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
     FQuestCommandTicket Issue(FIssuedAction Action);
@@ -899,6 +905,13 @@ private:
 	UPROPERTY()
 	TMap<FGameplayTag, FQuestResolutionRecord> QuestResolutions;
 	
+#if WITH_DEV_AUTOMATION_TESTS
+	// Defer delivery only. The loader, its result and the session check remain real.
+	friend class FQuestSaveDuringColdStart;
+	friend class FQuestRegistryDiagnostic;
+	TFunction<void(TFunction<void()>)> HoldLoadResponse;
+#endif
+
 	/** Resolve once in the requesting session. Hot or missing assets complete inline. */
 	void LoadGraphForSession(uint64 Session, const TSoftObjectPtr<UQuestlineGraph>& Graph, TFunction<void(UQuestlineGraph*)> Complete);
 

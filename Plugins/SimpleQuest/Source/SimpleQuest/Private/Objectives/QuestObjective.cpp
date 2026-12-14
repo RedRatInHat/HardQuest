@@ -112,14 +112,6 @@ void UQuestObjective::DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivation
 {
 	DeactivationReason = Reason;
 	if (Reason == EQuestObjectiveDeactivationReason::Interrupted) MarkReleased();
-	const auto* Instance = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
-	const auto* State = Instance ? Instance->GetSubsystem<UQuestStateSubsystem>() : nullptr;
-	const auto Lifetime = State ? State->Delivery : nullptr;
-	if (Lifetime && Reason == EQuestObjectiveDeactivationReason::Interrupted)
-	{
-		const TGuardValue<bool> Cleanup(Lifetime->bCleanupOnly, true);
-		OnObjectiveDeactivated();
-	}
 	else OnObjectiveDeactivated();
 	// Clear cached identity after the subclass override has had its last chance to read it - keeps GetOwningStepTag()
 	// and GetDeactivationReason() honest after the Step releases this Objective. The Step also calls
@@ -259,9 +251,58 @@ void UQuestObjective::PublishTriggerSatisfied(const FQuestObjectiveTriggerContex
 	OnQuestObjectiveTriggerSatisfied.Broadcast(Effective);
 }
 
+void UQuestObjective::MarkReleased()
+{
+	if (bIsReleased) return;
+	bIsReleased = true;
+	const auto* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+	auto* State = GI ? GI->GetSubsystem<UQuestStateSubsystem>() : nullptr;
+	const auto Lifetime = State ? State->Delivery : nullptr;
+	TOptional<TGuardValue<bool>> Cleanup;
+	if (Lifetime) Cleanup.Emplace(Lifetime->bCleanupOnly, true);
+	if (DeactivationReason == EQuestObjectiveDeactivationReason::Interrupted) OnObjectiveDeactivated();
+	if (!State) return;
+	// Remove first, then notify. A receiver may legitimately re-enter this code.
+	TArray<TWeakObjectPtr<UObject>> Targets;
+	for (auto It = State->TargetOwners.CreateIterator(); It; ++It)
+	{
+		if (!It.Key().IsValid()) It.RemoveCurrent();
+		else if (It.Value().Owners.Contains(this)) Targets.Add(It.Key());
+	}
+	for (const auto& Target : Targets) EnableTargetObject(Target.Get(), false);
+}
+
 void UQuestObjective::EnableTargetObject(UObject* Target, bool bIsTargetEnabled) const
 {
-	if (!bIsReleased) OnEnableTarget.Broadcast(Target, bIsTargetEnabled);
+	if (!IsValid(Target) || (bIsReleased && bIsTargetEnabled)) return;
+	auto* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+	auto* State = GI ? GI->GetSubsystem<UQuestStateSubsystem>() : nullptr;
+	if (!State)
+	{
+		if (!bIsReleased) OnEnableTarget.Broadcast(Target, bIsTargetEnabled);
+		return;
+	}
+
+	auto& Use = State->TargetOwners.FindOrAdd(Target);
+	for (auto It = Use.Owners.CreateIterator(); It; ++It)
+		if (!It->IsValid()) It.RemoveCurrent();
+	if (bIsTargetEnabled)
+	{
+		if (Use.Owners.IsEmpty()) Use.Disable = nullptr;
+		Use.Owners.Add(this);
+		if (Use.Disable || !OnEnableTarget.IsBound()) return;
+		Use.Disable = [Notify = OnEnableTarget](UObject* Object) { Notify.Broadcast(Object, false); };
+		OnEnableTarget.Broadcast(Target, true);
+		return;
+	}
+
+	// Remove ownership before calling out. No reference into the map survives reentry.
+	const bool Owned = Use.Owners.Remove(this) != 0;
+	if (!Use.Owners.IsEmpty()) return;
+	auto Disable = MoveTemp(Use.Disable);
+	State->TargetOwners.Remove(Target);
+	if (Owned && Disable) Disable(Target);
+	else if (!bIsReleased) OnEnableTarget.Broadcast(Target, false); // standalone trigger notification
 }
 
 void UQuestObjective::EnableQuestTargetActors(bool bIsTargetEnabled)

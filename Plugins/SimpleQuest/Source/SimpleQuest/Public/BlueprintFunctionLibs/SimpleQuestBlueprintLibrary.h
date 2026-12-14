@@ -462,8 +462,6 @@ public:
 private:
     static UWorldStateSubsystem* GetWorldStateSubsystem(const UObject* WorldContext);
     static USignalSubsystem* GetSignalSubsystem(const UObject* WorldContext);
-    static UQuestManagerSubsystem* GetInputManager(const UObject* WorldContext);
-	static USignalSubsystem* GetInputChannel(const UObject* WorldContext);
 	static UQuestManagerSubsystem* GetQuestManagerSubsystem(const UObject* WorldContext);
     static UQuestStateSubsystem* GetQuestStateSubsystem(const UObject* WorldContext);    
 };

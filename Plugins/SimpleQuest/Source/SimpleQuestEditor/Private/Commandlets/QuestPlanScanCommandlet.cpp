@@ -125,7 +125,8 @@ int32 UQuestPlanScanCommandlet::Main(const FString& Params)
 		FQuestExportMarker Marker;
 		{
 			FQuestExportTransaction Publication(Folder);
-			FString Source, Error;
+			FQuestExportTransaction::FReadView Source;
+			FString Error;
 			if (!Publication.OpenForRead(Source, Error))
 			{
 				FQuestPlanRunItem Refused;
@@ -134,7 +135,7 @@ int32 UQuestPlanScanCommandlet::Main(const FString& Params)
 				Items.Add(MoveTemp(Refused));
 				continue;
 			}
-			if (!ReadQuestExportMarker(Source, Marker))
+			if (!ReadQuestExportMarker(Source.MarkerFolder, Marker))
 			{
 				UE_LOG(LogSimpleQuestResolver, Warning, TEXT("QuestPlanScan: '%s' had a marker a moment ago and does not "
 					"now. Skipped."), *Folder);

@@ -165,6 +165,18 @@ public:
 	TFunction<void()> OnCompletedDeactivation;
 	TFunction<void()> OnInterruptedDeactivation;
 	int32 Interruptions = 0;
+	void SetTarget(UObject* Target, bool Enabled) { EnableTargetObject(Target, Enabled); }
+	TArray<bool> TargetTransitions;
+	TFunction<void()> OnTargetReleased;
+	TWeakObjectPtr<UObject> LastTarget;
+	UFUNCTION()
+	void RecordTarget(UObject* Target, bool Enabled)
+	{
+		LastTarget = Target;
+		TargetTransitions.Add(Enabled);
+		if (!Enabled && OnTargetReleased) { auto Release = MoveTemp(OnTargetReleased); Release(); }
+	}
+
 	int32 Triggers = 0;
 	TFunction<void()> OnTriggered;
 	virtual void TryCompleteObjective_Implementation(const FQuestObjectiveTriggerContext&) override

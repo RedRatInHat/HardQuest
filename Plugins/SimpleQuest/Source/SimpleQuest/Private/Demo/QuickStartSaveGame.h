@@ -19,7 +19,19 @@ class UQuickStartSaveGame : public USaveGame
 	GENERATED_BODY()
 
 public:
+	// LoadGameFromMemory may return an object even when deserialization ran out of bytes.
+	// A readable class and schema alone are insufficient proof of a complete save.
+	virtual void Serialize(FArchive& Ar) override
+	{
+		Super::Serialize(Ar);
+		if (Ar.IsLoading()) bReadComplete = !Ar.IsError();
+	}
+	bool WasReadCompletely() const { return bReadComplete; }
 
+private:
+	bool bReadComplete = false;
+
+public:
 	// -----------------------------------------------------------------------------------------------------------------
 	//   SimpleQuest save data - add alongside any save data required by your game
 	// -----------------------------------------------------------------------------------------------------------------
@@ -45,6 +57,10 @@ public:
 	 */
 	UPROPERTY(BlueprintReadWrite, SaveGame)
 	FSimpleQuestSaveSnapshot Snapshot;
+
+	/** Owner of this demo file. Older files are attributed by their original writer. */
+	UPROPERTY(SaveGame)
+	FString LogicalSlot;
 
 	// -----------------------------------------------------------------------------------------------------------------
 	//   Game-specific save data - player positioning and reward totals for the QuickStart tutorial scenario

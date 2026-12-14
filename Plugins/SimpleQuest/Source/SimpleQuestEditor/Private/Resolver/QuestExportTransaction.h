@@ -11,7 +11,12 @@ class FQuestExportTransaction final
 public:
     explicit FQuestExportTransaction(FString Folder);
     ~FQuestExportTransaction();
-    bool OpenForRead(FString& Source, FString& Error);
+    struct FReadView
+    {
+        FString MarkerFolder;
+        TMap<FString, FString> Paths;
+    };
+    bool OpenForRead(FReadView& View, FString& Error);
     bool Open(FString& Error);
     bool Publish(const TMap<FString, FString>& Files, const FQuestExportMarker& Old,
         FQuestExportMarker& Next, int32& Removed, FString& Error);

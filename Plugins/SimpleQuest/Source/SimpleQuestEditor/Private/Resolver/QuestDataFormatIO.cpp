@@ -48,28 +48,28 @@ namespace QuestDataFormatIO
 		OutError.Reset();
 		OutFiles.Reset();
 		FQuestExportTransaction Publication(SrcFolder);
-		FString Source;
+		FQuestExportTransaction::FReadView Source;
 		if (!Publication.OpenForRead(Source, OutError)) return false;
 
-		if (SrcFolder.IsEmpty() || !IFileManager::Get().DirectoryExists(*Source))
+		if (SrcFolder.IsEmpty() || !IFileManager::Get().DirectoryExists(*Source.MarkerFolder))
 		{
 			OutError = FString::Printf(TEXT("Source folder '%s' does not exist."), *SrcFolder);
 			return false;
 		}
 
-		TArray<FString> Found;
-		IFileManager::Get().FindFiles(Found, *(Source / FString::Printf(TEXT("*.%s"), *Extension)), true, false);
-
-		for (const FString& Name : Found)
+		TMap<FString, FString> Contents;
+		for (const auto& Pair : Source.Paths)
 		{
+			if (!FPaths::GetExtension(Pair.Key).Equals(Extension, ESearchCase::IgnoreCase)) continue;
 			FString Text;
-			if (!FFileHelper::LoadFileToString(Text, *(Source / Name)))
+			if (!FFileHelper::LoadFileToString(Text, *Pair.Value))
 			{
-				OutError = FString::Printf(TEXT("Could not read '%s'."), *(Source / Name));
+				OutError = FString::Printf(TEXT("Could not read '%s'."), *Pair.Value);
 				return false;
 			}
-			OutFiles.Add(Name, MoveTemp(Text));
+			Contents.Add(Pair.Key, MoveTemp(Text));
 		}
+		OutFiles = MoveTemp(Contents);
 		return true;
 	}
 	

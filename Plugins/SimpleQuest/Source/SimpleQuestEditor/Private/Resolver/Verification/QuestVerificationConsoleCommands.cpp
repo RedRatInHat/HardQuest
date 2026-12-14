@@ -74,7 +74,8 @@ namespace
 	auto* Author = LoadObject<UQuestlineGraph>(nullptr, *AssetPath);
 	if (!Author) { UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip: asset not found %s"), *AssetPath); return; }
 	auto* Src = QuestGraphStaging::Copy(*Author);
-	if (!Src || !ISimpleQuestEditorModule::Get().CreateCompiler()->CompileForVerification(*Src, *Author))
+	const auto Compiler = ISimpleQuestEditorModule::Get().CreateCompiler();
+	if (!Src || !Compiler->CompileForVerification(*Src, *Author))
 	{
 		UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip: cannot compile '%s'."), *AssetPath);
 		return;
@@ -121,9 +122,16 @@ namespace
 	UE_LOG(LogSimpleQuestResolver, Log, TEXT("RoundTrip evidence: %s"), *Root);
 	const int32 AuthoredMiss = CompareQuestExportFolders(SrcFolder, RtFolder, FString(), Format->FileExtension());
 	const int32 CompiledMiss = CompareQuestCompiledDumps(SrcDump, RtDump, FString());
-	Output.Logf(TEXT("==== RoundTrip '%s': authored %s (%d), compiled %s (%d) ===="),
+	const bool NamesOnly = Compiler->VerifiedByNameOnly() || Copy.bVerifiedByNameOnly;
+	if (!FFileHelper::SaveStringToFile(NamesOnly ? TEXT("names") : TEXT("compiled"), *(Root / TEXT("scope.txt"))))
+	{
+		UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip cannot persist verification scope for %s"), *Run);
+		return;
+	}
+    Output.Logf(TEXT("==== RoundTrip '%s': authored %s (%d), %s %s (%d) ===="),
 			*OriginalID,
 			AuthoredMiss == 0 ? TEXT("PASS") : TEXT("FAIL"), AuthoredMiss,
+            NamesOnly ? TEXT("named routes only (unregistered tags)") : TEXT("compiled"),
 			CompiledMiss == 0 ? TEXT("PASS") : TEXT("FAIL"), CompiledMiss);
 	}
 
@@ -166,7 +174,10 @@ namespace
 		const FString Root = QuestExport_RootDir() / TEXT("Verification") / OriginalID;
 		const int32 Files = CompareQuestExportFolders(Root / TEXT("source"), Root / TEXT("copy"), FString(), Format->FileExtension());
 		const int32 Dumps = CompareQuestCompiledDumps(Root / TEXT("source.tsv"), Root / TEXT("copy.tsv"), FString());
-		UE_LOG(LogSimpleQuestResolver, Log, TEXT("RoundTripCompare %s: authored %d compiled %d"), *OriginalID, Files, Dumps);
+		FString Scope;
+		FFileHelper::LoadFileToString(Scope, *(Root / TEXT("scope.txt")));
+		UE_LOG(LogSimpleQuestResolver, Log, TEXT("RoundTripCompare %s: authored %d %s %d"), *OriginalID, Files,
+			Scope == TEXT("compiled") ? TEXT("compiled") : TEXT("named routes only"), Dumps);
 		return;
 	}
 	const int32 AuthoredMiss = CompareQuestExportFolders(QuestExport_FolderForKey(OriginalID), QuestExport_FolderForKey(RtID), OriginalID, Format->FileExtension());

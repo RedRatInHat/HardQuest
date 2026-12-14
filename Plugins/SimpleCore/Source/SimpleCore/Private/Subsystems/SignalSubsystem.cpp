@@ -209,7 +209,8 @@ void USignalSubsystem::PublishMessageOnChannelsRaw(TArray<FGameplayTag> Channels
     DispatchOnChannels(CleanChannels, Payload, bAllChannels);
 }
 
-void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, const FInstancedStruct& Payload, bool bAllChannels)
+void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, const FInstancedStruct& Payload, bool bAllChannels,
+		TFunctionRef<bool()> IsCurrent)
 {
     // Freeze eligible registrations, including ancestor channels, before any user code.
     // A nested publication builds an independent snapshot. Removal is visible immediately.
@@ -255,7 +256,7 @@ void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, 
     for (const FDelivery& Item : Pending)
     {
         const auto& Entry = Item.Record;
-        if (bIsShuttingDown || (Lifetime && Lifetime->Generation != Generation)) break;
+        if (bIsShuttingDown || !IsCurrent() || (Lifetime && Lifetime->Generation != Generation)) break;
         if (!IsSubscribed(Item.Bound, Entry.Handle)) continue;
         const auto* Prior = Delivered.FindByPredicate([&](const FDelivery* Other)
         {

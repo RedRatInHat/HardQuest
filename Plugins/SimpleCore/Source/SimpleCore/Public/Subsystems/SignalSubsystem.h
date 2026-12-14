@@ -252,7 +252,9 @@ private:
      * Internal dispatcher for multichannel publishes. Channels assumed valid and deduplicated upstream, which
      * PublishMessageOnChannelsRaw enforces. Implements the deduplication-on / sibling-publish split based on bAllChannels.
      */
-    void DispatchOnChannels(const TArray<FGameplayTag>& Channels, const FInstancedStruct& Payload, bool bAllChannels);
+	friend class UWorldStateSubsystem;
+    void DispatchOnChannels(const TArray<FGameplayTag>& Channels, const FInstancedStruct& Payload, bool bAllChannels,
+		TFunctionRef<bool()> IsCurrent = [] { return true; });
 
     TMap<FGameplayTag, TArray<FSignalSubscriberRecord>> ChannelSubscribers;
     bool bIsShuttingDown = false;

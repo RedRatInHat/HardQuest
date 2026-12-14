@@ -217,7 +217,7 @@ private:
 	 * immediately if the Step was interrupted. Every publish entry point checks the flag and warns, so work landing
 	 * past the boundary is audible instead of quietly reaching nobody. Not UFUNCTION; intentionally invisible to BP.
 	 */
-	void MarkReleased() { bIsReleased = true; }
+	void MarkReleased();
 
 public:
 	

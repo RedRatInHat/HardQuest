@@ -34,9 +34,10 @@ void ApplyQuestRowPlan(UDataTable& Destination, const FQuestInPlacePlan& Plan, F
 		FName Name;
 		TUniquePtr<FStructOnScope> Row;
 		bool bCreate;
-		int32 Count;
+		TArray<const FProperty*> Fields;
 	};
 	TArray<FWrite> Writes;
+	TSet<FName> Destinations;
 	TMap<FString, FProperty*> Fields;
 	BuildQuestPropertyIndexByAuthoredName(RowStruct, Fields);
 	const auto& Rows = Destination.GetRowMap();
@@ -55,6 +56,7 @@ void ApplyQuestRowPlan(UDataTable& Destination, const FQuestInPlacePlan& Plan, F
 		auto Row = MakeUnique<FStructOnScope>(RowStruct);
 		uint8* Memory = Row->GetStructMemory();
 		if (Existing) RowStruct->CopyScriptStruct(Memory, Existing);
+		TArray<const FProperty*> Touched;
 		for (const FQuestPropertyChange& Change : Entry.Changes)
 		{
 			const FProperty* Field = Fields.FindRef(Change.Property);
@@ -64,25 +66,64 @@ void ApplyQuestRowPlan(UDataTable& Destination, const FQuestInPlacePlan& Plan, F
 				OutResult.bRefused = true;
 				return;
 			}
+			Touched.Add(Field);
 		}
-		Writes.Add(FWrite{Name, MoveTemp(Row), bCreate, Entry.Changes.Num()});
+		bool Duplicate = false;
+		Destinations.Add(Name, &Duplicate);
+		if (Duplicate)
+		{
+			OutResult.bRefused = true;
+			OutResult.Skipped.Add(FString::Printf(TEXT("Duplicate write to row '%s'."), *Name.ToString()));
+			return;
+		}
+		Writes.Add(FWrite{Name, MoveTemp(Row), bCreate, MoveTemp(Touched)});
 	}
 
 	if (Writes.IsEmpty()) return;
-	Destination.Modify(false);
-	for (const FWrite& Write : Writes)
+	if (Writes.ContainsByPredicate([](const FWrite& Write) { return Write.bCreate; }))
 	{
-		if (Write.bCreate)
+		// CreateTableFromRawData empties its destination. Keep an independent image
+		// and stable iteration order up to the single, table-wide notification.
+		TMap<FName, const uint8*> Image;
+		TArray<TUniquePtr<FStructOnScope>> Kept;
+		for (const auto& Existing : Rows)
 		{
-			Destination.AddRow(Write.Name, Write.Row->GetStructMemory(), RowStruct);
-			++OutResult.EntitiesCreated;
+			if (Destinations.Contains(Existing.Key))
+			{
+				// Keep the row's position. Its staged replacement already owns the complete value.
+				Image.Add(Existing.Key, nullptr);
+				continue;
+			}
+			auto Copy = MakeUnique<FStructOnScope>(RowStruct);
+			RowStruct->CopyScriptStruct(Copy->GetStructMemory(), Existing.Value);
+			Image.Add(Existing.Key, Copy->GetStructMemory());
+			Kept.Add(MoveTemp(Copy));
 		}
-		else
+		for (const auto& Write : Writes) Image.Add(Write.Name, Write.Row->GetStructMemory());
+		Destination.Modify(false);
+		const auto Errors = Destination.CreateTableFromRawData(Image, Destination.RowStruct.Get());
+		if (!Errors.IsEmpty())
 		{
-			RowStruct->CopyScriptStruct(Rows.FindChecked(Write.Name), Write.Row->GetStructMemory());
+			OutResult.Skipped.Append(Errors);
+			OutResult.bRefused = true;
+			return;
 		}
-		OutResult.PropertiesWritten += Write.Count;
 	}
-	Destination.HandleDataTableChanged(NAME_None);
+	else
+	{
+		Destination.Modify(false);
+		for (const auto& Write : Writes)
+		{
+			uint8* Row = Rows.FindChecked(Write.Name);
+			for (const auto* Field : Write.Fields)
+				Field->CopyCompleteValue_InContainer(Row, Write.Row->GetStructMemory());
+		}
+		Destination.HandleDataTableChanged(NAME_None);
+	}
+	for (const auto& Write : Writes)
+	{
+		if (Write.bCreate) ++OutResult.EntitiesCreated;
+		OutResult.PropertiesWritten += Write.Fields.Num();
+	}
 	FDataTableEditorUtils::BroadcastPostChange(&Destination, FDataTableEditorUtils::EDataTableChangeInfo::RowList);
 }

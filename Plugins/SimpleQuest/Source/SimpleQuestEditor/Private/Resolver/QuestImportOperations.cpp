@@ -356,7 +356,9 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	if (VerificationAuthor)
 	{
 		Out.Graph = Graph;
-		Out.bCompiled = EditorModule.CreateCompiler()->CompileForVerification(*Graph, *VerificationAuthor);
+		const auto Compiler = EditorModule.CreateCompiler();
+		Out.bCompiled = Compiler->CompileForVerification(*Graph, *VerificationAuthor);
+		Out.bVerifiedByNameOnly = Compiler->VerifiedByNameOnly();
 		if (!Out.bCompiled) OutError = TEXT("Reconstructed graph failed to compile.");
 		return Out.bCompiled;
 	}

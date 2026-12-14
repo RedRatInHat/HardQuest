@@ -513,7 +513,9 @@ public:
 private:
 	friend class UQuestManagerSubsystem;
 	FSimpleQuestSaveSnapshot ReadRegistry() const;
-	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot);
+	enum class EFactScope : uint8 { Quests, QuestsAndShared };
+	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot) { return ReplaceRegistry(Snapshot, EFactScope::QuestsAndShared); }
+	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot, EFactScope Scope);
 	/** Test-only: lets a fixture populate KnownQuests without standing up a manager and a compiled graph. */
 	friend class FQuestObserverDedupeTestAccess;
 	
@@ -526,6 +528,14 @@ private:
 	bool bApplyingSnapshot = false;
 	uint64 SessionGeneration = 0;
 	FGuid ProjectionKey;
+	// The same actor/class can be highlighted by several independent activations.
+	struct FTargetUse
+	{
+		TSet<TWeakObjectPtr<const UQuestObjective>> Owners;
+		// Pair the physical disable with the listeners that received the first enable.
+		TFunction<void(UObject*)> Disable;
+	};
+	TMap<TWeakObjectPtr<UObject>, FTargetUse> TargetOwners;
 	friend class UQuestObjective;
 	TSharedPtr<struct FSignalDeliveryDomain> Delivery;
 	bool bCapturingSnapshot = false;
