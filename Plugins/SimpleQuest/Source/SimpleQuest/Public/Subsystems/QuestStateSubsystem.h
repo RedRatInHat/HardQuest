@@ -546,6 +546,7 @@ private:
 		bool bNotifying = false;
 	};
 	TMap<TWeakObjectPtr<UObject>, FTargetUse> TargetOwners;
+	void ReleaseTargets(const UQuestObjective& Owner);
 	void UpdateTarget(const UQuestObjective& Owner, UObject* Target, bool Enable);
 	friend class UQuestObjective;
 	TSharedPtr<struct FSignalDeliveryDomain> Delivery;

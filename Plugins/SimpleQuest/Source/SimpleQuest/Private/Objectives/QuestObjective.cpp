@@ -14,6 +14,29 @@
 #include "Subsystems/SignalSubsystem.h"
 
 
+namespace
+{
+	UQuestStateSubsystem* ObjectiveState(const UQuestObjective& Objective)
+	{
+		auto* World = Objective.GetWorld();
+		auto* Instance = World ? World->GetGameInstance() : nullptr;
+		return Instance ? Instance->GetSubsystem<UQuestStateSubsystem>() : nullptr;
+	}
+
+	// The delivery domain can outlive its subsystem across a nested teardown.
+	struct FObjectiveCleanupScope
+	{
+		explicit FObjectiveCleanupScope(TSharedPtr<FSignalDeliveryDomain> Domain)
+			: Lifetime(MoveTemp(Domain))
+		{
+			if (Lifetime) Cleanup.Emplace(Lifetime->bCleanupOnly, true);
+		}
+
+		TSharedPtr<FSignalDeliveryDomain> Lifetime;
+		TOptional<TGuardValue<bool>> Cleanup;
+	};
+}
+
 void UQuestObjective::TryCompleteObjective_Implementation(const FQuestObjectiveTriggerContext& InContext)
 {
 	/*----------------------------------------------------------------------------------------------------------------*
@@ -44,6 +67,7 @@ void UQuestObjective::DispatchOnObjectiveActivated(const FQuestObjectiveAuthored
 	// Detached objects are also used for authoring previews. A live step initializes its instance once.
 	if (!CanWriteProgress() || OwningStepTag.IsValid()) return;
 	if (auto* Parent = GetTypedOuter<UQuestObjective>()) Parent->Parts.AddUnique(this);
+	DeactivationHook = EHook::Available;
 	OwningStepTag = InOwningStepTag;
 	OnObjectiveActivated(Authored, Runtime);
 }
@@ -141,12 +165,23 @@ FQuestObjectiveTriggerContext UQuestObjective::ResolveTriggerContext(const FQues
 
 void UQuestObjective::DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason Reason)
 {
-	DeactivationReason = Reason;
-	if (Reason == EQuestObjectiveDeactivationReason::Interrupted) MarkReleased();
-	else OnObjectiveDeactivated();
-	// Clear cached identity after the subclass override has had its last chance to read it - keeps GetOwningStepTag()
-	// and GetDeactivationReason() honest after the Step releases this Objective.
-	DeactivationReason = EQuestObjectiveDeactivationReason::Unspecified;
+	if (DeactivationHook == EHook::InCallback || DeactivationHook == EHook::Delivered) return;
+	const bool bInterrupted = Reason == EQuestObjectiveDeactivationReason::Interrupted;
+	if (DeactivationHook == EHook::Available || (bInterrupted && !bIsReleased))
+	{
+		if (!bIsReleased) StopTree(Reason);
+		return;
+	}
+
+	// Claim before entering user code. An explicitly forwarded completion may
+	// outlive its run if the parent ended it inside its own callback.
+	const bool bRetired = bIsReleased && DeactivationHook == EHook::Optional;
+	DeactivationHook = bRetired ? EHook::Delivered : EHook::InCallback;
+	const auto* State = bRetired ? ObjectiveState(*this) : nullptr;
+	const FObjectiveCleanupScope Cleanup(State ? State->Delivery : nullptr);
+	const TGuardValue<EQuestObjectiveDeactivationReason> Scope(DeactivationReason, Reason);
+	OnObjectiveDeactivated();
+	DeactivationHook = EHook::Delivered;
 	OwningStepTag = FGameplayTag();
 }
 
@@ -292,36 +327,82 @@ void UQuestObjective::PublishTriggerSatisfied(const FQuestObjectiveTriggerContex
 
 void UQuestObjective::MarkReleased()
 {
-	if (bIsReleased) return;
-	bIsReleased = true;
-	const auto* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
-	auto* State = GI ? GI->GetSubsystem<UQuestStateSubsystem>() : nullptr;
-	const auto Lifetime = State ? State->Delivery : nullptr;
-	TOptional<TGuardValue<bool>> Cleanup;
-	if (Lifetime) Cleanup.Emplace(Lifetime->bCleanupOnly, true);
-	if (State) State->UnregisterActiveObjective(this);
-	const auto Children = MoveTemp(Parts);
-	for (const auto& Weak : Children)
-		if (auto* Child = Weak.Get()) Child->MarkReleased();
-	if (DeactivationReason == EQuestObjectiveDeactivationReason::Interrupted) OnObjectiveDeactivated();
-	if (!State) return;
-	// Remove first, then notify. A receiver may legitimately re-enter this code.
-	TArray<TWeakObjectPtr<UObject>> Targets;
-	for (auto It = State->TargetOwners.CreateIterator(); It; ++It)
+	if (!bIsReleased) StopTree({});
+}
+
+void UQuestObjective::StopTree(TOptional<EQuestObjectiveDeactivationReason> Reason)
+{
+	// A missing reason means silent release, including end-of-frame teardown.
+	// A normal completion keeps its link to the step until that boundary.
+	const bool bInterrupted = Reason == EQuestObjectiveDeactivationReason::Interrupted;
+	const bool bRelease = !Reason.IsSet() || bInterrupted;
+	auto* State = bRelease ? ObjectiveState(*this) : nullptr;
+	const FObjectiveCleanupScope Cleanup(State ? State->Delivery : nullptr);
+
+	// Pin every live part before an extension can drop references or run GC.
+	// Revocation must not consume a hook the parent is still forwarding.
+	TArray<TStrongObjectPtr<UQuestObjective>, TInlineAllocator<4>> Tree;
+	TArray<UQuestObjective*, TInlineAllocator<4>> OpenedHere;
+	Tree.Emplace(this);
+	for (int32 Index = 0; Index < Tree.Num(); ++Index)
 	{
-		if (!It.Key().IsValid()) It.RemoveCurrent();
-		else if (It.Value().Owners.Contains(this)) Targets.Add(It.Key());
+		auto* Objective = Tree[Index].Get();
+		for (const auto& Weak : Objective->Parts)
+		{
+			if (auto* Child = Weak.Get(); Child && !Child->bIsReleased) Tree.Emplace(Child);
+		}
+		auto& Hook = Objective->DeactivationHook;
+		if (bInterrupted && (Hook == EHook::Available || Hook == EHook::Optional))
+			Hook = EHook::Required;
+		else if (!bRelease && Hook == EHook::Available)
+		{
+			Hook = EHook::Optional;
+			OpenedHere.Add(Objective);
+		}
+		if (bRelease)
+		{
+			Objective->bIsReleased = true;
+			if (Hook == EHook::InCallback) Hook = EHook::Delivered;
+			Objective->Parts.Reset();
+			if (State) State->UnregisterActiveObjective(Objective);
+		}
 	}
-	for (const auto& Target : Targets) EnableTargetObject(Target.Get(), false);
+
+	if (bInterrupted)
+	{
+		// An explicit delivery wins. The fallback must respect a part's own result
+		// even when the parent was still waiting for another part.
+		for (const auto& Objective : Tree)
+		{
+			if (Objective->DeactivationHook != EHook::Required) continue;
+			const bool bFinishedPart = Objective.Get() != this && Objective->HasCompleted();
+			Objective->DispatchOnObjectiveDeactivated(bFinishedPart ? EQuestObjectiveDeactivationReason::Completed : *Reason);
+		}
+	}
+	else if (Reason.IsSet())
+	{
+		// Only the author knows which parts succeeded. Never invent a child outcome.
+		DispatchOnObjectiveDeactivated(*Reason);
+		// A child can finish its parent while still forwarding its own callback.
+		// Close only this invocation's outstanding deliveries. Tree pins the objects.
+		for (auto* Objective : OpenedHere)
+			if (Objective->DeactivationHook == EHook::Optional) Objective->DeactivationHook = EHook::Available;
+	}
+	if (State)
+	{
+		for (const auto& Objective : Tree) State->ReleaseTargets(*Objective.Get());
+	}
 }
 
 void UQuestObjective::EnableTargetObject(UObject* Target, bool bIsTargetEnabled) const
 {
-	if (!IsValid(Target) || (bIsTargetEnabled && !Activation().bCurrent)) return;
-	auto* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
-	if (auto* State = GI ? GI->GetSubsystem<UQuestStateSubsystem>() : nullptr)
+	if (!IsValid(Target)) return;
+	// Interruption revokes gameplay before cleanup. A completion hook can instead
+	// lose its owner mid-call, for example by replacing the run.
+	if (!Activation().bCurrent && (bIsTargetEnabled || DeactivationHook != EHook::InCallback)) return;
+	if (auto* State = ObjectiveState(*this))
 		State->UpdateTarget(*this, Target, bIsTargetEnabled);
-	else if (Activation().bCurrent)
+	else
 		OnEnableTarget.Broadcast(Target, bIsTargetEnabled);
 }
 

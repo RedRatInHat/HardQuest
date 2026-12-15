@@ -175,6 +175,7 @@ public:
 	static inline TFunction<void()> OnNextRestore;
 	TFunction<void()> OnCompletedDeactivation;
 	TFunction<void()> OnInterruptedDeactivation;
+	int32 CompletionHooks = 0;
 	int32 Interruptions = 0;
 	void SetPolicy(EQuestProgressPolicy Value) { ProgressPolicy = Value; }
 	void SetTarget(UObject* Target, bool Enabled) { EnableTargetObject(Target, Enabled); }
@@ -219,6 +220,8 @@ public:
 
 	virtual void OnObjectiveDeactivated_Implementation() override
 	{
+		// Observe every call, including a duplicate after a one-shot callback was consumed.
+		if (GetDeactivationReason() == EQuestObjectiveDeactivationReason::Completed) ++CompletionHooks;
 		if (GetDeactivationReason() == EQuestObjectiveDeactivationReason::Completed && OnCompletedDeactivation)
 		{
 			auto Notify = MoveTemp(OnCompletedDeactivation);

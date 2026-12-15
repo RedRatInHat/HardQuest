@@ -1223,6 +1223,20 @@ UQuestObjective* UQuestStateSubsystem::GetActiveObjectiveForTag(FGameplayTag Que
 	return Linked && Linked->Num() == 1 ? Registered((*Linked)[0]) : nullptr;
 }
 
+void UQuestStateSubsystem::ReleaseTargets(const UQuestObjective& Owner)
+{
+	// Explicit disables have already removed their claims. Snapshot the remainder
+	// because listeners can change the table during notification.
+	TArray<TWeakObjectPtr<UObject>> Targets;
+	for (auto It = TargetOwners.CreateIterator(); It; ++It)
+	{
+		if (!It.Key().IsValid()) It.RemoveCurrent();
+		else if (It.Value().Owners.Contains(&Owner)) Targets.Add(It.Key());
+	}
+	for (const auto& Target : Targets)
+		if (auto* Object = Target.Get()) UpdateTarget(Owner, Object, false);
+}
+
 void UQuestStateSubsystem::UpdateTarget(const UQuestObjective& Owner, UObject* Target, bool Enable)
 {
 	// Update membership before calling out. An observer can change it again,
@@ -1233,11 +1247,7 @@ void UQuestStateSubsystem::UpdateTarget(const UQuestObjective& Owner, UObject* T
 		for (auto It = Use.Owners.CreateIterator(); It; ++It)
 			if (!It->IsValid()) It.RemoveCurrent();
 		if (Enable) Use.Owners.Add(&Owner);
-		else if (!Use.Owners.Remove(&Owner) && Owner.IsReleased())
-		{
-			if (!Use.bNotifying && !Use.bVisible && Use.Owners.IsEmpty()) TargetOwners.Remove(Key);
-			return;
-		}
+		else Use.Owners.Remove(&Owner);
 	}
 	Owner.OnEnableTarget.Broadcast(Target, Enable);
 	while (auto* Use = TargetOwners.Find(Key))

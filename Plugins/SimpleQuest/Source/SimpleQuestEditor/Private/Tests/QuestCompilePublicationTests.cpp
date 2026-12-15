@@ -5615,6 +5615,106 @@ bool FQuestCompositeExtension::RunTest(const FString&)
 		TestEqual(TEXT("Only live children finish"), Parts, All ? 2 : 1);
 		TestEqual(TEXT("Parent resolves exactly once"), Finishes, 1);
 	}
+	// A composite can forward interruption itself or leave it to the framework.
+	for (bool Forward : {true, false})
+	{
+		FCountingGraph Graph;
+		const FQuestWorld Game;
+		if (!Graph.Build(FProbe::StaticClass())) return false;
+		auto* Root = Cast<FProbe>(Graph.Start(Game));
+		if (!Root) return false;
+		TStrongObjectPtr<FProbe> Child(NewObject<FProbe>(Root));
+		Child->DispatchOnObjectiveActivated({}, {}, Graph.Tag);
+		TStrongObjectPtr<FProbe> Leaf(NewObject<FProbe>(Child.Get()));
+		Leaf->DispatchOnObjectiveActivated({}, {}, Graph.Tag);
+		const TWeakObjectPtr<FProbe> WeakLeaf(Leaf.Get());
+		auto* Target = Game.World->SpawnActor<AActor>();
+		if (!Target) return false;
+		Target->SetActorHiddenInGame(true);
+		TStrongObjectPtr<FProbe> Effect(NewObject<FProbe>());
+		Effect->ApplyTarget = [](UObject* Object, bool Enabled) { CastChecked<AActor>(Object)->SetActorHiddenInGame(!Enabled); };
+		Game.Instance->GetSubsystem<UQuestStateSubsystem>()->OnQuestTargetVisibility.AddDynamic(Effect.Get(), &FProbe::RecordTarget);
+		Leaf->SetTarget(Target, true);
+		TestFalse(TEXT("Grandchild acquired the visible target"), Target->IsHidden());
+		int32 LeafStops = 0;
+		Leaf->OnInterruptedDeactivation = [&] { ++LeafStops; };
+		TStrongObjectPtr<FProbe> Publisher(NewObject<FProbe>());
+		Publisher->OnEnableTarget.AddDynamic(Child.Get(), &FProbe::RecordTarget);
+		Publisher->SetTarget(Game.World, true);
+		Child->OnInterruptedDeactivation = [&]
+		{
+			Publisher->OnEnableTarget.RemoveDynamic(Child.Get(), &FProbe::RecordTarget);
+			Child->DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason::Interrupted);
+			TestTrue(TEXT("Re-entry preserves the cleanup context"), Child->GetOwningStepTag() == Graph.Tag &&
+				Child->GetDeactivationReason() == EQuestObjectiveDeactivationReason::Interrupted);
+		};
+		Root->OnEnableTarget.AddDynamic(Root, &FProbe::RecordTarget);
+		Root->OnInterruptedDeactivation = [&]
+		{
+			Child->DispatchTryCompleteObjective({});
+			// The extension owns the only reference to a grandchild. It can drop it during cleanup.
+			Leaf.Reset();
+			CollectGarbage(RF_NoFlags);
+			if (Forward) Child->DispatchOnObjectiveDeactivated(Root->GetDeactivationReason());
+			Root->SetTarget(Game.World, false);
+		};
+		USimpleQuestBlueprintLibrary::DeactivateQuest(Game.World, Graph.Tag);
+		Publisher->SetTarget(Game.World, true);
+		Root->SetTarget(Game.World, false);
+		TestEqual(TEXT("Grandchild survives until its own cleanup"), LeafStops, 1);
+		TestTrue(TEXT("Grandchild interrupted exactly once"), WeakLeaf.IsValid() &&
+			WeakLeaf->Interruptions == 1 && WeakLeaf->CompletionHooks == 0);
+		TestTrue(TEXT("Grandchild released the actor"), Target->IsHidden());
+		TestEqual(TEXT("One actual visibility pair"), Effect->TargetTransitions, TArray<bool>{true, false});
+		TestEqual(TEXT("Child stops once"), Child->Interruptions, 1);
+		TestEqual(TEXT("Child unsubscribed from the publisher"), Child->TargetTransitions, TArray<bool>{true});
+		TestEqual(TEXT("Gameplay already revoked during parent cleanup"), Child->Triggers, 0);
+		TestEqual(TEXT("Explicit local disable only during cleanup"), Root->TargetTransitions, TArray<bool>{false});
+		CollectGarbage(RF_NoFlags);
+		TestFalse(TEXT("The cleanup does not retain parts"), WeakLeaf.IsValid());
+	}
+	// The child completes first. Its cleanup may overlap its parent's or be forwarded later.
+	using EReason = EQuestObjectiveDeactivationReason;
+	enum class EOrder { InsideChild, Forwarded, Automatic };
+	for (const EOrder Order : {EOrder::InsideChild, EOrder::Forwarded, EOrder::Automatic})
+	{
+		FCountingGraph Graph;
+		const FQuestWorld Game;
+		if (!Graph.Build(FProbe::StaticClass())) return false;
+		auto* Root = Cast<FProbe>(Graph.Start(Game));
+		if (!Root) return false;
+		TStrongObjectPtr<FProbe> Child(NewObject<FProbe>(Root));
+		FQuestObjectiveAuthoredConfig One;
+		One.NumElementsRequired = 1;
+		Child->DispatchOnObjectiveActivated(One, {}, Graph.Tag);
+		TStrongObjectPtr<FProbe> Leaf(NewObject<FProbe>(Child.Get()));
+		Leaf->DispatchOnObjectiveActivated({}, {}, Graph.Tag);
+		TStrongObjectPtr<FProbe> Sibling(NewObject<FProbe>(Root));
+		Sibling->DispatchOnObjectiveActivated(One, {}, Graph.Tag);
+		Child->OnCompletedDeactivation = [&]
+		{
+			if (Order == EOrder::InsideChild)
+			{
+				Root->SetCurrentElements(2);
+				Root->CompleteByAddingProgress(Solved);
+				TestTrue(TEXT("Nested completion retired the tree before forwarding"),
+					Root->CompletionHooks == 1 && Root->IsReleased() && Child->IsReleased() && Leaf->IsReleased());
+			}
+			Leaf->DispatchOnObjectiveDeactivated(Child->GetDeactivationReason());
+		};
+		Root->OnCompletedDeactivation = [&] { USimpleQuestBlueprintLibrary::EndQuestlineRun(Game.World, Graph.Source.Graph); };
+		if (Order == EOrder::Forwarded)
+			Root->OnInterruptedDeactivation = [&] { Child->DispatchOnObjectiveDeactivated(EReason::Completed); };
+		Child->CompleteByAddingProgress(Solved);
+		if (!TestTrue(TEXT("The part committed its result first"), Child->HasCompleted())) return false;
+		if (Order == EOrder::InsideChild) Child->DispatchOnObjectiveDeactivated(EReason::Completed);
+		else USimpleQuestBlueprintLibrary::DeactivateQuest(Game.World, Graph.Tag);
+		TestEqual(TEXT("Parent cleanup preserves a completed part's reason"), Child->CompletionHooks, 1);
+		TestEqual(TEXT("A nested stop preserves the pending handoff to the leaf"), Leaf->CompletionHooks, 1);
+		TestEqual(TEXT("Only parent interruption stops the unfinished sibling"), Sibling->Interruptions, Order == EOrder::InsideChild ? 0 : 1);
+		TestEqual(TEXT("No fabricated sibling completion"), Sibling->CompletionHooks, 0);
+		TestEqual(TEXT("No spurious interruption"), Child->Interruptions + Leaf->Interruptions, 0);
+	}
 	// A delayed reply may keep a child alive across a replacement and GC.
 	for (bool Restore : {false, true})
 	{
@@ -5797,6 +5897,51 @@ bool FQuestTargetLeaseTest::RunTest(const FString&)
 			Claims == EClaims::SharedObserver ? TArray<bool>{true,true,false,false} : TArray<bool>{true,false});
 		TestEqual(TEXT("Distinct listeners receive independent pairs"), Peer->TargetTransitions,
 			Claims == EClaims::DistinctObservers ? TArray<bool>{true,false} : TArray<bool>{});
+	}
+	// An author can replace the run from a completion hook. Both runs drive the same HUD.
+	for (bool InterruptPart : {false, true})
+	{
+		FCountingGraph Graph;
+		const FQuestWorld Game;
+		using FProbe = UQuestEditingObjectiveProbe;
+		if (!Graph.Build(FProbe::StaticClass())) return false;
+		TStrongObjectPtr<FProbe> Old(Cast<FProbe>(Graph.Start(Game)));
+		TStrongObjectPtr<FProbe> HUD(NewObject<FProbe>());
+		if (!Old) return false;
+		TStrongObjectPtr<FProbe> Child(NewObject<FProbe>(Old.Get()));
+		Child->DispatchOnObjectiveActivated({}, {}, Graph.Tag);
+		int32 ChildStops = 0;
+		Child->OnEnableTarget.AddDynamic(HUD.Get(), &FProbe::RecordTarget);
+		const auto StopPart = [&]
+		{
+			++ChildStops;
+			Child->SetTarget(Game.World, false);
+			Child->DispatchTryCompleteObjective({});
+			API::DeactivateQuest(Game.World, Graph.Tag);
+		};
+		Child->OnCompletedDeactivation = StopPart;
+		Child->OnInterruptedDeactivation = StopPart;
+		Old->OnEnableTarget.AddDynamic(HUD.Get(), &FProbe::RecordTarget);
+		Old->SetTarget(Game.World, true);
+		Old->OnCompletedDeactivation = [&]
+		{
+			API::ResetQuestState(Game.World);
+			auto* Current = Cast<FProbe>(Graph.Start(Game));
+			if (!TestTrue(TEXT("Replaced during completion"), Current && Current != Old.Get() && Old->IsReleased())) return;
+			Current->OnEnableTarget.AddDynamic(HUD.Get(), &FProbe::RecordTarget);
+			Current->SetTarget(Game.World, true);
+			Child->DispatchOnObjectiveDeactivated(InterruptPart ?
+				EQuestObjectiveDeactivationReason::Interrupted : Old->GetDeactivationReason());
+			TestTrue(TEXT("Retired child cannot end the replacement"), Graph.Get(Game) == Current);
+			TestEqual(TEXT("Retired child cannot consume a trigger"), Child->Triggers, 0);
+			Old->SetTarget(Game.World, false);
+		};
+		Old->SetCurrentElements(2);
+		Old->CompleteByAddingProgress(FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")));
+		TestEqual(TEXT("Forwarded reason is preserved exactly once"), Child->CompletionHooks, InterruptPart ? 0 : 1);
+		TestEqual(TEXT("Only an explicit interruption cancels the part"), Child->Interruptions, InterruptPart ? 1 : 0);
+		TestEqual(TEXT("Parent can finish forwarding cleanup after replacement"), ChildStops, 1);
+		TestEqual(TEXT("Old callback cannot hide the replacement"), HUD->TargetTransitions, TArray<bool>{true, false, true});
 	}
 	// Completing a step keeps its objective alive until the end of the frame.
 	FCountingGraph Replay;

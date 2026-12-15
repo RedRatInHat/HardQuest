@@ -401,6 +401,11 @@ private:
 	};
 	FActivation Activation() const;
 	TArray<TWeakObjectPtr<UQuestObjective>> Parts;
+	// Delivery is independent of the part's outcome. A parent may forward an optional
+	// callback on success. Interruption guarantees delivery for all remaining parts.
+	enum class EHook : uint8 { Available, Optional, Required, InCallback, Delivered };
+	EHook DeactivationHook = EHook::Available;
+	void StopTree(TOptional<EQuestObjectiveDeactivationReason> Reason);
 	UQuestStep* LiveOwner() const;
 
 	/**
