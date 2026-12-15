@@ -971,13 +971,18 @@ void UQuestManagerSubsystem::RegisterQuestlineGraph(UQuestlineGraph* Graph)
     Rewards = Graph->GetCompiledQuestlineRewards();
     // Duplicate the runtime forest only. Nodes own their instanced children, whereas
     // outcome rewards are siblings under the definition. Rewire references between roots.
+    // The archive needs a raw remap. Registration owns the entire batch until
+    // publication finishes or aborts: even the first tag listener can collect garbage.
     TMap<UObject*, UObject*> Instances;
-    auto Materialize = [this, &Instances](auto* Template)
+    TArray<TStrongObjectPtr<UObject>, TInlineAllocator<8>> Batch;
+    Batch.Reserve(Graph->GetCompiledNodes().Num());
+    auto Materialize = [this, &Instances, &Batch](auto* Template)
     {
         using T = std::remove_pointer_t<decltype(Template)>;
         if (!Template) return static_cast<T*>(nullptr);
         if (UObject** Found = Instances.Find(Template)) return CastChecked<T>(*Found);
         auto* Copy = DuplicateObject<T>(Template, this, MakeUniqueObjectName(this, Template->GetClass()));
+        Batch.Emplace(Copy);
         Copy->SetFlags(RF_Transient);
         Instances.Add(Template, Copy);
         return Copy;

@@ -344,12 +344,17 @@ void UQuestObjective::StopTree(TOptional<EQuestObjectiveDeactivationReason> Reas
 	TArray<TStrongObjectPtr<UQuestObjective>, TInlineAllocator<4>> Tree;
 	TArray<UQuestObjective*, TInlineAllocator<4>> OpenedHere;
 	Tree.Emplace(this);
+	if (bRelease)
+	{
+		// A part may stop independently. The traversal now owns its cleanup.
+		if (auto* Parent = GetTypedOuter<UQuestObjective>()) Parent->Parts.RemoveSingle(this);
+	}
 	for (int32 Index = 0; Index < Tree.Num(); ++Index)
 	{
 		auto* Objective = Tree[Index].Get();
-		for (const auto& Weak : Objective->Parts)
+		for (UQuestObjective* Child : Objective->Parts)
 		{
-			if (auto* Child = Weak.Get(); Child && !Child->bIsReleased) Tree.Emplace(Child);
+			if (IsValid(Child) && !Child->bIsReleased) Tree.Emplace(Child);
 		}
 		auto& Hook = Objective->DeactivationHook;
 		if (bInterrupted && (Hook == EHook::Available || Hook == EHook::Optional))

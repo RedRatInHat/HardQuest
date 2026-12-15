@@ -400,7 +400,12 @@ private:
 		UQuestStep* RootStep;
 	};
 	FActivation Activation() const;
-	TArray<TWeakObjectPtr<UQuestObjective>> Parts;
+
+	// An activated part belongs to its parent until release. Completion may
+	// revoke gameplay before the step's timer settles the remaining targets.
+	UPROPERTY(Transient, DuplicateTransient)
+	TArray<TObjectPtr<UQuestObjective>> Parts;
+
 	// Delivery is independent of the part's outcome. A parent may forward an optional
 	// callback on success. Interruption guarantees delivery for all remaining parts.
 	enum class EHook : uint8 { Available, Optional, Required, InCallback, Delivered };

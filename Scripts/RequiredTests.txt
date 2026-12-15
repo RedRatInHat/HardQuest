@@ -179,6 +179,9 @@ SimpleQuest.Ownership.LateObserver
 SimpleQuest.Ownership.MissingOwner
 SimpleQuest.Ownership.MixedRegistration
 SimpleQuest.Ownership.OfferAdmission
+SimpleQuest.Ownership.OperationLifetime.Composite
+SimpleQuest.Ownership.OperationLifetime.QuickStart
+SimpleQuest.Ownership.OperationLifetime.Registration
 SimpleQuest.Ownership.ReplyLifetime
 SimpleQuest.Ownership.ReplyTrace
 SimpleQuest.Ownership.RequiredProgress

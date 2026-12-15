@@ -4,6 +4,7 @@
 #include "QuickStartSaveSubsystem.h"
 
 #include "Engine/World.h"
+#include "UObject/StrongObjectPtr.h"
 #include "TimerManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "QuickStartSaveGame.h"
@@ -18,7 +19,7 @@ namespace
 	struct FQuickStartSlot
 	{
 		FString Destination;
-		UQuickStartSaveGame* Read = nullptr;
+		TStrongObjectPtr<UQuickStartSaveGame> Read;
 		bool bCanWrite = false;
 	};
 
@@ -43,7 +44,7 @@ namespace
 			if (File->Snapshot.Version >= 2 && !Owner.RemoveFromEnd(TEXT(".v2"), ESearchCase::CaseSensitive)) return Slot;
 			if (Owner.IsEmpty() || (!File->LogicalSlot.IsEmpty() && !File->LogicalSlot.Equals(Owner, ESearchCase::CaseSensitive))) return Slot;
 			if (!Name.Equals(Owner, ESearchCase::CaseSensitive)) continue;
-			Slot.Read = File;
+			Slot.Read.Reset(File);
 			if (AtDestination) Slot.bCanWrite = File->Snapshot.Version == FSimpleQuestSaveSnapshot::CurrentVersion;
 			break;
 		}
@@ -133,8 +134,10 @@ void UQuickStartSaveSubsystem::SaveForSession(const FString& SlotName, uint64 Ge
 
 void UQuickStartSaveSubsystem::RequestLoad(const FString& SlotName)
 {
-	UQuickStartSaveGame* Save = ResolveSlot(SlotName).Read;
-	if (!Save)
+	// Keep the file local through restore notifications. Only an accepted
+	// snapshot transfers ownership to the next world's delivery window.
+	const auto Save = ResolveSlot(SlotName).Read;
+	if (!Save.IsValid())
 	{
 		UE_LOG(LogSimpleQuestActivation, Warning, TEXT("RequestLoad: no save in slot '%s'."), *SlotName);
 		return;
@@ -145,7 +148,7 @@ void UQuickStartSaveSubsystem::RequestLoad(const FString& SlotName)
 	// and catch-up fires as components subscribe at spawn. Opening first would restore into a world about to be thrown
 	// away.
 	if (!USimpleQuestBlueprintLibrary::TryApplyQuestSnapshot(GetGameInstance(), Save->Snapshot, true)) return;
-	PendingRestore = Save;
+	PendingRestore = Save.Get();
 	PendingSession = GetGameInstance()->GetSubsystem<UQuestStateSubsystem>()->GetSessionGeneration();
 	ReceivingWorld.Reset();
 	DeliveredTargets.Reset();
@@ -164,7 +167,7 @@ void UQuickStartSaveSubsystem::RequestLoad(const FString& SlotName)
 
 bool UQuickStartSaveSubsystem::HasSave(const FString& SlotName) const
 {
-	return ResolveSlot(SlotName).Read != nullptr;
+	return ResolveSlot(SlotName).Read.IsValid();
 }
 
 bool UQuickStartSaveSubsystem::RegisterSaveTarget(const TScriptInterface<IQuickStartSaveTarget>& Target)
