@@ -18,7 +18,7 @@ namespace QuestPublication
             && !Name.Contains(TEXT(":")) && !Name.EndsWith(TEXT(".")) && Name == Name.TrimStartAndEnd();
     }
 
-    // Cover both images, including the marker. Staged data is evidence of ownership too.
+    // Validate both images, including the marker. Staging does not prove a write took place.
     bool DescribeBackup(const FString& Work, const FString& Token, FString& Out)
     {
         Out = Token;
@@ -51,9 +51,24 @@ namespace QuestPublication
             && Actual == Expected;
     }
 
-    bool Copy(const FString& From, const FString& To)
+    // A live file may match the staged bytes even when an external writer got there first.
+    // Record each successful operation in this transaction only. A missing or torn receipt
+    // leaves the journal and live files intact instead of claiming the ambiguous change.
+    bool Record(const FString& Receipts, const FString& Name)
     {
-        return IFileManager::Get().Copy(*To, *From, true, false, false) == COPY_OK;
+        return FFileHelper::SaveStringToFile(Name, *(Receipts / Name));
+    }
+
+    bool Recorded(const FString& Receipts, const FString& Name)
+    {
+        FString Written;
+        return FFileHelper::LoadFileToString(Written, *(Receipts / Name))
+            && Written.Equals(Name, ESearchCase::CaseSensitive);
+    }
+
+    bool Copy(const FString& From, const FString& To, bool bReplace = true)
+    {
+        return IFileManager::Get().Copy(*To, *From, bReplace, false, false) == COPY_OK;
     }
 }
 
@@ -91,24 +106,20 @@ bool FQuestExportTransaction::Acquire(FString& Error)
 bool FQuestExportTransaction::OpenForRead(FReadView& View, FString& Error)
 {
     FString Work;
-    TArray<FString> Names;
+    FChanges Changes;
     bWritable = false;
-    if (!Acquire(Error) || !Inspect(Work, Names, Error)) return false;
+    if (!Acquire(Error) || !Inspect(Work, Changes, Error)) return false;
     View = {};
     View.MarkerFolder = Work.IsEmpty() ? Dir : Work / TEXT("before");
     // Only the journal's write set is virtualized. New files are hidden until commit,
     // removed files read from the backup, unrelated files come from the live folder.
-    TSet<FString> Reserved;
-    for (const auto& Name : Names)
+    for (const auto& Pair : Changes)
     {
-        Reserved.Add(Name.ToLower());
-        const auto Prior = View.MarkerFolder / Name;
-        if (IFileManager::Get().FileExists(*Prior)) View.Paths.Add(Name, Prior);
+        const FString& Name = Pair.Value.Before;
+        if (!Name.IsEmpty()) View.Paths.Add(Name, View.MarkerFolder / Name);
     }
-    TArray<FString> Live;
-    IFileManager::Get().FindFiles(Live, *(Dir / TEXT("*")), true, false);
-    for (const auto& Name : Live)
-        if (!Reserved.Contains(Name.ToLower())) View.Paths.Add(Name, Dir / Name);
+    for (const auto& Name : QuestExportFilesIn(Dir))
+        if (!Changes.Contains(Name.ToLower())) View.Paths.Add(Name, Dir / Name);
     return true;
 }
 
@@ -128,7 +139,60 @@ FQuestExportTransaction::~FQuestExportTransaction()
     }
 }
 
-bool FQuestExportTransaction::Inspect(FString& Work, TArray<FString>& Names, FString& Error) const
+bool FQuestExportTransaction::IndexFiles(const TArray<FString>& Before, const TArray<FString>& Next,
+    bool bHadMarker, FChanges& Changes, FString& Error) const
+{
+    auto Index = [&](const TArray<FString>& Files, FString FFileChange::* Field)
+    {
+        for (const FString& Name : Files)
+        {
+            auto& Slot = Changes.FindOrAdd(Name.ToLower()).*Field;
+            if (!QuestPublication::ValidName(Name) || !Slot.IsEmpty() || IFileManager::Get().DirectoryExists(*(Dir / Name)))
+            {
+                Error = TEXT("Invalid or ambiguous export name: ") + Name;
+                return false;
+            }
+            Slot = Name;
+        }
+        return true;
+    };
+    if (!Index(Before, &FFileChange::Before) || !Index(Next, &FFileChange::Next)) return false;
+    if (IFileManager::Get().DirectoryExists(*(Dir / GQuestExportMarkerName))) return false;
+    auto& Marker = Changes.Add(GQuestExportMarkerName);
+    if (bHadMarker) Marker.Before = GQuestExportMarkerName;
+    Marker.Next = GQuestExportMarkerName;
+    for (const auto& Name : QuestExportFilesIn(Dir))
+    {
+        auto* Entry = Changes.Find(Name.ToLower());
+        if (!Entry) continue;
+        if (!Entry->Live.IsEmpty())
+        {
+            Error = TEXT("Conflicting export names: ") + Entry->Live + TEXT(", ") + Name;
+            return false;
+        }
+        Entry->Live = Name;
+    }
+    return true;
+}
+
+FQuestExportTransaction::FFileChange::EState FQuestExportTransaction::FFileChange::Inspect(
+    const FString& Dir, const FString& Work) const
+{
+    if (Live.IsEmpty())
+    {
+        const bool bRetired = ChangesName() && (Before.IsEmpty() || QuestPublication::Recorded(Work / TEXT("retired"), Before));
+        return bRetired ? EState::Missing : EState::Conflict;
+    }
+    const auto Current = Dir / Live;
+    if (Live.Equals(Before, ESearchCase::CaseSensitive) && QuestPublication::MatchesImage(Current, Work / TEXT("before") / Before))
+        return EState::Original;
+    if (Live.Equals(Next, ESearchCase::CaseSensitive) && QuestPublication::Recorded(Work / TEXT("published"), Next)
+        && QuestPublication::MatchesImage(Current, Work / TEXT("next") / Next))
+        return EState::Staged;
+    return EState::Conflict;
+}
+
+bool FQuestExportTransaction::Inspect(FString& Work, FChanges& Changes, FString& Error) const
 {
     IFileManager& IO = IFileManager::Get();
     if (!IO.FileExists(*Journal)) return true;
@@ -146,21 +210,15 @@ bool FQuestExportTransaction::Inspect(FString& Work, TArray<FString>& Names, FSt
     FString Manifest, Observed;
     if (!FFileHelper::LoadFileToString(Manifest, *(Work / TEXT("ready"))) ||
         !QuestPublication::DescribeBackup(Work, Token, Observed) || !Observed.Equals(Manifest, ESearchCase::CaseSensitive)) return false;
-    Names = QuestExportFilesIn(Before);
-    Names.Remove(GQuestExportMarkerName);
-    for (const FString& File : Next.Files) Names.AddUnique(File);
-    for (const FString& File : Names) if (!QuestPublication::ValidName(File)) return false;
-    Names.Add(GQuestExportMarkerName);
-    // Reject the whole recovery before the first write if any destination belongs to someone else.
-    for (const FString& Name : Names)
+    auto Prior = QuestExportFilesIn(Before);
+    const bool bHadMarker = Prior.Remove(GQuestExportMarkerName) > 0;
+    if (!IndexFiles(Prior, Next.Files, bHadMarker, Changes, Error)) return false;
+    // No partial rollback when any live file conflicts with the journal.
+    for (const auto& Pair : Changes)
     {
-        const auto Current = Dir / Name;
-        if (!QuestPublication::MatchesImage(Current, Before / Name) &&
-            !QuestPublication::MatchesImage(Current, Work / TEXT("next") / Name))
-        {
-            Error = TEXT("Recovery conflict at ") + Current + TEXT(". Keep the edits and the journal at ") + Journal;
-            return false;
-        }
+        if (Pair.Value.Inspect(Dir, Work) != FFileChange::EState::Conflict) continue;
+        Error = TEXT("Recovery conflict at ") + (Dir / Pair.Key) + TEXT(". Keep the edits and the journal at ") + Journal;
+        return false;
     }
     Error.Reset();
     return true;
@@ -169,23 +227,21 @@ bool FQuestExportTransaction::Inspect(FString& Work, TArray<FString>& Names, FSt
 bool FQuestExportTransaction::RollBack(FString& Error)
 {
     FString Work;
-    TArray<FString> Names;
-    if (!Inspect(Work, Names, Error)) return false;
+    FChanges Changes;
+    if (!Inspect(Work, Changes, Error)) return false;
     if (Work.IsEmpty()) return true;
     Error = TEXT("Recovery incomplete. Keep ") + Journal;
     auto& IO = IFileManager::Get();
     const FString Before = Work / TEXT("before");
-    for (const FString& File : Names)
+    for (const auto& Pair : Changes)
     {
-        const FString Saved = Before / File;
-        const FString Dest = Dir / File;
-        if (QuestPublication::MatchesImage(Dest, Saved)) continue;
-        if (!QuestPublication::MatchesImage(Dest, Work / TEXT("next") / File)) return false;
-        if (IO.FileExists(*Saved))
-        {
-            if (!QuestPublication::Copy(Saved, Dest)) return false;
-        }
-        else if (!IO.Delete(*Dest, false, false, true)) return false;
+        const auto& File = Pair.Value;
+        using EState = FFileChange::EState;
+        const auto State = File.Inspect(Dir, Work);
+        if (State == EState::Conflict) return false;
+        if (State == EState::Original) continue;
+        if (State == EState::Staged && File.ChangesName() && !IO.Delete(*(Dir / File.Live), true, false, true)) return false;
+        if (!File.Before.IsEmpty() && !QuestPublication::Copy(Before / File.Before, Dir / File.Before, !File.ChangesName())) return false;
     }
     if (!IO.Delete(*Journal, true)) return false;
     IO.DeleteDirectory(*Work, false, true);
@@ -203,23 +259,18 @@ bool FQuestExportTransaction::Publish(const TMap<FString, FString>& Files, const
         return false;
     }
     bWritable = false; // Publishing consumes this one validated writer lease.
-    TSet<FString> Owned, Output;
-    for (const FString& Name : Old.Files)
-    {
-        if (!QuestPublication::ValidName(Name)) { Error = TEXT("Invalid marker entry: ") + Name; return false; }
-        Owned.Add(Name.ToLower());
-    }
     Files.GetKeys(Next.Files);
     Next.Files.Sort();
-    for (const FString& Name : Next.Files)
+    FChanges Changes;
+    if (!IndexFiles(Old.Files, Next.Files, IO.FileExists(*(Dir / GQuestExportMarkerName)), Changes, Error)) return false;
+    for (const auto& Pair : Changes)
     {
-        if (!QuestPublication::ValidName(Name) || Output.Contains(Name.ToLower()) ||
-            IO.DirectoryExists(*(Dir / Name)) || (IO.FileExists(*(Dir / Name)) && !Owned.Contains(Name.ToLower())))
+        const auto& File = Pair.Value;
+        if (!File.Live.IsEmpty() && !File.Live.Equals(File.Before, ESearchCase::CaseSensitive))
         {
-            Error = TEXT("Invalid or unowned destination: ") + Name;
+            Error = TEXT("Unowned export destination: ") + File.Live;
             return false;
         }
-        Output.Add(Name.ToLower());
     }
 
     const FString Token = FGuid::NewGuid().ToString();
@@ -229,14 +280,16 @@ bool FQuestExportTransaction::Publish(const TMap<FString, FString>& Files, const
     if (IO.DirectoryExists(*Work) || !IO.MakeDirectory(*Before, true)) return false;
     bool bPrepared = false;
     ON_SCOPE_EXIT { if (!bPrepared) IO.DeleteDirectory(*Work, false, true); };
+    const FString Retired = Work / TEXT("retired"), Published = Work / TEXT("published");
+    if (!IO.MakeDirectory(*Retired, true) || !IO.MakeDirectory(*Published, true)) return false;
     FString Why;
     if (!QuestDataFormatIO::WriteFilesToFolder(Files, After, Why) || !WriteQuestExportMarker(After, Next)) return false;
-    TArray<FString> Previous = Old.Files;
-    Previous.Add(GQuestExportMarkerName);
-    for (const FString& Name : Previous)
+    for (const auto& Pair : Changes)
     {
+        const FString& Name = Pair.Value.Live;
+        if (Name.IsEmpty()) continue;
         const FString File = Dir / Name;
-        if (IO.FileExists(*File) && (IO.IsReadOnly(*File) || !QuestPublication::Copy(File, Before / Name))) return false;
+        if (IO.IsReadOnly(*File) || !QuestPublication::Copy(File, Before / Name)) return false;
     }
     const FString Ready = Work / TEXT("ready");
     FString Manifest;
@@ -253,8 +306,10 @@ bool FQuestExportTransaction::Publish(const TMap<FString, FString>& Files, const
     Removed = 0;
     for (const FString& Name : Old.Files)
     {
-        if (!IO.FileExists(*(Dir / Name))) continue;
-        if (!Output.Contains(Name.ToLower()) && !IO.Delete(*(Dir / Name), true)) return Abort();
+        const auto& File = Changes.FindChecked(Name.ToLower());
+        if (File.Live.IsEmpty()) continue;
+        if (File.ChangesName() && (File.Inspect(Dir, Work) != FFileChange::EState::Original ||
+            !IO.Delete(*(Dir / Name), true) || !QuestPublication::Record(Retired, Name))) return Abort();
         ++Removed;
     }
     TArray<FString> Ordered = Next.Files;
@@ -265,7 +320,12 @@ bool FQuestExportTransaction::Publish(const TMap<FString, FString>& Files, const
         if (Interrupt && Interrupt(Index)) return false;
 #endif
         const FString& Name = Ordered[Index];
-        if (!QuestPublication::Copy(After / Name, Dir / Name)) return Abort();
+        const auto& File = Changes.FindChecked(Name.ToLower());
+        // The exporter lease cannot exclude changes made by an external editor.
+        const bool bReplace = !File.Live.IsEmpty() && !File.ChangesName();
+        if (bReplace && File.Inspect(Dir, Work) != FFileChange::EState::Original) return Abort();
+        if (!QuestPublication::Copy(After / Name, Dir / Name, bReplace) ||
+            !QuestPublication::Record(Published, Name)) return Abort();
     }
     if (!IO.Delete(*Journal, true)) return Abort();
     bPrepared = false;

@@ -29,6 +29,17 @@ private:
     bool bHeld = false;
     bool bWritable = false;
     bool Acquire(FString& Error);
-    bool Inspect(FString& Work, TArray<FString>& Names, FString& Error) const;
+    // One collision key per destination. Each image retains the exact on-disk spelling.
+    struct FFileChange
+    {
+        FString Before, Next, Live;
+        enum class EState { Original, Staged, Missing, Conflict };
+        EState Inspect(const FString& Dir, const FString& Work) const;
+        bool ChangesName() const { return !Before.Equals(Next, ESearchCase::CaseSensitive); }
+    };
+    using FChanges = TMap<FString, FFileChange>;
+    bool IndexFiles(const TArray<FString>& Before, const TArray<FString>& Next,
+        bool bHadMarker, FChanges& Changes, FString& Error) const;
+    bool Inspect(FString& Work, FChanges& Changes, FString& Error) const;
     bool RollBack(FString& Error);
 };

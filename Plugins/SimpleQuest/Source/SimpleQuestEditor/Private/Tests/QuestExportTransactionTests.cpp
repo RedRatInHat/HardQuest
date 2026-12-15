@@ -61,6 +61,76 @@ bool FQuestExportTransactionContract::RunTest(const FString& Format)
     TMap<FString,FString> Original;
     FString Error;
     if (!QuestDataFormatIO::ReadFilesFromFolder(Dir, Format.ToLower(), Original, Error)) return false;
+    // T11. Inspect directory entries to distinguish spellings even on a case-insensitive host.
+    {
+        const FString Folder = Root / TEXT("CaseChange");
+        const FString Lower = TEXT("chapter.") + Format.ToLower(), Upper = TEXT("Chapter.") + Format.ToLower();
+        auto ExistsExactly = [&](const FString& Expected)
+        {
+            return QuestExportFilesIn(Folder).ContainsByPredicate([&](const FString& Name)
+            {
+                return Name.Equals(Expected, ESearchCase::CaseSensitive);
+            });
+        };
+        FQuestExportMarker Prior = Previous;
+        Prior.Files = { Lower };
+        if (!Write(Folder / Lower, TEXT("original")) || !WriteQuestExportMarker(Folder, Prior)) return false;
+        int32 Removed = 0;
+        const TMap<FString, FString> NextFiles{{Upper, TEXT("new")}};
+        for (int32 Stop : {0, 1, -1})
+        {
+            FQuestExportTransaction Writer(Folder);
+            if (!TestTrue(TEXT("Reopen after interrupted rename"), Writer.Open(Error))) return false;
+            FString Saved;
+            TestTrue(TEXT("Rollback restores original spelling and contents"), ExistsExactly(Lower) && !ExistsExactly(Upper)
+                && FFileHelper::LoadFileToString(Saved, *(Folder / Lower)) && Saved == TEXT("original"));
+            FQuestExportMarker Next = Prior;
+            Writer.Interrupt = [&](int32 Index)
+            {
+                if (Index == 0) TestFalse(TEXT("Retire the prior spelling before writing a different one"), ExistsExactly(Lower));
+                return Index == Stop;
+            };
+            TestEqual(TEXT("Only uninterrupted rename succeeds"), Writer.Publish(NextFiles, Prior, Next, Removed, Error), Stop < 0);
+        }
+        FString Value;
+        TestTrue(TEXT("A case change publishes exactly one new name"), !ExistsExactly(Lower) && ExistsExactly(Upper)
+            && FFileHelper::LoadFileToString(Value, *(Folder / Upper)) && Value == TEXT("new"));
+    }
+    // T11. A different editor can create or edit the destination after staging.
+    for (const bool Existing : {false, true})
+    for (const bool SameBytes : {false, true})
+    {
+        const FString Folder = Root / (Existing ? TEXT("Edited") : TEXT("Created")) / (SameBytes ? TEXT("Same") : TEXT("Different"));
+        const FString External = SameBytes ? TEXT("export") : TEXT("author edit");
+        const FString Name = TEXT("shared.") + Format.ToLower();
+        const FString Path = Folder / Name;
+        FQuestExportMarker Prior = Previous;
+        Prior.Files.Reset();
+        if (Existing)
+        {
+            Prior.Files.Add(Name);
+            if (!Write(Path, TEXT("original")) || !WriteQuestExportMarker(Folder, Prior)) return false;
+        }
+        {
+            FQuestExportTransaction Writer(Folder);
+            if (!Writer.Open(Error)) return false;
+            FQuestExportMarker Next = Prior;
+            Writer.Interrupt = [&](int32 Index)
+            {
+                if (Index == 0) TestTrue(TEXT("External write succeeded"), Write(Path, External));
+                return Index == 1;
+            };
+            int32 Removed = 0;
+            TestFalse(TEXT("Conflicting export cannot complete"), Writer.Publish({{Name, TEXT("export")}}, Prior, Next, Removed, Error));
+        }
+        FQuestExportTransaction Retry(Folder);
+        FString Value;
+        const FString Scenario = FString::Printf(TEXT("%s, %s bytes"), Existing ? TEXT("edited") : TEXT("created"),
+            SameBytes ? TEXT("same") : TEXT("different"));
+        TestFalse(Scenario + TEXT(": keep recovery evidence during conflict"), Retry.Open(Error));
+        TestTrue(Scenario + TEXT(": a late author edit survives publication and recovery"),
+            FFileHelper::LoadFileToString(Value, *Path) && Value.Equals(External, ESearchCase::CaseSensitive));
+    }
     TMap<FString,FString> Changed = Original;
     Changed.Add(TEXT("added.") + Format.ToLower(), TEXT("added"));
     for (auto& Pair : Changed) Pair.Value += TEXT(" modified");
