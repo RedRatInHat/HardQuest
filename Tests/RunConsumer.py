@@ -8,6 +8,27 @@ import shutil
 import subprocess
 
 
+# Fingerprint the original source inputs even on a provisioned stand without .git.
+REFERENCE_COMMIT = "4b6687d9fb456a2d80bf479bd545075210b534cb"
+REFERENCE_SOURCES = "11b85a68c2623f1b939d5ab15f153a074a4ba387767f014c1c87c0b942d0b381"
+
+
+def reference_sources(project):
+    root = project.parent
+    sources = [project, *(root / "Source").rglob("*")]
+    for name in ("SimpleCore", "SimpleUI", "SimpleQuest"):
+        plugin = root / "Plugins" / name
+        sources.extend(plugin.glob("*.uplugin"))
+        sources.extend((plugin / "Source").rglob("*"))
+    paths = sorted(path.relative_to(root).as_posix() for path in sources if path.is_file())
+    result = hashlib.sha256()
+    for name in paths:
+        result.update(name.encode() + b"\0")
+        data = (root / name).read_bytes().replace(b"\r\n", b"\n")
+        result.update(hashlib.sha256(data).digest())
+    return result.hexdigest()
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -19,6 +40,9 @@ def main():
     args = parser.parse_args()
     if args.original.samefile(args.candidate):
         parser.error("Supply separate original and candidate projects")
+    original = reference_sources(args.original)
+    if original != REFERENCE_SOURCES:
+        parser.error(f"Expected the original sources from {REFERENCE_COMMIT}, got SHA-256 {original}")
     source = Path(__file__).resolve().parent / "QuestCompatibility"
     for project in (args.original, args.candidate):
         installed = project.parent / "Plugins" / source.name
@@ -27,6 +51,9 @@ def main():
                 parser.error(f"Consumer source differs in {project}: {path.name}")
 
     args.output.mkdir(parents=True, exist_ok=False)
+    (args.output / "reference.json").write_text(json.dumps({
+        "commit": REFERENCE_COMMIT, "sources": original
+    }, indent=2))
     expected = {"Compatibility.Quest.External", "Compatibility.Quest.Blueprint", "Compatibility.Quest.OfferOrder",
                 "Compatibility.Quest.Format"}
     files = ("QuestConsumer/BP_Consumer.uasset", "QuestConsumer/BP_Forward.uasset",

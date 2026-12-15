@@ -1,6 +1,6 @@
 # External compatibility check
 
-The consumer uses only installed plugin headers. The same module must build and link in both demo projects. The reference is TheGeebus/SimpleQuest at `5891b7f9`. Use separate project directories and the same engine version.
+The consumer uses only installed plugin headers. The same module must build and link in both demo projects. The reference is TheGeebus/SimpleQuest at [`4b6687d9`](https://github.com/TheGeebus/SimpleQuest/tree/4b6687d9fb456a2d80bf479bd545075210b534cb). Use separate project directories and the same engine version.
 
 1. Copy the `QuestCompatibility` directory under `Plugins` in each demo project. Use the same sources in both. Keep the probe outside the distributed plugins.
 2. Build both SimpleQuestDemoEditor targets in Development. A compile or link error in either consumer fails this check.
@@ -9,6 +9,8 @@ The consumer uses only installed plugin headers. The same module must build and 
 ```powershell
 python Tests/RunConsumer.py --editor "$Engine/Binaries/Win64/UnrealEditor-Cmd.exe" --original "$Original/SimpleQuestDemo.uproject" --candidate "$Candidate/SimpleQuestDemo.uproject" --output "$Results/consumer"
 ```
+
+Before launching the editor, the runner checks the original project descriptor, demo sources, and the descriptors and sources of SimpleCore, SimpleUI and SimpleQuest. It records the reference commit and source digest in `reference.json`. The digest includes sorted project-relative UTF-8 paths, a zero byte and the SHA-256 of each file with LF line endings. This verifies source inputs only. Rebuild the targets after switching revisions.
 
 The original writes three Blueprints and two v1 snapshots. Two fresh editor processes load separate copies. The runner checks the required test names, results and SHA-256 of all five files in each process.
 
