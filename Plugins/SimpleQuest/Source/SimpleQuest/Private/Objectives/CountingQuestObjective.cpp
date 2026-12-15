@@ -6,6 +6,12 @@
 #include "Quests/Types/QuestObjectiveActivationParams.h"
 
 
+UCountingQuestObjective::UCountingQuestObjective(const FObjectInitializer& ObjectInitializer)
+    : Super(ObjectInitializer)
+{
+    ProgressPolicy = EQuestProgressPolicy::Required;
+}
+
 void UCountingQuestObjective::OnObjectiveActivated_Implementation(const FQuestObjectiveAuthoredConfig& Authored, const FQuestObjectiveRuntimeContext& Runtime)
 {
 	Super::OnObjectiveActivated_Implementation(Authored, Runtime);

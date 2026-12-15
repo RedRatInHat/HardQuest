@@ -70,5 +70,6 @@ protected:
 
 private:
 	friend class UQuestManagerSubsystem;
+	TSet<FDelegateHandle> RewardSubscriptions;
 	bool ListensTo(FGameplayTag Type) const;
 };

@@ -81,7 +81,7 @@ Refusal history belongs to the session. Once all required work has been claimed,
 
 A publication snapshots its candidates and checks each handle again before dispatch. Removing a listener takes effect immediately. New subscriptions participate in the next publication, including a nested one. One object and method normally receive one eligible delivery. Use `SubscribeMessageForRole` when the same handler represents independent roles. With `bAllChannels`, this rule applies per unique input channel.
 
-Fact and quest observers reconcile subscriptions before replaying current state (HQ-OWNER). Keep unchanged handles and install every requested key before the first callback. Each collection owns its own registration pass. Deliver initial state only while the pass and the individual handle are still current. A live publication supersedes queued replay for that key. See `SimpleCore.Signal.Observer.ReRegister` and `SimpleQuest.Observer.RemoveDuringRegistration`.
+Fact and quest observers reconcile subscriptions before replaying current state (HQ-OWNER). Explicit registration reuses live handles, replaces missing subscriptions and installs every requested key before the first callback. Unsubscribing during a callback takes effect until the next explicit registration. Each collection owns its own registration pass. Deliver initial state only while the pass and the individual handle are still current. A live publication supersedes queued replay for that key. See `SimpleCore.Signal.Observer.ReRegister` and `SimpleQuest.Observer.RemoveDuringRegistration`.
 
 ### Text queues (SimpleUI)
 

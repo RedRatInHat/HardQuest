@@ -16,8 +16,8 @@ void UQuestRewardRecipientComponent::BeginPlay()
 	if (SignalSubsystem)
 		for (const auto& Pair : ReactsToRewardTypes)
 			if (Pair.Key.IsValid())
-				SignalSubsystem->SubscribeMessage<FQuestRewardGrantedEvent>(Pair.Key, this,
-					&UQuestRewardRecipientComponent::HandleRewardGranted, Pair.Value.Routing);
+				RewardSubscriptions.Add(SignalSubsystem->SubscribeMessage<FQuestRewardGrantedEvent>(Pair.Key, this,
+					&UQuestRewardRecipientComponent::HandleRewardGranted, Pair.Value.Routing));
 	if (auto* GI = GetWorld()->GetGameInstance())
 		if (auto* Manager = GI->GetSubsystem<UQuestManagerSubsystem>()) Manager->RegisterRecipient(*this, true);
 }
@@ -27,6 +27,7 @@ void UQuestRewardRecipientComponent::EndPlay(const EEndPlayReason::Type EndPlayR
 	if (auto* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr)
 		if (auto* Manager = GI->GetSubsystem<UQuestManagerSubsystem>()) Manager->RegisterRecipient(*this, false);
 	if (SignalSubsystem) SignalSubsystem->UnsubscribeListener(this);
+	RewardSubscriptions.Reset();
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -46,13 +47,7 @@ void UQuestRewardRecipientComponent::HandleRewardGranted(FGameplayTag Channel, c
 
 bool UQuestRewardRecipientComponent::ListensTo(FGameplayTag Type) const
 {
-	for (const auto& Pair : ReactsToRewardTypes)
-	{
-		const auto Mode = Pair.Value.Routing;
-		if (Type == Pair.Key || (FSignalRoutingDefaults::IncludesDescendants(Mode) && Type.MatchesTag(Pair.Key)) ||
-			(FSignalRoutingDefaults::IncludesAncestors(Mode) && Pair.Key.MatchesTag(Type))) return true;
-	}
-	return false;
+	return SignalSubsystem && SignalSubsystem->HasChannelRoute(Type, RewardSubscriptions);
 }
 
 bool UQuestRewardRecipientComponent::ApplyQuestReward_Implementation(const FQuestRewardContext& Grant)

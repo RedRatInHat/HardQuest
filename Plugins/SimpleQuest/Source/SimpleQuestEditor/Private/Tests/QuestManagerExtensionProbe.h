@@ -55,6 +55,7 @@ public:
 		Filtered.Remove(Exclude);
 		return Filtered;
 	}
+	TFunction<void()> BeforeActivate;
 	TFunction<void()> BeforeStash;
 	TFunction<void()> AfterStash;
 	mutable TFunction<void()> AfterDeferred;
@@ -96,6 +97,7 @@ protected:
 		bool bBypassPrerequisites) override
 	{
 		Calls.Add(TEXT("ActivateNodeByTag"));
+		if (BeforeActivate) { auto Callback = MoveTemp(BeforeActivate); Callback(); }
 		Super::ActivateNodeByTag(NodeTagName, Provenance, IncomingOutcomeTag, IncomingSourceTag, bBypassGiverGate, bAdjustPolicy ? !bBypassPrerequisites : bBypassPrerequisites);
 	}
 	FQuestAdvancementHold HoldQuestAdvancement(FGameplayTag QuestTag, FName Reason, bool bHoldDeactivation) override

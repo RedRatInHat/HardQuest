@@ -130,6 +130,14 @@ void USimpleCoreObserverComponent::UnregisterSingleObservedFact(const FGameplayT
 	UnsubscribeHandlesForTag(SubscriptionHandlesByFact, FactTag);
 }
 
+bool USimpleCoreObserverComponent::HasLiveSubscriptions(FGameplayTag Key, const TArray<FDelegateHandle>* Handles) const
+{
+	if (!SignalSubsystem || !Handles) return false;
+	for (const auto Handle : *Handles)
+		if (!SignalSubsystem->IsSubscribed(Key, Handle)) return false;
+	return true;
+}
+
 int32 USimpleCoreObserverComponent::UnsubscribeHandlesForTag(TMap<FGameplayTag, TArray<FDelegateHandle>>& Registry, const FGameplayTag& Tag)
 {
 	TArray<FDelegateHandle> Handles;

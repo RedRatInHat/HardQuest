@@ -538,7 +538,7 @@ private:
 	{
 		TSet<TWeakObjectPtr<const UQuestObjective>> Owners;
 		// Pair the physical disable with the listeners that received the first enable.
-		TFunction<void(UObject*)> Disable;
+		TFunction<void(UObject*, const UQuestObjective&)> Disable;
 	};
 	TMap<TWeakObjectPtr<UObject>, FTargetUse> TargetOwners;
 	friend class UQuestObjective;

@@ -126,6 +126,8 @@ public:
         void(ListenerType::* Function)(FGameplayTag, const T&, PayloadTypes...),
         ESignalRoutingMode Routing = FSignalRoutingDefaults::HierarchicalSubscribe, PayloadTypes... Payload);
 
+    /** Would this channel reach any of these live subscriptions, before payload filtering? */
+    bool HasChannelRoute(FGameplayTag Channel, const TSet<FDelegateHandle>& Handles) const;
     bool IsSubscribed(FGameplayTag Channel, FDelegateHandle Handle) const;
 
     /**
@@ -257,6 +259,7 @@ private:
     void DispatchOnChannels(const TArray<FGameplayTag>& Channels, const FInstancedStruct& Payload, bool bAllChannels,
 		TFunctionRef<bool()> IsCurrent = [] { return true; });
 
+    void VisitChannelRoutes(FGameplayTag Actual, TFunctionRef<void(FGameplayTag, const FSignalSubscriberRecord&)> Visit) const;
     TMap<FGameplayTag, TArray<FSignalSubscriberRecord>> ChannelSubscribers;
     bool bIsShuttingDown = false;
 };

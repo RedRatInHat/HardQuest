@@ -117,7 +117,7 @@ Call `CompleteObjectiveWithOutcome(OutcomeTag)` from `TryCompleteObjective` (or 
 
 ## Save/load hooks
 
-Declare `GetProgressPolicy()` or set `ProgressPolicy` in the class defaults. Choose `Stateless` for an objective without durable data, `Required` for intermediate progress, or `BlockCapture` when progress cannot be reconstructed. A required snapshot needs `bHasState` and must pass `AcceptsProgress`. Validate the actual set of target identities before restoring a partition of completed and pending targets.
+Declare `GetProgressPolicy()` or set `ProgressPolicy` in the class defaults. Choose `Stateless` for an objective without durable data, `Required` for intermediate progress, or `BlockCapture` when progress cannot be reconstructed. `UCountingQuestObjective` defaults to `Required` and honors the class default selected by a subclass. A required snapshot needs `bHasState` and must pass `AcceptsProgress`. Validate the actual set of target identities before restoring a partition of completed and pending targets.
 
 C++ implementations of the Blueprint native events use these hooks.
 

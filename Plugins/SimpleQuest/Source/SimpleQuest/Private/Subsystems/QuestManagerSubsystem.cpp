@@ -220,12 +220,13 @@ EQuestGrantResult UQuestManagerSubsystem::DeliverReward(FRewardAuthority, FQuest
     TWeakObjectPtr<UQuestRewardRecipientComponent> Handler;
     const auto Present = [&](const TWeakObjectPtr<UQuestRewardRecipientComponent>& Candidate)
     {
-        return Candidate.IsValid() && Candidate->IsRegistered() && Candidate->GetWorld() == GetWorld() && Recipients.Contains(Candidate);
+        return Candidate.IsValid() && Candidate->IsRegistered() && Candidate->GetWorld() == GetWorld()
+            && Recipients.Contains(Candidate) && Candidate->ListensTo(Grant.RewardType);
     };
     // Match once. A Blueprint predicate may unregister a peer or replace the session.
     for (const auto& Candidate : Recipients.Array())
     {
-        if (!Present(Candidate) || !Candidate->ListensTo(Grant.RewardType)) continue;
+        if (!Present(Candidate)) continue;
         const bool Matches = Candidate->DoesRewardTargetMe(Grant);
         if (!Current()) return EQuestGrantResult::Superseded;
         if (Matches && Present(Candidate)) Observers.Add(Candidate);
@@ -2309,8 +2310,10 @@ bool UQuestManagerSubsystem::CaptureObligations(FSimpleQuestSaveSnapshot& Out) c
         if (Live && !Completing && Step)
         {
             const auto* Objective = Step->GetLiveObjective();
-            if (!Objective || Objective->GetProgressPolicy() == EQuestProgressPolicy::BlockCapture) return false;
-            Work.bRequiresProgress = Objective->GetProgressPolicy() == EQuestProgressPolicy::Required;
+            if (!Objective) return false;
+            const EQuestProgressPolicy Policy = Objective->GetProgressPolicy();
+            if (Policy == EQuestProgressPolicy::BlockCapture) return false;
+            Work.bRequiresProgress = Policy == EQuestProgressPolicy::Required;
         }
     }
     // The virtual contract chooses the roots. Only live obligations restrict that choice.
@@ -3766,7 +3769,9 @@ void UQuestManagerSubsystem::ActivateWithContext(FName NodeTagName, EQuestActiva
     FQuestObjectiveRuntimeContext Context, FName SourceTagName, bool bBypassGiverGate, bool bBypassPrerequisites)
 {
     Context.Provenance = Provenance;
-    const FQuestActivationRequest Request{NodeTagName, MoveTemp(Context), SourceTagName, bBypassGiverGate, bBypassPrerequisites};
+    UQuestNodeBase* Target = LoadedNodeInstances.FindRef(NodeTagName);
+    const FQuestActivationRequest Request{NodeTagName, MoveTemp(Context), SourceTagName, bBypassGiverGate,
+        bBypassPrerequisites, CaptureRun(Target ? GetRunRoot(*Target) : nullptr, Target)};
     TGuardValue<const FQuestActivationRequest*> Dispatch(DispatchingActivation, &Request);
     ActivateNodeByTag(NodeTagName, Provenance, Request.Context.IncomingOutcomeTag, SourceTagName,
         bBypassGiverGate, bBypassPrerequisites);
@@ -3814,7 +3819,11 @@ void UQuestManagerSubsystem::ActivateNodeByTag(FName NodeTagName, EQuestActivati
     const bool bMatchesDispatch = Dispatched && Dispatched->NodeTagName == NodeTagName
         && Dispatched->Context.Provenance == Provenance && Dispatched->Context.IncomingOutcomeTag == IncomingOutcomeTag
         && Dispatched->SourceTagName == IncomingSourceTag; // Policy flags may change in an override.
-    FQuestObjectiveRuntimeContext Context = bMatchesDispatch ? Dispatched->Context : FQuestObjectiveRuntimeContext{};
+    // An override can end the run before calling Super. Honor the explicit call, but only
+    // carry implicit parameters across the virtual boundary for the original destination.
+    const bool bInheritContext = bMatchesDispatch && Dispatched->Destination.Node.Get() == Instance
+        && IsCurrentRun(Dispatched->Destination);
+    FQuestObjectiveRuntimeContext Context = bInheritContext ? Dispatched->Context : FQuestObjectiveRuntimeContext{};
     TGuardValue<const FQuestActivationRequest*> ClearDispatch(DispatchingActivation, bMatchesDispatch ? nullptr : Dispatched);
     Context.Provenance = Provenance;
     Context.IncomingOutcomeTag = IncomingOutcomeTag;

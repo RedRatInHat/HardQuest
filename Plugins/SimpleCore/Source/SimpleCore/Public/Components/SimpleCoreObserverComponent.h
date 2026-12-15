@@ -222,6 +222,8 @@ protected:
 	};
 	FRegistrationPass FactPass;
 
+	bool HasLiveSubscriptions(FGameplayTag Key, const TArray<FDelegateHandle>* Handles) const;
+
 	// Finish installing the entire set before any initial delivery. The ticket
 	// belongs to one subscription, even if a callback removes and re-adds a key.
 	template<class Settings, class Remove, class Install, class Replay>
@@ -237,7 +239,8 @@ protected:
 		for (auto Key : Previous)
 		{
 			const auto* Value = Desired.Find(Key);
-			if (!Value || !Settings::StaticStruct()->CompareScriptStruct(Value, Installed.Find(Key), 0)) Unbind(Key);
+			if (!Value || !Settings::StaticStruct()->CompareScriptStruct(Value, Installed.Find(Key), 0)
+				|| !HasLiveSubscriptions(Key, Handles.Find(Key))) Unbind(Key);
 			if (!bRegistered || Pass.Generation != Generation) return;
 		}
 		TArray<TPair<FGameplayTag,FDelegateHandle>> Tickets;
@@ -253,7 +256,7 @@ protected:
 		{
 			if (!bRegistered || Pass.Generation != Generation) return;
 			const auto* Current = Handles.Find(Ticket.Key);
-			if (!Current || !Current->Contains(Ticket.Value)) continue;
+			if (!Current || !Current->Contains(Ticket.Value) || !HasLiveSubscriptions(Ticket.Key, Current)) continue;
 			const Settings Copy = Installed.FindChecked(Ticket.Key);
 			Deliver(Ticket.Key, Copy, Ticket.Value);
 		}

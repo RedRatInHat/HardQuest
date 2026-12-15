@@ -3505,6 +3505,13 @@ bool FQuestFactReplay::RunTest(const FString&)
 		TestEqual(TEXT("All keys listened before replay"), Watch->RemovedFacts.Num(), Change ? 1 : 0);
 		for (auto Tag : {A,B}) Facts->ClearFact(Tag);
 		TestEqual(TEXT("One loss per key"), Watch->RemovedFacts.Num(), 2);
+		// T07. The public bus may retire the binding independently of the component.
+		auto* Signals = Game.Instance->GetSubsystem<USignalSubsystem>();
+		TestTrue(TEXT("Remove live observer through the channel"), Signals->UnsubscribeFromChannel(A, Component) > 0);
+		Component->RegisterFactObserver();
+		Watch->AddedFacts.Reset();
+		Facts->AddFact(A);
+		TestEqual(TEXT("Explicit registration restores exactly one live delivery"), Watch->AddedFacts.Num(), 1);
 	}
 	return !HasAnyErrors();
 }
@@ -3611,7 +3618,15 @@ bool FQuestCaptureMutation::RunTest(const FString&)
 	auto Capture = [&] { return USimpleQuestBlueprintLibrary::TryCaptureWithoutAdvancing(Game.World, Data); };
 	TestTrue(TEXT("A mutation invalidates the candidate"), Capture() != EQuestSnapshotCaptureResult::Captured);
 	TestTrue(TEXT("Refused snapshot cannot be written"), Facts->HasFact(Fact) && Data.Version == FSimpleQuestSaveSnapshot::InvalidVersion);
-	return TestTrue(TEXT("A retry captures the coherent state"), Capture() == EQuestSnapshotCaptureResult::Captured && Data.WorldFacts.Contains(Fact));
+	if (!TestTrue(TEXT("A retry captures the coherent state"), Capture() == EQuestSnapshotCaptureResult::Captured && Data.WorldFacts.Contains(Fact))) return false;
+	// T09. Same live objective, same counters, different author policy.
+	TestTrue(TEXT("Counters require progress by default"), Objective->GetProgressPolicy() == EQuestProgressPolicy::Required);
+	Objective->SetPolicy(EQuestProgressPolicy::BlockCapture);
+	TestTrue(TEXT("A blocked counter vetoes the whole snapshot"), Capture() != EQuestSnapshotCaptureResult::Captured
+		&& Data.Version == FSimpleQuestSaveSnapshot::InvalidVersion);
+	Objective->SetPolicy(EQuestProgressPolicy::Required);
+	TestTrue(TEXT("Removing the veto re-enables capture"), Capture() == EQuestSnapshotCaptureResult::Captured);
+	return !HasAnyErrors();
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestStepReactivationTest, "SimpleQuest.Runtime.Trigger.ReactivateOnFactRemoval",
@@ -5052,6 +5067,20 @@ bool FQuestEarlyGiverTest::RunTest(const FString&)
 	if (!Compiler.Compile(Graph.Source.Graph)) return false;
 	const auto Tag = StepTag(*Graph.Source.Graph, TEXT("First"));
 	const FQuestWorld Game;
+	// T08. Existing subclasses assign the protected container between serialized edits.
+	{
+		auto* Legacy = NewObject<UQuestLegacyOfferProbe>(Game.World->SpawnActor<AActor>());
+		const auto Other = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Channel.QuestTrigger"));
+		FGameplayTagContainer Offers(Tag);
+		Offers.AddTag(Other);
+		Legacy->AddTagsToGive(Offers);
+		Offers.RemoveTag(Other);
+		Offers.AddTag(Required);
+		Legacy->Assign(Offers);
+		USimpleCoreObserverComponent* Cleanup = Legacy;
+		TestEqual(TEXT("Remove only the requested legacy offer"), Cleanup->RemoveTags({Tag}), 1);
+		TestEqual(TEXT("Cleanup preserves current offers in order"), Legacy->GetOfferOrder(), TArray<FGameplayTag>{Required});
+	}
 	AActor* NPC = Game.World->SpawnActor<AActor>();
 	auto* Giver = NewObject<UQuestGiverComponent>(NPC);
 	Giver->AddTagsToGive(FGameplayTagContainer(Tag));
@@ -5138,6 +5167,9 @@ bool FQuestGrantContractTest::RunTest(const FString&)
 	enum class ECase { Apply, Last, None, Two, Reject, Partial, ResetAfter, Broadcast, MissingType, OptionalMissingType, Empty, ResetOnFailure };
 	const auto XP = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Reward.Experience"));
 	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	FGameplayTag Subtype;
+	const FScopedFixtureGameplayTags Tags(TEXT("SimpleQuest"), TEXT("SimpleQuest"),
+		{{Subtype, TEXT("SimpleQuest.Reward.Experience.AutomationChild")}});
 	for (bool Final : {false, true})
 	for (auto Mode : {ECase::Apply, ECase::Last, ECase::None, ECase::Two, ECase::Reject, ECase::Partial, ECase::ResetAfter, ECase::Broadcast, ECase::MissingType, ECase::OptionalMissingType, ECase::Empty, ECase::ResetOnFailure})
 	{
@@ -5191,6 +5223,12 @@ bool FQuestGrantContractTest::RunTest(const FString&)
 		auto* One = Attach(Actor, Mode != ECase::None && Mode != ECase::Last, XP);
 		auto* Hud = Attach(Actor, false, XP.RequestDirectParent());
 		auto* Two = Attach(Actor, Mode == ECase::Two || Mode == ECase::Last, XP);
+		// T06. A child subscription cannot consume a parent grant the bus will not deliver.
+		if (Mode == ECase::Apply || Mode == ECase::None)
+		{
+			auto* Child = Attach(Actor, true, Subtype);
+			Child->ReactsToRewardTypes.FindChecked(Subtype).Routing = ESignalRoutingMode::Ancestors;
+		}
 		auto* Foreign = Attach(Other, true, XP);
 		if (!Actor->HasActorBegunPlay()) Actor->DispatchBeginPlay();
 		if (!Other->HasActorBegunPlay()) Other->DispatchBeginPlay();
@@ -5499,6 +5537,35 @@ bool FQuestTargetLeaseTest::RunTest(const FString&)
 {
 	using namespace QuestCompilePublicationTests;
 	using API = USimpleQuestBlueprintLibrary;
+	// T05. The original self-bound observer can expire before the last owner releases.
+	for (bool WithHUD : {false, true})
+	{
+		const FQuestWorld Game;
+		auto* Target = Game.World->SpawnActor<AActor>();
+		TStrongObjectPtr<UQuestEditingObjectiveProbe> First(NewObject<UQuestEditingObjectiveProbe>(Target));
+		TStrongObjectPtr<UQuestEditingObjectiveProbe> Last(NewObject<UQuestEditingObjectiveProbe>(Target));
+		TStrongObjectPtr<UQuestEditingObjectiveProbe> HUD(NewObject<UQuestEditingObjectiveProbe>());
+		Target->SetActorHiddenInGame(true);
+		for (auto* Owner : {First.Get(), Last.Get()})
+		{
+			Owner->ApplyTarget = [](UObject* Object, bool Enabled) { CastChecked<AActor>(Object)->SetActorHiddenInGame(!Enabled); };
+			Owner->OnEnableTarget.AddDynamic(Owner, &UQuestEditingObjectiveProbe::RecordTarget);
+			if (WithHUD) Owner->OnEnableTarget.AddDynamic(HUD.Get(), &UQuestEditingObjectiveProbe::RecordTarget);
+			Owner->SetTarget(Target, true);
+		}
+		First->SetTarget(Target, false);
+		TestEqual(TEXT("One initial enable"), First->TargetTransitions, TArray<bool>{true});
+		TestTrue(TEXT("No second enable"), Last->TargetTransitions.IsEmpty());
+		TWeakObjectPtr<UQuestEditingObjectiveProbe> Released(First.Get());
+		First.Reset();
+		CollectGarbage(RF_NoFlags);
+		TestFalse(TEXT("A lease cannot retain a retired owner"), Released.IsValid());
+		TestFalse(TEXT("The shared actor remains visible across GC"), Target->IsHidden());
+		Last->SetTarget(Target, false);
+		TestTrue(TEXT("The last release hides the actor even with an independent observer"), Target->IsHidden());
+		if (WithHUD) TestEqual(TEXT("Observer receives exactly one pair"), HUD->TargetTransitions, TArray<bool>{true, false});
+		TestEqual(TEXT("Live owner disables after original observer expires"), Last->TargetTransitions, TArray<bool>{false});
+	}
 	enum class EClaims { Single, SharedObserver, DistinctObservers, SilentFirst, SilentLast };
 	for (const auto Claims : {EClaims::Single, EClaims::SharedObserver, EClaims::DistinctObservers, EClaims::SilentFirst, EClaims::SilentLast})
 	for (bool ByClass : {false, true})

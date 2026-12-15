@@ -217,6 +217,25 @@ bool FQuestManagerExtension::RunTest(const FString&)
 	if (!Graph.Build()) return false;
 	auto& Setting = GetMutableDefault<USimpleQuestSettings>()->QuestManagerClass;
 	const TGuardValue<TSoftClassPtr<UQuestManagerSubsystem>> ManagerClass(Setting, UQuestManagerExtensionProbe::StaticClass());
+	// T03/T05. Super remains a valid native entry point, but cannot inherit a retired request.
+	for (bool Reset : {false, true})
+	{
+		const FQuestWorld Session;
+		auto* Extension = Cast<UQuestManagerExtensionProbe>(Session.Instance->GetSubsystem<UQuestManagerSubsystem>());
+		if (!TestNotNull(TEXT("Configured manager"), Extension)) return false;
+		Extension->BeforeActivate = [&]
+		{
+			if (Reset) API::ResetQuestState(Session.World);
+			else API::EndQuestlineRun(Session.World, Graph.Source.Graph);
+		};
+		FQuestObjectiveActivationParams Request;
+		Request.Instigator = Session.World->SpawnActor<AActor>();
+		API::StartQuestline(Session.World, Graph.Source.Graph, Request);
+		auto* Active = Graph.Get(Session);
+		if (!TestNotNull(TEXT("Explicit Super still activates the registered entry"), Active)) return false;
+		TestFalse(Reset ? TEXT("No inherited initiator after Reset") : TEXT("No inherited initiator after EndRun"),
+			CastChecked<UQuestStep>(Active->GetOuter())->GetReceivedRuntimeContext().IncomingParams.Instigator.IsValid());
+	}
 	const FQuestWorld Game;
 	auto* Manager = Cast<UQuestManagerExtensionProbe>(Game.Instance->GetSubsystem<UQuestManagerSubsystem>());
 	if (!TestNotNull(TEXT("The configured subclass handles ordinary game commands"), Manager)) return false;

@@ -144,10 +144,21 @@ private:
 };
 
 UCLASS(Transient)
+class UQuestLegacyOfferProbe : public UQuestGiverComponent
+{
+	GENERATED_BODY()
+public:
+	void Assign(const FGameplayTagContainer& Tags) { QuestTagsToGive = Tags; }
+};
+
+UCLASS(Transient)
 class UQuestEditingObjectiveProbe : public UCountingQuestObjective
 {
 	GENERATED_BODY()
 public:
+	// T01. Existing C++ subclasses forward the object initializer to the counter.
+	explicit UQuestEditingObjectiveProbe(const FObjectInitializer& Init = FObjectInitializer::Get()) : Super(Init) {}
+
 	static inline int32 Activations = 0;
 	int32 ReceivedCount = INDEX_NONE;
 	virtual TArray<FGameplayTag> GetPossibleOutcomes() const override
@@ -165,14 +176,17 @@ public:
 	TFunction<void()> OnCompletedDeactivation;
 	TFunction<void()> OnInterruptedDeactivation;
 	int32 Interruptions = 0;
+	void SetPolicy(EQuestProgressPolicy Value) { ProgressPolicy = Value; }
 	void SetTarget(UObject* Target, bool Enabled) { EnableTargetObject(Target, Enabled); }
 	TArray<bool> TargetTransitions;
+	TFunction<void(UObject*, bool)> ApplyTarget;
 	TFunction<void()> OnTargetReleased;
 	TWeakObjectPtr<UObject> LastTarget;
 	UFUNCTION()
 	void RecordTarget(UObject* Target, bool Enabled)
 	{
 		LastTarget = Target;
+		if (ApplyTarget) ApplyTarget(Target, Enabled);
 		TargetTransitions.Add(Enabled);
 		if (!Enabled && OnTargetReleased) { auto Release = MoveTemp(OnTargetReleased); Release(); }
 	}

@@ -523,15 +523,14 @@ FGameplayTagContainer UQuestGiverComponent::GetRegisteredQuestTagsToGive() const
 int32 UQuestGiverComponent::RemoveTags(const TArray<FGameplayTag>& TagsToRemove)
 {
 	int32 Count = Super::RemoveTags(TagsToRemove);   // the base clears its own fact entries first
+	FGameplayTagContainer Removed;
 	for (const FGameplayTag& Tag : TagsToRemove)
+		if (QuestTagsToGive.HasTagExact(Tag)) Removed.AddTag(Tag);
+	if (!Removed.IsEmpty())
 	{
-		if (QuestTagsToGive.HasTagExact(Tag))
-		{
-			if (Count == 0) Modify();
-			SerializedOfferOrder.Remove(Tag);
-			RebuildOfferIndex();
-			++Count;
-		}
+		if (Count == 0) Modify();
+		RemoveTagsFromGive(Removed);
+		Count += Removed.Num();
 	}
 	if (Count > 0 && GetOwner())
 	{

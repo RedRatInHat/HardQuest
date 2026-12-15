@@ -209,6 +209,29 @@ void USignalSubsystem::PublishMessageOnChannelsRaw(TArray<FGameplayTag> Channels
     DispatchOnChannels(CleanChannels, Payload, bAllChannels);
 }
 
+void USignalSubsystem::VisitChannelRoutes(FGameplayTag Actual,
+    TFunctionRef<void(FGameplayTag, const FSignalSubscriberRecord&)> Visit) const
+{
+    for (auto Bound = Actual; Bound.IsValid(); Bound = Bound.RequestDirectParent())
+    {
+        const auto* Records = ChannelSubscribers.Find(Bound);
+        if (!Records) continue;
+        for (const auto& Entry : *Records)
+            if (Entry.Listener.IsValid() && (Bound == Actual || FSignalRoutingDefaults::IncludesDescendants(Entry.Routing)))
+                Visit(Bound, Entry);
+    }
+}
+
+bool USignalSubsystem::HasChannelRoute(FGameplayTag Channel, const TSet<FDelegateHandle>& Handles) const
+{
+    bool bFound = false;
+    VisitChannelRoutes(Channel, [&](FGameplayTag, const FSignalSubscriberRecord& Entry)
+    {
+        bFound |= Handles.Contains(Entry.Handle);
+    });
+    return bFound;
+}
+
 void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, const FInstancedStruct& Payload, bool bAllChannels,
 		TFunctionRef<bool()> IsCurrent)
 {
@@ -237,17 +260,10 @@ void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, 
     {
         int32 Depth = 0;
         for (auto Tag = Actual; Tag.IsValid(); Tag = Tag.RequestDirectParent()) ++Depth;
-        for (auto Bound = Actual; Bound.IsValid(); Bound = Bound.RequestDirectParent())
+        VisitChannelRoutes(Actual, [&](FGameplayTag Bound, const FSignalSubscriberRecord& Entry)
         {
-            const auto* Records = ChannelSubscribers.Find(Bound);
-            if (!Records) continue;
-            for (const auto& Entry : *Records)
-            {
-                if (!Entry.Listener.IsValid() || (Bound != Actual && !FSignalRoutingDefaults::IncludesDescendants(Entry.Routing))
-                    || (Entry.Accepts && !Entry.Accepts(Payload))) continue;
-                Pending.Add({Bound, Actual, Entry, Depth});
-            }
-        }
+            if (!Entry.Accepts || Entry.Accepts(Payload)) Pending.Add({Bound, Actual, Entry, Depth});
+        });
     }
     // Keep each listener's position in the input sequence. Specificity resolves an
     // overlap for the same handler only, never the order of independent subscribers.

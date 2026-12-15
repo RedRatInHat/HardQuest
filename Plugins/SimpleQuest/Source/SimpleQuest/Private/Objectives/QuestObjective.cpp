@@ -310,8 +310,23 @@ void UQuestObjective::EnableTargetObject(UObject* Target, bool bIsTargetEnabled)
 	{
 		if (Use.Owners.IsEmpty()) Use.Disable = nullptr;
 		Use.Owners.Add(this);
-		if (Use.Disable || !OnEnableTarget.IsBound()) return;
-		Use.Disable = [Notify = OnEnableTarget](UObject* Object) { Notify.Broadcast(Object, false); };
+		if (Use.Disable) return;
+		const auto Listeners = OnEnableTarget.GetAllObjects();
+		if (Listeners.IsEmpty()) return;
+		// The original external audience keeps its matching release. A handler bound to
+		// the objective itself has a shorter lifetime and can transfer to the last owner.
+		const TWeakObjectPtr<const UQuestObjective> LocalHandler(Listeners.Contains(this) ? this : nullptr);
+		Use.Disable = [Notify = OnEnableTarget, LocalHandler](UObject* Object, const UQuestObjective& LastOwner)
+		{
+			if (LocalHandler.IsStale())
+			{
+				auto Successor = LastOwner.OnEnableTarget;
+				for (const auto* Listener : Successor.GetAllObjects())
+					if (Listener != &LastOwner) Successor.RemoveAll(Listener);
+				Successor.Broadcast(Object, false);
+			}
+			Notify.Broadcast(Object, false);
+		};
 		OnEnableTarget.Broadcast(Target, true);
 		return;
 	}
@@ -321,7 +336,7 @@ void UQuestObjective::EnableTargetObject(UObject* Target, bool bIsTargetEnabled)
 	if (!Use.Owners.IsEmpty()) return;
 	auto Disable = MoveTemp(Use.Disable);
 	State->TargetOwners.Remove(Target);
-	if (Owned && Disable) Disable(Target);
+	if (Owned && Disable) Disable(Target, *this);
 	else if (!bIsReleased) OnEnableTarget.Broadcast(Target, false); // standalone trigger notification
 }
 
