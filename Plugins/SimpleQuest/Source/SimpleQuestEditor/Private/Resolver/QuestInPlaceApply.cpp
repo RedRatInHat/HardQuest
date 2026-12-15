@@ -620,8 +620,18 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 
 	// Child membership changes the owning container's derived outputs. Let each graph
 	// publish that change after old links are detached and before resolving new links.
+	// Rebuild the projection of every edited level, including property-only
+	// changes. No edit notification is needed to derive a container's outputs.
+	if (CompiledSource)
+		for (const auto& Pair : ChangedNodes)
+			if (Pair.Value) ChangedLevels.Add(Pair.Value->GetGraph());
 	for (UEdGraph* Level : ChangedLevels)
-		if (IsValid(Level) && Level != Target.QuestlineEdGraph) Level->NotifyGraphChanged();
+	{
+		if (!IsValid(Level) || Level == Target.QuestlineEdGraph) continue;
+		if (!CompiledSource) Level->NotifyGraphChanged();
+		else if (auto* Container = Cast<UQuestlineNode_Quest>(Level->GetOuter()))
+			Container->RebuildOutcomePinsFromInnerGraph();
+	}
 
 	// Add after property writes, when Entry exposes the pins from the source.
 	{

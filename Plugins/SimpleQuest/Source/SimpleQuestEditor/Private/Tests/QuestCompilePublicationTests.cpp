@@ -5633,7 +5633,14 @@ bool FQuestCompositeExtension::RunTest(const FString&)
 		Child->SetTarget(Game.World, true);
 		Child->OnTriggered = [&]
 		{
-			if (Restore) RestoreChecked(*this, Game.World, Snapshot);
+			if (Restore)
+			{
+				TestTrue(TEXT("Nested restore accepted"), USimpleQuestBlueprintLibrary::TryApplyQuestSnapshot(Game.World, Snapshot));
+				USimpleQuestBlueprintLibrary::RestoreQuestGraphs(Game.World);
+				FString Failure;
+				TestFalse(TEXT("Replacement waits for the old callback to unwind"),
+					USimpleQuestBlueprintLibrary::IsQuestRestoreComplete(Game.World, Failure));
+			}
 			else
 			{
 				USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
@@ -5642,6 +5649,8 @@ bool FQuestCompositeExtension::RunTest(const FString&)
 			Child->CompleteByAddingProgress(Solved);
 		};
 		Child->DispatchTryCompleteObjective({});
+		FString Failure;
+		if (Restore) TestTrue(TEXT("Ready after unwind"), USimpleQuestBlueprintLibrary::IsQuestRestoreComplete(Game.World, Failure));
 		CollectGarbage(RF_NoFlags);
 		Child->DispatchTryCompleteObjective({});
 		Child->SetTarget(Game.World, true);

@@ -65,7 +65,6 @@ namespace QuestImportExtension
 	{
 		bool All = false;
 		int32 Calls = 0;
-		FPrerequisiteExpression Seen;
 		FGameplayTag Facts[2] = { FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")),
 			FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.AnyOutcome")) };
 		virtual FPrerequisiteExpression CompilePrerequisiteExpression(UEdGraphPin* Input, const FString& Prefix, TArray<FString>& Visited) override
@@ -75,7 +74,6 @@ namespace QuestImportExtension
 			FPrerequisiteExpression Result;
 			Result.RootIndex = Result.AddCombinator(All ? EPrerequisiteExpressionType::And : EPrerequisiteExpressionType::Or);
 			for (auto Fact : Facts) Result.AddCombinatorChild(Result.RootIndex, Result.AddFactLeaf(Fact));
-			Seen = Result;
 			return Result;
 		}
 	};
@@ -158,19 +156,32 @@ bool FQuestImportExtensions::RunTest(const FString& Case)
 		auto* Left = A->FindPinChecked(TEXT("ConditionOut"));
 		auto* Right = B->FindPinChecked(TEXT("ConditionOut"));
 		if (!Schema->TryCreateConnection(Left,In) || !Schema->TryCreateConnection(Right,In)) return false;
-		for (const bool All : {false,true})
+		const auto VerifyPublished = [&](bool All, const FGameplayTag* Facts)
 		{
-			FCompiler Compiler;
-			Compiler.All = All;
-			if (!TestTrue(TEXT("Custom schema reaches the compiler"), Compiler.Compile(F.Graph))) return false;
-			if (!TestEqual(TEXT("One expression"), Compiler.Calls, 1)) return false;
+			// Check what the game will evaluate, including the compiler's publication step.
+			const UQuestNodeBase* Published = nullptr;
+			for (const auto& Pair : F.Graph->GetCompiledNodes())
+			{
+				if (Pair.Value && Pair.Value->GetAuthoredNodeGuid() == C->QuestGuid) Published = Pair.Value.Get();
+			}
+			if (!TestNotNull(TEXT("Compiled node at the authored placement"), Published)) return false;
 			for (int32 Mask = 0; Mask != 4; ++Mask)
 			{
 				QuestTestFixtures::FQuestWorld Game;
 				auto* State = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
-				for (int32 I = 0; I < 2; ++I) if ((1 << I) & Mask) State->AddFact(Compiler.Facts[I]);
-				TestEqual(TEXT("Custom truth table"), Compiler.Seen.Evaluate(State,nullptr), All ? Mask == 3 : Mask != 0);
+				for (int32 I = 0; I < 2; ++I) if ((1 << I) & Mask) State->AddFact(Facts[I]);
+				const bool Actual = Published->GetPrerequisiteExpression().Evaluate(State, nullptr);
+				TestEqual(FString::Printf(TEXT("Published %s, input %d"), All ? TEXT("AND") : TEXT("OR"), Mask),
+					Actual, All ? Mask == 3 : Mask != 0);
 			}
+			return !HasAnyErrors();
+		};
+		for (const bool All : {false, true})
+		{
+			FCompiler Compiler;
+			Compiler.All = All;
+			if (!TestTrue(TEXT("Custom schema reaches the compiler"), Compiler.Compile(F.Graph))) return false;
+			if (!TestEqual(TEXT("One expression"), Compiler.Calls, 1) || !VerifyPublished(All, Compiler.Facts)) return false;
 		}
 		if (!F.Export()) return false;
 		F.Module.RegisterCompilerFactory(FQuestlineCompilerFactoryDelegate::CreateLambda([]() -> TUniquePtr<FQuestlineGraphCompiler>
@@ -181,6 +192,7 @@ bool FQuestImportExtensions::RunTest(const FString& Case)
 		Right->BreakLinkTo(In);
 		if (!F.Plan(Reviewed) || !F.Apply(Reviewed,Applied)) return false;
 		TestTrue(TEXT("Import preserves custom input capacity"), In->LinkedTo.Num() == 2 && In->LinkedTo.Contains(Right));
+		if (!VerifyPublished(false, FCompiler().Facts)) return false;
 	}
 	return !HasAnyErrors();
 }
