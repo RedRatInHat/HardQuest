@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026 Greg Bussell
+// Copyright (c) 2026 Greg Bussell
 // SPDX-License-Identifier: MIT
 
 #include "Widgets/TypewriterTextBlock.h"
@@ -42,6 +42,7 @@ void UTypewriterTextBlock::Schedule(float Seconds)
 
 void UTypewriterTextBlock::Stop(bool bNotify)
 {
+    PendingLines.Reset();
     const bool bEnd = Phase == EPhase::Revealing;
     ++Generation;
     CancelTimer();
@@ -50,14 +51,30 @@ void UTypewriterTextBlock::Stop(bool bNotify)
     if (bEnd && bNotify) OnDisplayTextEnd.Broadcast();
 }
 
-bool UTypewriterTextBlock::FinishBeforeEdit()
+void UTypewriterTextBlock::EditQueue(bool bRestart, TFunctionRef<void(TArray<FLine>&)> Edit)
 {
-	if (Phase == EPhase::Idle) return true;
-	const auto Expected = Generation + 1;
-	const auto Previous = Lines[0].Id;
-	Stop(true);
-	// An End listener can replace, clear or start the queue synchronously.
-	return Current(Expected) && Lines[0].Id == Previous && Phase == EPhase::Idle;
+    if (!bRestart)
+    {
+        // Tail edits survive either outcome of an interrupted head change.
+        Edit(Lines);
+        if (PendingLines) Edit(*PendingLines);
+        return;
+    }
+
+    const bool bEnd = Phase == EPhase::Revealing;
+    Stop(false);
+    if (bEnd)
+    {
+        // End observes the committed queue. A nested restart or clear discards the
+        // proposal in Stop and acts on that same queue, including any tail edits.
+        Edit(PendingLines.Emplace(Lines));
+        OnDisplayTextEnd.Broadcast();
+        if (!PendingLines) return;
+        Lines = MoveTemp(*PendingLines);
+        PendingLines.Reset();
+    }
+    else Edit(Lines);
+    Start();
 }
 
 void UTypewriterTextBlock::QueueText(const FText& LineText, bool bInterrupt, bool bFlush)
@@ -70,17 +87,18 @@ void UTypewriterTextBlock::QueueTexts(const TArray<FText>& Texts, bool bInterrup
     TArray<FLine> Added;
     for (const auto& LineText : Texts) if (!LineText.IsEmpty()) Added.Add({++NextId, LineText});
     if (Added.IsEmpty()) return;
-    const bool Restart = bFlush || bInterrupt || Lines.IsEmpty();
-    if (Restart && !FinishBeforeEdit()) return;
-	if (bFlush) Lines.Reset();
-    if (bInterrupt) Lines.Insert(Added, 0);
-    else Lines.Append(Added);
-    if (Restart) Start();
+    EditQueue(bFlush || bInterrupt || Lines.IsEmpty(), [&](TArray<FLine>& Queue)
+    {
+        if (bFlush || Queue.IsEmpty()) Queue = Added;
+        else if (bInterrupt) Queue.Insert(Added, 0);
+        else Queue.Append(Added);
+    });
 }
 
 void UTypewriterTextBlock::Start(bool bInstant)
 {
     if (Phase != EPhase::Idle || !Current(Generation)) return;
+    PendingLines.Reset();
     const auto Expected = ++Generation;
     Phase = EPhase::Revealing;
     CharacterIndex = 0;
@@ -207,23 +225,39 @@ float UTypewriterTextBlock::GetCurrentDisplayProgress() const
 void UTypewriterTextBlock::InsertTextAt(const FText& InText, int32 Index)
 {
     if (InText.IsEmpty()) return;
-    Lines.Insert(FLine{++NextId, InText}, FMath::Clamp(Index, IsIdle() ? 0 : 1, Lines.Num()));
-    if (IsIdle()) Start();
+    const FLine Added{++NextId, InText};
+    const int32 LineIndex = FMath::Clamp(Index, IsIdle() ? 0 : 1, Lines.Num());
+    EditQueue(LineIndex == 0, [&](TArray<FLine>& Queue)
+    {
+        Queue.Insert(Added, FMath::Min(LineIndex, Queue.Num()));
+    });
+}
+
+void UTypewriterTextBlock::EditLine(int32 Index, const FText* Replacement)
+{
+    // Address an existing line by identity. The proposed queue can have a different prefix.
+    const uint64 Original = Lines[Index].Id;
+    const uint64 NewId = Replacement ? ++NextId : 0;
+    EditQueue(Index == 0, [&](TArray<FLine>& Queue)
+    {
+        const int32 LineIndex = &Queue == &Lines ? Index : Queue.IndexOfByPredicate(
+            [Original](const FLine& Line) { return Line.Id == Original; });
+        if (LineIndex == INDEX_NONE) return;
+        if (Replacement) Queue[LineIndex] = {NewId, *Replacement};
+        else Queue.RemoveAt(LineIndex);
+    });
 }
 
 void UTypewriterTextBlock::RemoveTextAt(int32 Index)
 {
     if (!Lines.IsValidIndex(Index)) return;
     if (!Index) Advance();
-    else Lines.RemoveAt(Index);
+    else EditLine(Index, nullptr);
 }
 
 void UTypewriterTextBlock::ReplaceTextAt(const FText& InText, int32 Index)
 {
-    if (!Lines.IsValidIndex(Index) || InText.IsEmpty()) return;
-    if (!Index && !FinishBeforeEdit()) return;
-    Lines[Index] = {++NextId, InText};
-    if (!Index) Start();
+    if (Lines.IsValidIndex(Index) && !InText.IsEmpty()) EditLine(Index, &InText);
 }
 
 void UTypewriterTextBlock::PauseTypewriter()

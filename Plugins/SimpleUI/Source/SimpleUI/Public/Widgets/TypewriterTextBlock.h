@@ -202,7 +202,10 @@ private:
     void CancelTimer();
     void Schedule(float Seconds);
     void Stop(bool bNotify);
-	bool FinishBeforeEdit();
+    // Only an interrupted display needs a provisional queue while its End callbacks run.
+    TOptional<TArray<FLine>> PendingLines;
+    void EditQueue(bool bRestart, TFunctionRef<void(TArray<FLine>&)> Edit);
+    void EditLine(int32 Index, const FText* Replacement);
     void Start(bool bInstant = false);
     void Reveal(bool bInstant);
     void Advance(bool bInstant = false);

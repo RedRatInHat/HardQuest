@@ -69,6 +69,35 @@ bool FTypewriterQueueContract::RunTest(const FString& Mode)
     }
     if (Mode == TEXT("EndIdentity"))
 	{
+		// T12. An independent tail edit inside End must not start the interrupted head.
+		for (bool Replace : {false, true})
+		{
+			Text->QueueText(Line);
+			const int32 Started = Events->Starts;
+			const FText Next = INVTEXT("New head"), Tail = INVTEXT("Added by End");
+			Events->AtEnd = [&] { Text->InsertTextAt(Tail, 1); };
+			if (Replace) Text->ReplaceTextAt(Next, 0);
+			else Text->QueueText(Next, true, false);
+			Events->AtEnd = nullptr;
+			TArray<FText> Rows;
+			Text->GetQueuedTexts(Rows);
+			TestTrue(TEXT("Tail insertion preserves replacement and interrupted backlog"),
+				Rows.Num() == (Replace ? 2 : 3) && Rows[0].EqualTo(Next) && Rows[1].EqualTo(Tail)
+				&& (Replace || Rows.Last().EqualTo(Line)));
+			TestEqual(TEXT("Only the next row starts"), Events->Starts - Started, 1);
+			Text->ClearTextQueue(true);
+		}
+		// An interrupt without flush keeps the committed queue only.
+		const FText Tail = INVTEXT("Tail"), Winner = INVTEXT("Winner");
+		Text->QueueTexts({Line, Tail});
+		Events->AtEnd = [&] { Text->QueueText(Winner, true, false); };
+		Text->QueueText(INVTEXT("Superseded"), true, false);
+		Events->AtEnd = nullptr;
+		TArray<FText> Pending;
+		Text->GetQueuedTexts(Pending);
+		TestTrue(TEXT("Nested interrupt preserves the original queue without the superseded edit"),
+			Pending.Num() == 3 && Pending[0].EqualTo(Winner) && Pending[1].EqualTo(Line) && Pending[2].EqualTo(Tail));
+		Text->ClearTextQueue(true);
 		enum class EEdit { Interrupt, Replace, Natural, Clear, Nested, Identical };
 		const auto Head = [&]
 		{

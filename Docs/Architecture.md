@@ -85,7 +85,7 @@ Fact and quest observers reconcile subscriptions before replaying current state 
 
 ### Text queues (SimpleUI)
 
-A line owns its end notification (HQ-OWNER). On interruption or replacement the outgoing line is still current during the callback. A nested command can supersede the pending edit, even when two entries contain identical text. See `SimpleUI.Typewriter.EndIdentity`.
+A line owns its end notification (HQ-OWNER). On interruption or replacement the outgoing line is still current during the callback. A nested interrupt supersedes the pending edit, even when two entries contain identical text. Without a flush it retains the previously committed queue. Inserting at index 1 during `End` places the added line immediately after the next head. The insertion cannot restart the outgoing line. See `SimpleUI.Typewriter.EndIdentity`.
 
 The typewriter starts its dwell timer before notifying end-of-line listeners. A pause inside that notification preserves the remaining delay. `SkipAllRemaining` consumes surviving lines from the batch that existed when the call began. Lines inserted by listeners retain their relative order for subsequent display. Clearing or interrupting the queue supersedes that batch.
 
