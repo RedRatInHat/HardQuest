@@ -5,6 +5,7 @@
 #include "Tests/QuestRuntimeFixture.h"
 #include "Utilities/QuestlineGraphCompiler.h"
 #include "Subsystems/WorldStateSubsystem.h"
+#include "Resolver/QuestPlanReport.h"
 #include "Resolver/QuestInPlacePlan.h"
 #include "Editor/TransBuffer.h"
 #include "Editor.h"
@@ -136,6 +137,37 @@ bool FQuestImportExtensions::RunTest(const FString& Case)
 		FQuestInPlacePlan Again, Nothing;
 		if (!F.Plan(Again) || !F.Apply(Again, Nothing)) return false;
 		Verify(TEXT("Unchanged"),1);
+
+		// A third-party hook can invalidate an edit only after it observes the real write.
+		// This must not be reported as an untouched graph or a successful compile.
+		A->NumberOfElements = 1;
+		FQuestInPlacePlan Rejected, Fresh;
+		if (!F.Plan(Fresh)) return false;
+		int32 IrreversibleCalls = 0;
+		UQuestImportExtensionStep::OnWrite = [External, A, &IrreversibleCalls]
+		{
+			++IrreversibleCalls;
+			External->Modify();
+			++External->NodePosX;
+			A->NumberOfElements = 5;
+		};
+		{
+			FScopedTransaction Edit(FText::FromString(TEXT("Rejected counter edit")));
+			if (!F.Apply(Fresh, Rejected)) return false;
+		}
+		UQuestImportExtensionStep::OnWrite = nullptr;
+		if (!TestTrue(TEXT("Refused after editing"), Rejected.Execution.IsSet() && Rejected.Execution->bRefused
+			&& Rejected.Execution->ChangedAnything() && !Rejected.Refusals.IsEmpty())) return false;
+		TestTrue(TEXT("Rejected edit was not compiled"), Rejected.Execution->GraphsCompiled == 0
+			&& !Rejected.Execution->bCompileSucceeded);
+		TestTrue(TEXT("Report distinguishes an edit needing Undo"),
+			BuildQuestPlanSummary(Rejected, EQuestPlanSubject::Questline).Contains(TEXT("Undo")));
+		TestEqual(TEXT("Hook changed the actual graph"), A->NumberOfElements, 5);
+		Verify(TEXT("Rejected"),2);
+		TestTrue(TEXT("Undo rejected edit"), Undo->Undo());
+		TestEqual(TEXT("Undo restored graph"), A->NumberOfElements, 1);
+		Verify(TEXT("Restored"),1);
+		TestEqual(TEXT("The external call ran exactly once and cannot be undone"), IrreversibleCalls, 1);
 	}
 	else if (Case == TEXT("Wire"))
 	{

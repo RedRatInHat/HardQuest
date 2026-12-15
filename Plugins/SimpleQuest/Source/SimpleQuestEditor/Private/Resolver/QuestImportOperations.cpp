@@ -227,7 +227,7 @@ void QuestImport_ApplyInPlace(UQuestlineGraph& Target, const FQuestDataBundle& B
 	Out.Plan.Execution = Out.ApplyResult;
 	if (!Out.ApplyResult.bRefused)
 		for (const FString& Reason : Out.ApplyResult.Skipped) Out.Plan.Warnings.AddUnique(Reason);
-	if (!Out.ApplyResult.bCompileSucceeded)
+	if (!Out.ApplyResult.bRefused && !Out.ApplyResult.bCompileSucceeded)
 		Out.Plan.Warnings.AddUnique(TEXT("The graph has not compiled successfully. Resolve the compiler diagnostics before publishing."));
 }
 

@@ -87,6 +87,8 @@ These contracts run under `SimpleQuest.Resolver` as `Read.TypedSource`, `Plan.Re
 
 A re-import invokes property notifications on the edited objects once, inside the caller's transaction. The resolver can simulate its own graph structure. A custom node may opt into read-only pin prediction with `UCLASS(meta=(QuestPreviewPins))` if allocating pins on scratch data has no side effects. Custom schemas and arbitrary edit hooks are verified on the actual edited graph. Include all affected levels if the resolver cannot prove that protected connections survive. Check the returned refusals, execution counts and compilation status. An edit that fails verification after a callback must be undone in the editor. Undo cannot retract external I/O performed by an extension.
 
+A successful call to `ApplyInPlaceImport` returns a report. Inspect its refusals and `Execution` before publishing. A refusal before editing leaves the graph untouched. If `Execution->RefusedDuringEdit()` is true, author hooks may already have run. The report includes completed writes and marks compilation unsuccessful. Keep the transaction, undo it and review a fresh plan. Rebuild external C++ modules against the updated result structure.
+
 A named custom output uses `wire:Category(PinName)`. Output names must be unique in that category. A schema that accepts multiple prerequisite sources must provide the corresponding compiler through `RegisterCompilerFactory` and override `CompilePrerequisiteExpression`. The default schema accepts a single source.
 
 If publication reports competing edits, preserve the journal and backup directory. Resolve foreign edits before retrying. The exporter's lease coordinates participating exporters only.

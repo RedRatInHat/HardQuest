@@ -33,6 +33,10 @@ public:
 	{
 		if (A && B && A->Direction != B->Direction && A->GetOwningNode() != B->GetOwningNode())
 		{
+			// Adding a third edge or the same edge twice is invalid. Existing pairs stay valid on recompile.
+			const auto* Input = A->Direction == EGPD_Input ? A : B;
+			if (Input->LinkedTo.Num() >= 2 || A->LinkedTo.Contains(B))
+				return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW, FText::GetEmpty());
 			const auto Type = (A->Direction == EGPD_Input ? A : B)->PinType.PinCategory;
 			if (Type == TEXT("QuestPrerequisite") || Type == TEXT("ProjectFlow"))
 				return FPinConnectionResponse(CONNECT_RESPONSE_MAKE, FText::GetEmpty());

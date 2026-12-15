@@ -239,6 +239,13 @@ static void ImportQuestlineCmd(const TArray<FString>& Args)
 			return;   // planning is the default; mutating is opted into
 		}
 
+		if (Outcome.ApplyResult.RefusedDuringEdit())
+		{
+			UE_LOG(LogSimpleQuestResolver, Error, TEXT("ImportQuestline: %s"),
+				*BuildQuestPlanSummary(Outcome.Plan, EQuestPlanSubject::Questline));
+			return;
+		}
+
 		// A plan carrying refusals or contested keys is not trustworthy in ANY part - those say the planner could not
 		// describe the source, not merely that one row is odd. ApplyQuestPlan already declined; this reports why.
 		if (Outcome.ApplyResult.bRefused)

@@ -315,7 +315,7 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 			{
 				auto& Sources = ProjectedSources.FindOrAdd(Input);
 				Sources.Add(Result.From + TEXT(".") + Pin->PinName.ToString());
-				if (QuestTopology::OverCapacity(*Input, Sources.Num(), Pin))
+				if (QuestTopology::OverCapacity(*Input, Sources.Num()))
 					OutRefusals->AddUnique(FString::Printf(TEXT("Multiple prerequisite sources on %s.%s"),
 						*Edge.To, *Input->PinName.ToString()));
 			}

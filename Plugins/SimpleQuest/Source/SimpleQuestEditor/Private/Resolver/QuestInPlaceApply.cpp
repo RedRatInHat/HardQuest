@@ -310,7 +310,11 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 	}
 
 	// Record the questline for undo. The actual edits below mark it dirty.
-	if (!CompiledSource) Target.Modify(false);
+	if (!CompiledSource)
+	{
+		OutResult.bAuthorEditStarted = true;
+		Target.Modify(false);
+	}
 
 	// Shared by the create and move passes, consumed by the single pin-refresh below. Declared out here because a move
 	// can land in a container a create just made, and both have to reach the same refresh.
@@ -569,12 +573,12 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			return true;
 		});
 		const int32 Written = ApplyQuestChangesToObject(Object, Entry.Key, ValueChanges, OutResult.Skipped, CompiledSource);
+		OutResult.PropertiesWritten += Written;
 		if (Written != ValueChanges.Num())
 		{
 			OutResult.bRefused = true;
 			return;
 		}
-		OutResult.PropertiesWritten += Written;
 		if (Written || bChildTopologyChanged)
 			if (auto* Node = Cast<UEdGraphNode>(Object)) ChangedNodes.Add(Entry.Key, Node);
 	}
@@ -662,15 +666,6 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 		}
 	}
 
-	// ONE notify for the whole apply, rather than one per pass. Only AddNode / RemoveNode tell the editor anything on
-	// their own - a direct Nodes-array mutation, a property write and MakeLinkTo / BreakLinkTo all leave it drawing
-	// pre-apply state until something unrelated forces a redraw. Here rather than in the passes so every caller gets
-	// it, the panel included, and no future pass has to remember. Skipped when nothing was written, so a no-op apply
-	// stays genuinely inert.
-	if (!CompiledSource && OutResult.ChangedAnything())
-	{
-		FSimpleQuestEditorUtilities::NotifyGraphAndDescendants(Target.QuestlineEdGraph);
-	}
 }
 
 // Only run the structural simulation over implementations owned by this module.
@@ -820,6 +815,10 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 	}
 
 	ApplyQuestPlanToGraph(Target, Plan, Bundle, NodeRowsByKey, OutResult, Options);
+	// An extension may fail partway through an edit. Refresh all actual edits,
+	// including early returns, while leaving the preview and clean refusals inert.
+	if (OutResult.ChangedAnything() || OutResult.RefusedDuringEdit())
+		FSimpleQuestEditorUtilities::NotifyGraphAndDescendants(Target.QuestlineEdGraph);
 	if (!OutResult.bRefused && OutResult.ChangedAnything())
 	{
 		TArray<FString> Errors;
@@ -830,6 +829,9 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 			OutResult.Skipped.Append(MoveTemp(Errors));
 		}
 	}
-	if (OutResult.bRefused && OutResult.ChangedAnything())
-		OutResult.Skipped.Add(TEXT("The applied edit did not match the reviewed plan. Compilation stopped. Undo the edit before retrying."));
+	if (OutResult.RefusedDuringEdit())
+	{
+		OutResult.bCompileSucceeded = false;
+		OutResult.Skipped.Add(TEXT("Verification stopped during the edit. Compilation skipped. Undo the edit before retrying."));
+	}
 }

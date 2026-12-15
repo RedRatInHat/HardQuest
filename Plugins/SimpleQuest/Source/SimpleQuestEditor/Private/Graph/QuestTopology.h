@@ -19,18 +19,17 @@ namespace QuestTopology
             && WireCount > 1;
     }
 
-    // The default schema owns its single-source rule. A custom schema can
-    // already override CanCreateConnection. Never veto its topology before the
-    // extension compiler gets to interpret it. Apply still validates each link.
-    inline bool OverCapacity(const UEdGraphPin& Input, int32 WireCount, const UEdGraphPin* Source)
+    // CanCreateConnection describes the NEXT operation. An existing edge must
+    // never be proposed again to a schema that may already be at capacity.
+    // Check the stock invariant statically. For an extension, Connect and
+    // CompilePrerequisiteExpression own the actual edit and its interpretation.
+    inline bool OverCapacity(const UEdGraphPin& Input, int32 WireCount)
     {
         if (!ExceedsDefaultCapacity(Input, WireCount)) return false;
         const auto* Schema = Input.GetOwningNode()->GetSchema();
-        if (!Schema || Schema->GetClass() == UQuestlineGraphSchema::StaticClass()) return true;
-        return !Source || Schema->CanCreateConnection(Source, &Input).Response != CONNECT_RESPONSE_MAKE;
+        return !Schema || Schema->GetClass() == UQuestlineGraphSchema::StaticClass();
     }
 
-    // A resolver is never allowed to repair an edge by silently disconnecting another.
     inline bool Connect(UEdGraphPin* From, UEdGraphPin* To, FString& Why)
     {
         if (!From || !To || From->GetOwningNode()->GetGraph() != To->GetOwningNode()->GetGraph())

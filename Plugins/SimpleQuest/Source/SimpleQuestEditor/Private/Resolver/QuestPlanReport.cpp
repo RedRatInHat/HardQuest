@@ -22,6 +22,12 @@ namespace
 	}
 }
 
+FText QuestImportInterruptedMessage()
+{
+	return NSLOCTEXT("SimpleQuestEditor", "ImportStoppedDuringEdit",
+		"Import stopped during editing. Compilation skipped. Undo the edit and review a new plan.");
+}
+
 FString BuildQuestPlanSummary(const FQuestInPlacePlan& Plan, EQuestPlanSubject Subject)
 {
 	if (Subject == EQuestPlanSubject::Row)
@@ -38,6 +44,11 @@ FString BuildQuestPlanSummary(const FQuestInPlacePlan& Plan, EQuestPlanSubject S
 			Plan.ChangedNodeCount(),
 			Plan.Refusals.Num(),
 			Plan.UnclaimedRowCount);
+	}
+
+	if (Plan.Execution.IsSet() && Plan.Execution->RefusedDuringEdit())
+	{
+		return QuestImportInterruptedMessage().ToString();
 	}
 
 	return FString::Printf(TEXT("%d update(s) (%d with changes), %d create(s), %d orphan(s), %d node(s) outside the "

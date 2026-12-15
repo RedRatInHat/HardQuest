@@ -1150,10 +1150,15 @@ bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, const FQ
     
     FQuestPlanBroker::Get().Publish(Outcome.Plan.TargetAssetPath, Outcome.Plan, Source);
 
-    // An APPLIED plan describes the past, so it goes once it has run - keeping it leaves Apply lit over work already
-    // done. Published FIRST and cleared after, rather than skipped: an apply that REFUSES has not run, and the plan
-    // together with its refusals is precisely what should still be on screen.
-    if (bApply && !Outcome.ApplyResult.bRefused)
+    // Keep refused plans and their diagnostics visible even after a partial edit.
+    if (bApply && Outcome.ApplyResult.RefusedDuringEdit())
+    {
+        FNotificationInfo Info(QuestImportInterruptedMessage());
+        Info.ExpireDuration = 8.f;
+        Info.bUseSuccessFailIcons = true;
+        FSlateNotificationManager::Get().AddNotification(Info)->SetCompletionState(SNotificationItem::CS_Fail);
+    }
+    else if (bApply && !Outcome.ApplyResult.bRefused)
     {
         FQuestPlanBroker::Get().Clear(Outcome.Plan.TargetAssetPath);
 

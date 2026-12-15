@@ -1292,7 +1292,7 @@ TArray<FName> FQuestlineGraphCompiler::CompileGraph(
         if (!Node) continue;
         for (UEdGraphPin* Pin : Node->Pins)
         {
-            if (!Pin || !QuestTopology::OverCapacity(*Pin, Pin->LinkedTo.Num(), Pin->LinkedTo.IsEmpty() ? nullptr : Pin->LinkedTo.Last())) continue;
+            if (!Pin || !QuestTopology::OverCapacity(*Pin, Pin->LinkedTo.Num())) continue;
             AddError(FString::Printf(TEXT("Multiple prerequisite sources on %s.%s (%s)"),
                 *Node->GetPathName(), *Pin->PinName.ToString(), *TagPrefix), Node);
             return {};

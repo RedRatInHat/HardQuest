@@ -132,7 +132,7 @@ struct FQuestApplyResult
 	int32 EdgesChanged      = 0;
 	int32 EntriesDeferred   = 0;   // structural work this step does not perform
 	TArray<FString> Skipped;
-	bool  bRefused = false;        // the plan was not trustworthy enough to act on any part of
+	bool  bRefused = false;        // see RefusedDuringEdit() before assuming the graph is untouched
 
 	/**
 	 * How many graphs were recompiled after the apply - the target plus its linked neighborhood. Zero when nothing was
@@ -141,8 +141,8 @@ struct FQuestApplyResult
 	int32 GraphsCompiled = 0;
 
 	/**
-	 * False when the apply action succeeded but a recompile did NOT. The writes are correct and are deliberately not rolled
-	 * back; the asset is simply left needing a compilation, and the caller must say so rather than report clean success.
+	 * False after a failed compile or an edit that failed verification and was never submitted to the compiler.
+	 * Check bRefused first. A clean no-op requires no compilation.
 	 */
 	bool bCompileSucceeded = true;
 
@@ -155,6 +155,11 @@ struct FQuestApplyResult
 	{
 		return PropertiesWritten > 0 || EntitiesCreated > 0 || NodesMoved > 0 || EdgesChanged > 0 || EntitiesDeleted > 0;
 	}
+
+	// User hooks or a child rebuild may have side effects even before the first
+	// complete property write. Keep the transaction available on this path.
+	bool bAuthorEditStarted = false;
+	bool RefusedDuringEdit() const { return bRefused && bAuthorEditStarted; }
 };
 
 /** The whole comparison. */
