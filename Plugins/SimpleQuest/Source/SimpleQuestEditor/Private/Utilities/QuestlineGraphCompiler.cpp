@@ -1292,7 +1292,7 @@ TArray<FName> FQuestlineGraphCompiler::CompileGraph(
         if (!Node) continue;
         for (UEdGraphPin* Pin : Node->Pins)
         {
-            if (!Pin || !QuestTopology::OverCapacity(*Pin, Pin->LinkedTo.Num())) continue;
+            if (!Pin || !QuestTopology::OverCapacity(*Pin, Pin->LinkedTo.Num(), Pin->LinkedTo.IsEmpty() ? nullptr : Pin->LinkedTo.Last())) continue;
             AddError(FString::Printf(TEXT("Multiple prerequisite sources on %s.%s (%s)"),
                 *Node->GetPathName(), *Pin->PinName.ToString(), *TagPrefix), Node);
             return {};
@@ -3218,7 +3218,14 @@ FPrerequisiteExpression FQuestlineGraphCompiler::CompilePrerequisiteExpression(U
 	// Fresh per root, never shared between expressions - the guard is about one walk's own path, not about what some
 	// earlier prerequisite happened to touch.
 	TSet<const UEdGraphNode*> OnPath;
-    // Schema enforces exactly one wire into any QuestPrerequisite input pin
+    // Extension schemas can accept several sources. The stock compiler
+    // cannot infer how to combine them and must not silently drop a wire.
+    if (PrerequisiteInputPin->LinkedTo.Num() != 1)
+    {
+        AddError(TEXT("Multiple prerequisite sources require a matching CompilePrerequisiteExpression override."),
+            PrerequisiteInputPin->GetOwningNode());
+        return Expression;
+    }
     const int32 RootIndex = CompilePrerequisiteFromOutputPin(PrerequisiteInputPin->LinkedTo[0], TagPrefix, VisitedAssetPaths, OnPath, Expression);
 
     if (RootIndex == INDEX_NONE)

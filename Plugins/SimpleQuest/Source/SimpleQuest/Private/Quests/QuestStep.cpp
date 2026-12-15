@@ -3,6 +3,8 @@
 
 #include "Quests/QuestStep.h"
 
+#include "Subsystems/QuestStateSubsystem.h"
+#include "Engine/GameInstance.h"
 #include "SimpleQuestLog.h"
 #include "TimerManager.h"
 #include "Quests/Types/QuestObjectiveTriggerContext.h"
@@ -10,6 +12,16 @@
 #include "Quests/Types/QuestObjectiveActivationParams.h"
 #include "Quests/Types/QuestObjectiveAuthoredConfig.h"
 #include "UObject/StrongObjectPtr.h"
+
+namespace
+{
+	UQuestStateSubsystem* ObjectiveRegistry(const UQuestStep& Step)
+	{
+		auto* World = Step.GetWorld();
+		auto* Game = World ? World->GetGameInstance() : nullptr;
+		return Game ? Game->GetSubsystem<UQuestStateSubsystem>() : nullptr;
+	}
+}
 
 void UQuestStep::Activate(FGameplayTag InContextualTag)
 {
@@ -74,6 +86,12 @@ void UQuestStep::InstantiateLiveObjective(const FQuestObjectiveAuthoredConfig& A
 
 	LiveObjective = NewObject<UQuestObjective>(this, ObjClass);
 
+	if (auto* State = ObjectiveRegistry(*this))
+	{
+		// An asset alias can also be the exact address of another running step.
+		// Only claim our own slot. Alias resolution belongs to the read side.
+		State->RegisterActiveObjective(LiveObjective, {InContextualTag});
+	}
 	LiveObjective->DispatchOnObjectiveActivated(Authored, Runtime, InContextualTag);
 }
 
@@ -117,9 +135,9 @@ void UQuestStep::ResetTransientState()
 	++ActivationSerial;
 	Super::ResetTransientState();
 	
-	// LiveObjective was a weak tie to the prior PIE's world - don't touch it (GC cleaned up the UObject), just
-	// Drop the reference. Lookups read the current step directly.
-	LiveObjective = nullptr;
+	// Never revoke a duplicated template's reference into another run.
+	if (IsValid(LiveObjective) && LiveObjective->GetOuter() == this) ReleaseLiveObjective();
+	else LiveObjective = nullptr;
 	CompletionContext = FQuestObjectiveTriggerContext{};
 	ReceivedRuntimeContext = FQuestObjectiveRuntimeContext{};
 	CompletionForwardParams = FQuestObjectiveActivationParams{};

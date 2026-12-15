@@ -191,6 +191,10 @@ public:
 		if (!Enabled && OnTargetReleased) { auto Release = MoveTemp(OnTargetReleased); Release(); }
 	}
 
+	TFunction<void()> OnPart;
+	UFUNCTION()
+	void PartFinished(FGameplayTag Outcome, FName Path) { if (OnPart) OnPart(); }
+
 	int32 Triggers = 0;
 	TFunction<void()> OnTriggered;
 	virtual void TryCompleteObjective_Implementation(const FQuestObjectiveTriggerContext&) override

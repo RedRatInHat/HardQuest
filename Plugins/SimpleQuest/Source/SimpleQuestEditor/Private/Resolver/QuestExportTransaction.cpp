@@ -185,7 +185,12 @@ FQuestExportTransaction::FFileChange::EState FQuestExportTransaction::FFileChang
     }
     const auto Current = Dir / Live;
     if (Live.Equals(Before, ESearchCase::CaseSensitive) && QuestPublication::MatchesImage(Current, Work / TEXT("before") / Before))
+    {
+        // After retirement a byte-identical name can belong to another writer.
+        if (ChangesName() && QuestPublication::Recorded(Work / TEXT("retired"), Before)
+            && !QuestPublication::Recorded(Work / TEXT("restored"), Before)) return EState::Conflict;
         return EState::Original;
+    }
     if (Live.Equals(Next, ESearchCase::CaseSensitive) && QuestPublication::Recorded(Work / TEXT("published"), Next)
         && QuestPublication::MatchesImage(Current, Work / TEXT("next") / Next))
         return EState::Staged;
@@ -241,7 +246,12 @@ bool FQuestExportTransaction::RollBack(FString& Error)
         if (State == EState::Conflict) return false;
         if (State == EState::Original) continue;
         if (State == EState::Staged && File.ChangesName() && !IO.Delete(*(Dir / File.Live), true, false, true)) return false;
-        if (!File.Before.IsEmpty() && !QuestPublication::Copy(Before / File.Before, Dir / File.Before, !File.ChangesName())) return false;
+        if (!File.Before.IsEmpty())
+        {
+            if (!QuestPublication::Copy(Before / File.Before, Dir / File.Before, !File.ChangesName())) return false;
+            if (File.ChangesName() && (!IO.MakeDirectory(*(Work / TEXT("restored")), true)
+                || !QuestPublication::Record(Work / TEXT("restored"), File.Before))) return false;
+        }
     }
     if (!IO.Delete(*Journal, true)) return false;
     IO.DeleteDirectory(*Work, false, true);
@@ -312,6 +322,27 @@ bool FQuestExportTransaction::Publish(const TMap<FString, FString>& Files, const
             !IO.Delete(*(Dir / Name), true) || !QuestPublication::Record(Retired, Name))) return Abort();
         ++Removed;
     }
+    // The lease serializes exporters, not external writers. Re-index physical
+    // names (including retired spellings) at both publication boundaries.
+    auto VerifyImage = [&](bool WithMarker)
+    {
+        FChanges Current;
+        const bool HadMarker = !Changes.FindChecked(GQuestExportMarkerName).Before.IsEmpty();
+        if (!IndexFiles(Old.Files, Next.Files, HadMarker, Current, Error)) return false;
+        for (const auto& Pair : Current)
+        {
+            const auto& File = Pair.Value;
+            const bool PendingMarker = !WithMarker && Pair.Key == GQuestExportMarkerName;
+            const auto& Expected = PendingMarker ? File.Before : File.Next;
+            if (!File.Live.Equals(Expected, ESearchCase::CaseSensitive)
+                || (!Expected.IsEmpty() && !QuestPublication::MatchesImage(Dir / Expected, (PendingMarker ? Before : After) / Expected)))
+            {
+                Error = TEXT("Publication conflict at ") + (Dir / Pair.Key) + TEXT(". Keep the journal at ") + Journal;
+                return false;
+            }
+        }
+        return true;
+    };
     TArray<FString> Ordered = Next.Files;
     Ordered.Add(GQuestExportMarkerName);
     for (int32 Index = 0; Index < Ordered.Num(); ++Index)
@@ -320,6 +351,7 @@ bool FQuestExportTransaction::Publish(const TMap<FString, FString>& Files, const
         if (Interrupt && Interrupt(Index)) return false;
 #endif
         const FString& Name = Ordered[Index];
+        if (Name == GQuestExportMarkerName && !VerifyImage(false)) return false;
         const auto& File = Changes.FindChecked(Name.ToLower());
         // The exporter lease cannot exclude changes made by an external editor.
         const bool bReplace = !File.Live.IsEmpty() && !File.ChangesName();
@@ -327,6 +359,7 @@ bool FQuestExportTransaction::Publish(const TMap<FString, FString>& Files, const
         if (!QuestPublication::Copy(After / Name, Dir / Name, bReplace) ||
             !QuestPublication::Record(Published, Name)) return Abort();
     }
+    if (!VerifyImage(true)) return false;
     if (!IO.Delete(*Journal, true)) return Abort();
     bPrepared = false;
     Error.Reset();

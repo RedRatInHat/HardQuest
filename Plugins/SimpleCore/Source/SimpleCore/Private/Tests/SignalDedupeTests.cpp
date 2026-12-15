@@ -344,6 +344,16 @@ bool FSignalDeliveryContract::RunTest(const FString&)
         TestEqual(TEXT("Exact parent matches one input"), Receiver->CallsA, 1);
         TestTrue(TEXT("Actual parent channel"), Receiver->LastChannelA == Root);
     }
+    Bus->SubscribeMessage(Child, Receiver, &L::HandlerA, Exact);
+    for (const bool Reverse : {false, true})
+    for (const bool All : {false, true})
+    {
+        const FGameplayTag First = Reverse ? Child : Root;
+        Receiver->CallsA = 0;
+        Bus->PublishMessageOnChannels({First, Reverse ? Root : Child}, Payload, All);
+        TestEqual(TEXT("One callback unless every channel is requested"), Receiver->CallsA, All ? 2 : 1);
+        if (!All) TestEqual(TEXT("Separate exact bindings preserve the first input"), Receiver->LastChannelA, First);
+    }
     Bus->UnsubscribeListener(Receiver);
     Receiver->CallsA = 0;
     for (const FName Role : {FName(TEXT("A")), FName(TEXT("A")), FName(TEXT("B"))})

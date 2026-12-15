@@ -131,7 +131,8 @@ void UTypewriterTextBlock::Reveal(bool bInstant)
     // Arm the next tick before notifying observers. A pause or a delay edit in
     // OnCharAdded then owns the timer, including the very next character.
     if (!bComplete) Schedule(Delay);
-    if (bUseTypewriterEffect && CharacterIndex > StartIndex)
+    // A started reveal owes its final chunk even when subsequent lines are instant.
+    if ((StartIndex > 0 || bUseTypewriterEffect) && CharacterIndex > StartIndex)
         OnCharAdded.Broadcast(FullString.Mid(StartIndex, CharacterIndex - StartIndex));
     if (!Current(Expected) || bIsPaused || Phase != EPhase::Revealing) return;
     if (!bComplete) return;

@@ -3,6 +3,7 @@
 
 #include "Resolver/QuestInPlacePlanner.h"
 #include "ISimpleQuestEditorModule.h"
+#include "Resolver/QuestGraphStaging.h"
 #include "Resolver/QuestBundleTransforms.h"
 
 #include "Quests/QuestlineGraph.h"
@@ -287,6 +288,13 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 			if (!bCreate && PlanEntry.Changes.IsEmpty()) continue;
 			const auto* Row = NodeRowsByKey.FindRef(PlanEntry.Key);
 			if (!Row || !NodeClass->IsChildOf(UQuestlineNodeBase::StaticClass())) continue;
+			if (!QuestGraphStaging::CanProjectPins(*NodeClass))
+			{
+				// Legacy extensions have no pure predictor. Do not guess the final
+				// layout from their current pins. Verify the actual edit on commit.
+				IncomingPinLayouts.Add(bCreate ? PlanEntry.Key : PlanEntry.Guid, nullptr);
+				continue;
+			}
 			auto* Preview = ProjectPinLayout(*Scratch, NodeClass, Live, PlanEntry, *Row, OutPlan.Refusals);
 			Scratch->Nodes.Add(Preview);
 			IncomingPinLayouts.Add(bCreate ? PlanEntry.Key : PlanEntry.Guid, Preview);

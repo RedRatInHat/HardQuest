@@ -159,6 +159,7 @@ SimpleQuest.Ordering.SiblingFallsToLayoutThenName
 SimpleQuest.Ordering.SortIsIndependentOfInputOrder
 SimpleQuest.Ordering.UnstartedDoesNotCompareOnArrival
 SimpleQuest.Ownership.Access
+SimpleQuest.Ownership.CompositeObjective
 SimpleQuest.Ownership.Contributions
 SimpleQuest.Ownership.CrossBoundary.AddressedReplay
 SimpleQuest.Ownership.CrossBoundary.BlockIsolation
@@ -176,6 +177,7 @@ SimpleQuest.Ownership.HoldAuthority
 SimpleQuest.Ownership.IndependentProjection
 SimpleQuest.Ownership.LateObserver
 SimpleQuest.Ownership.MissingOwner
+SimpleQuest.Ownership.MixedRegistration
 SimpleQuest.Ownership.OfferAdmission
 SimpleQuest.Ownership.ReplyLifetime
 SimpleQuest.Ownership.ReplyTrace
@@ -293,6 +295,9 @@ SimpleQuest.Resolver.DataTableReadProducesTypedBundle
 SimpleQuest.Resolver.EnumeratedColumnsUseAuthoredNames
 SimpleQuest.Resolver.Export.MarkerCarriesRecipe
 SimpleQuest.Resolver.ExportPlansRatherThanWritesIntoATable
+SimpleQuest.Resolver.Extension.Schema
+SimpleQuest.Resolver.Extension.Undo
+SimpleQuest.Resolver.Extension.Wire
 SimpleQuest.Resolver.FingerprintDistinguishesContent
 SimpleQuest.Resolver.Guard.AcceptsCleanMapping
 SimpleQuest.Resolver.Guard.BoundColumnAbsent
@@ -482,6 +487,7 @@ SimpleUI.Typewriter.AppendDuringSkip
 SimpleUI.Typewriter.ClearDuringSkip
 SimpleUI.Typewriter.DelayDuringChar
 SimpleUI.Typewriter.EndIdentity
+SimpleUI.Typewriter.FinishActiveLine
 SimpleUI.Typewriter.InsertDuringSkip
 SimpleUI.Typewriter.Instant
 SimpleUI.Typewriter.InterruptChar

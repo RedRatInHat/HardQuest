@@ -4547,6 +4547,11 @@ bool FQuestRestoreVersionContract::RunTest(const FString&)
 		const auto& Snapshot = *Field->ContainerPtrToValuePtr<FSimpleQuestSaveSnapshot>(Loaded);
 		if (Snapshot.Version != 2 || !RestoreChecked(*this, Archived.World, Snapshot)) return false;
 		TestTrue(TEXT("Archived v2 progress"), Graph.Get(Archived) && Graph.Get(Archived)->GetCurrentElements() == 2);
+		auto Filtered = Snapshot;
+		for (auto& Pair : Filtered.ObjectiveStates) Pair.Value.bHasState = false;
+		const FQuestWorld Next;
+		TestTrue(TEXT("v2 filtered progress survives"), RestoreChecked(*this, Next.World, Filtered)
+			&& Graph.Get(Next) && Graph.Get(Next)->GetCurrentElements() == 2);
 		TestTrue(TEXT("Historical file unchanged"), FFileHelper::LoadFileToArray(After,*File) && Original == After);
 	}
 	const FQuestWorld Game;
@@ -4555,6 +4560,39 @@ bool FQuestRestoreVersionContract::RunTest(const FString&)
 	First->SetCurrentElements(2);
 	const auto Saved = USimpleQuestBlueprintLibrary::CaptureQuestState(Game.World);
 	TestEqual(TEXT("New saves use placement input schema v3"), Saved.Version, 3);
+	for (int32 Count : {0, 2})
+	{
+		auto Legacy = Saved;
+		Legacy.RequiredPlacements.Reset();
+		Legacy.Version = 1;
+		for (auto& Pair : Legacy.ObjectiveStates)
+		{
+			Pair.Value.bHasState = false;
+			Pair.Value.CurrentElements = Count;
+		}
+		const FQuestWorld Previous;
+		if (!RestoreChecked(*this, Previous.World, Legacy)) return false;
+		auto* Loaded = Graph.Get(Previous);
+		TestTrue(TEXT("v1 filtered counter resumes"), Loaded && Loaded->GetCurrentElements() == Count && Loaded->GetMaxElements() == 3);
+		auto Written = USimpleQuestBlueprintLibrary::CaptureQuestState(Previous.World);
+		const FQuestWorld Again;
+		TestTrue(TEXT("Rewritten progress resumes"), RestoreChecked(*this, Again.World, Written) &&
+			Graph.Get(Again) && Graph.Get(Again)->GetCurrentElements() == Count);
+		for (const auto& Pair : Legacy.ObjectiveStates) TestFalse(TEXT("Input not mutated"), Pair.Value.bHasState);
+	}
+	{
+		auto Ambiguous = Saved;
+		for (auto& Pair : Ambiguous.ObjectiveStates) Pair.Value.bHasState = false;
+		const FQuestWorld Previous;
+		auto* Live = Graph.Start(Previous);
+		TestFalse(TEXT("Missing v3 marker refused"), USimpleQuestBlueprintLibrary::TryApplyQuestSnapshot(Previous.World, Ambiguous));
+		FSimpleQuestSaveSnapshot Refused;
+		TestTrue(TEXT("Ambiguous state cannot be overwritten"),
+			USimpleQuestBlueprintLibrary::TryCaptureWithoutAdvancing(Previous.World, Refused) != EQuestSnapshotCaptureResult::Captured);
+		TestTrue(TEXT("Refusal keeps previous instance"), Graph.Get(Previous) == Live);
+		TestTrue(TEXT("Valid retry restores the original count"), RestoreChecked(*this, Previous.World, Saved) &&
+			Graph.Get(Previous) && Graph.Get(Previous)->GetCurrentElements() == 2);
+	}
 	const auto HoldA = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(Game.World, Graph.Tag, TEXT("A"), true);
 	const auto HoldB = USimpleQuestBlueprintLibrary::HoldQuestAdvancement(Game.World, Graph.Tag, TEXT("B"), true);
 	FSimpleQuestSaveSnapshot Strict;
@@ -5531,12 +5569,136 @@ bool FQuestExitVerification::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestCompositeExtension, "SimpleQuest.Ownership.CompositeObjective", QuestCompilePublicationTests::Flags)
+bool FQuestCompositeExtension::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	using FProbe = UQuestEditingObjectiveProbe;
+	const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+	for (bool All : {true,false})
+	for (bool Reverse : {true,false})
+	{
+		FCountingGraph Graph;
+		const FQuestWorld Game;
+		if (!Graph.Build(FProbe::StaticClass())) return false;
+		auto* Root = Cast<FProbe>(Graph.Start(Game));
+		if (!Root) return false;
+		int32 Parts = 0, Finishes = 0;
+		Root->OnPart = [&]
+		{
+			if (++Parts == (All ? 2 : 1))
+			{
+				++Finishes;
+				Root->SetCurrentElements(2);
+				Root->CompleteByAddingProgress(Solved);
+			}
+		};
+		const auto CreatePart = [&]()
+		{
+			auto* Part = NewObject<FProbe>(Root);
+			FQuestObjectiveAuthoredConfig Config;
+			Config.NumElementsRequired = 3;
+			Part->DispatchOnObjectiveActivated(Config, {}, Graph.Tag);
+			Part->OnQuestObjectiveComplete.AddDynamic(Root, &FProbe::PartFinished);
+			Part->SetCurrentElements(2);
+			Part->OnTriggered = [=] { Part->CompleteByAddingProgress(Solved); };
+			TestEqual(TEXT("Live child owns its progress"), Part->GetCurrentElements(), 2);
+			return Part;
+		};
+		auto* A = CreatePart();
+		auto* B = CreatePart();
+		if (Reverse) Swap(A,B);
+		A->DispatchTryCompleteObjective({});
+		TestEqual(TEXT("Child receives its own trigger"), A->Triggers, 1);
+		TestEqual(TEXT("Parent decides when it is done"), Finishes, All ? 0 : 1);
+		B->DispatchTryCompleteObjective({});
+		TestEqual(TEXT("Only live children finish"), Parts, All ? 2 : 1);
+		TestEqual(TEXT("Parent resolves exactly once"), Finishes, 1);
+	}
+	// A delayed reply may keep a child alive across a replacement and GC.
+	for (bool Restore : {false, true})
+	{
+		FCountingGraph Graph;
+		const FQuestWorld Game;
+		if (!Graph.Build(FProbe::StaticClass())) return false;
+		auto* Root = Graph.Start(Game);
+		if (!Root) return false;
+		const auto Snapshot = USimpleQuestBlueprintLibrary::CaptureQuestState(Game.World);
+		TStrongObjectPtr<FProbe> Child(NewObject<FProbe>(Root));
+		FQuestObjectiveAuthoredConfig Config;
+		Config.NumElementsRequired = 3;
+		Child->DispatchOnObjectiveActivated(Config, {}, Graph.Tag);
+		Child->SetCurrentElements(2);
+		Child->OnEnableTarget.AddDynamic(Child.Get(), &FProbe::RecordTarget);
+		Child->SetTarget(Game.World, true);
+		Child->OnTriggered = [&]
+		{
+			if (Restore) RestoreChecked(*this, Game.World, Snapshot);
+			else
+			{
+				USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+				Graph.Start(Game);
+			}
+			Child->CompleteByAddingProgress(Solved);
+		};
+		Child->DispatchTryCompleteObjective({});
+		CollectGarbage(RF_NoFlags);
+		Child->DispatchTryCompleteObjective({});
+		Child->SetTarget(Game.World, true);
+		TestEqual(TEXT("Cancelled child only releases its target"), Child->TargetTransitions, TArray<bool>{true, false});
+		TestTrue(TEXT("Late child cannot progress"), Child->Triggers == 1 && Child->GetCurrentElements() == 2);
+		auto* NewRoot = Cast<FProbe>(Graph.Get(Game));
+		if (!TestTrue(TEXT("Replacement retained"), NewRoot && NewRoot != Root && !NewRoot->HasCompleted())) return false;
+		NewRoot->DispatchTryCompleteObjective({});
+		TestEqual(TEXT("Replacement still receives input"), NewRoot->Triggers, 1);
+	}
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestExtensionRegistration, "SimpleQuest.Ownership.MixedRegistration", QuestCompilePublicationTests::Flags)
+bool FQuestExtensionRegistration::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	for (bool ExternalFirst : {true, false})
+	{
+		const FQuestWorld Game;
+		FCountingGraph Graph;
+		if (!Graph.Build()) return false;
+		auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+		auto* External = NewObject<UCountingQuestObjective>(Game.World->SpawnActor<AActor>());
+		if (ExternalFirst) State->RegisterActiveObjective(External,{Graph.Tag});
+		USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Graph.Source.Graph);
+		auto* Live = State->GetObjectiveAtPlacement(Graph.Tag);
+		if (!Live) return false;
+		if (!ExternalFirst) State->RegisterActiveObjective(External,{Graph.Tag});
+		TestTrue(TEXT("Public lookup follows registration order"), Graph.Get(Game) == (ExternalFirst ? Live : External));
+		State->UnregisterActiveObjective(External);
+		TestTrue(TEXT("Removal never revives displaced registrations"), Graph.Get(Game) == (ExternalFirst ? Live : nullptr));
+		TestTrue(TEXT("Step retains its exact activation"), State->GetObjectiveAtPlacement(Graph.Tag) == Live);
+	}
+	return !HasAnyErrors();
+}
+
 // T02. Two distinct activations may highlight the same actor or class.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestTargetLeaseTest, "SimpleQuest.Ownership.TargetLifetime", QuestCompilePublicationTests::Flags)
 bool FQuestTargetLeaseTest::RunTest(const FString&)
 {
 	using namespace QuestCompilePublicationTests;
 	using API = USimpleQuestBlueprintLibrary;
+	{
+		const FQuestWorld Game;
+		auto* Target = Game.World->SpawnActor<AActor>();
+		auto* Owner = NewObject<UQuestEditingObjectiveProbe>(Target);
+		auto* Early = NewObject<UQuestEditingObjectiveProbe>(Target);
+		auto* Late = NewObject<UQuestEditingObjectiveProbe>(Target);
+		Owner->OnEnableTarget.AddDynamic(Early, &UQuestEditingObjectiveProbe::RecordTarget);
+		Owner->SetTarget(Target, true);
+		Owner->OnEnableTarget.RemoveDynamic(Early, &UQuestEditingObjectiveProbe::RecordTarget);
+		Owner->OnEnableTarget.AddDynamic(Late, &UQuestEditingObjectiveProbe::RecordTarget);
+		Owner->SetTarget(Target, false);
+		TestEqual(TEXT("Removed handler stays removed"), Early->TargetTransitions, TArray<bool>{true});
+		TestEqual(TEXT("Replacement receives release"), Late->TargetTransitions, TArray<bool>{false});
+	}
 	// T05. The original self-bound observer can expire before the last owner releases.
 	for (bool WithHUD : {false, true})
 	{
@@ -5545,17 +5707,21 @@ bool FQuestTargetLeaseTest::RunTest(const FString&)
 		TStrongObjectPtr<UQuestEditingObjectiveProbe> First(NewObject<UQuestEditingObjectiveProbe>(Target));
 		TStrongObjectPtr<UQuestEditingObjectiveProbe> Last(NewObject<UQuestEditingObjectiveProbe>(Target));
 		TStrongObjectPtr<UQuestEditingObjectiveProbe> HUD(NewObject<UQuestEditingObjectiveProbe>());
+		auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
 		Target->SetActorHiddenInGame(true);
+		TStrongObjectPtr<UQuestEditingObjectiveProbe> Effect(NewObject<UQuestEditingObjectiveProbe>());
+		Effect->ApplyTarget = [](UObject* Object, bool Enabled) { CastChecked<AActor>(Object)->SetActorHiddenInGame(!Enabled); };
+		State->OnQuestTargetVisibility.AddDynamic(Effect.Get(), &UQuestEditingObjectiveProbe::RecordTarget);
+		if (WithHUD) State->OnQuestTargetVisibility.AddDynamic(HUD.Get(), &UQuestEditingObjectiveProbe::RecordTarget);
 		for (auto* Owner : {First.Get(), Last.Get()})
 		{
-			Owner->ApplyTarget = [](UObject* Object, bool Enabled) { CastChecked<AActor>(Object)->SetActorHiddenInGame(!Enabled); };
 			Owner->OnEnableTarget.AddDynamic(Owner, &UQuestEditingObjectiveProbe::RecordTarget);
-			if (WithHUD) Owner->OnEnableTarget.AddDynamic(HUD.Get(), &UQuestEditingObjectiveProbe::RecordTarget);
 			Owner->SetTarget(Target, true);
 		}
 		First->SetTarget(Target, false);
-		TestEqual(TEXT("One initial enable"), First->TargetTransitions, TArray<bool>{true});
-		TestTrue(TEXT("No second enable"), Last->TargetTransitions.IsEmpty());
+		TestEqual(TEXT("One initial enable"), Effect->TargetTransitions, TArray<bool>{true});
+		TestEqual(TEXT("First receives local pair"), First->TargetTransitions, TArray<bool>{true, false});
+		TestEqual(TEXT("Second receives its own enable"), Last->TargetTransitions, TArray<bool>{true});
 		TWeakObjectPtr<UQuestEditingObjectiveProbe> Released(First.Get());
 		First.Reset();
 		CollectGarbage(RF_NoFlags);
@@ -5564,7 +5730,14 @@ bool FQuestTargetLeaseTest::RunTest(const FString&)
 		Last->SetTarget(Target, false);
 		TestTrue(TEXT("The last release hides the actor even with an independent observer"), Target->IsHidden());
 		if (WithHUD) TestEqual(TEXT("Observer receives exactly one pair"), HUD->TargetTransitions, TArray<bool>{true, false});
-		TestEqual(TEXT("Live owner disables after original observer expires"), Last->TargetTransitions, TArray<bool>{false});
+		TestEqual(TEXT("Live owner disables after original observer expires"), Last->TargetTransitions, TArray<bool>{true,false});
+		TestEqual(TEXT("One physical pair across GC"), Effect->TargetTransitions, TArray<bool>{true,false});
+		Effect->OnTargetReleased = [&] { Last->SetTarget(Target,true); };
+		Last->SetTarget(Target,true);
+		Last->SetTarget(Target,false);
+		TestFalse(TEXT("Reacquisition in release wins"), Target->IsHidden());
+		Last->SetTarget(Target,false);
+		TestTrue(TEXT("Reacquired owner releases"), Target->IsHidden());
 	}
 	enum class EClaims { Single, SharedObserver, DistinctObservers, SilentFirst, SilentLast };
 	for (const auto Claims : {EClaims::Single, EClaims::SharedObserver, EClaims::DistinctObservers, EClaims::SilentFirst, EClaims::SilentLast})
@@ -5578,6 +5751,9 @@ bool FQuestTargetLeaseTest::RunTest(const FString&)
 		const bool Shared = Claims != EClaims::Single;
 		TStrongObjectPtr<UQuestEditingObjectiveProbe> Sink(NewObject<UQuestEditingObjectiveProbe>());
 		TStrongObjectPtr<UQuestEditingObjectiveProbe> Peer(NewObject<UQuestEditingObjectiveProbe>());
+		TStrongObjectPtr<UQuestEditingObjectiveProbe> Effect(NewObject<UQuestEditingObjectiveProbe>());
+		Game.Instance->GetSubsystem<UQuestStateSubsystem>()->OnQuestTargetVisibility.AddDynamic(
+			Effect.Get(), &UQuestEditingObjectiveProbe::RecordTarget);
 		const auto Begin = [&](FCountingGraph& Graph)
 		{
 			auto* Owner = Cast<UQuestEditingObjectiveProbe>(Graph.Start(Game));
@@ -5594,7 +5770,7 @@ bool FQuestTargetLeaseTest::RunTest(const FString&)
 		auto* First = Begin(A);
 		auto* Other = Shared ? Begin(B) : nullptr;
 		if (!First || !Target || (Shared && !Other)) return false;
-		TestEqual(TEXT("One physical enable"), Sink->TargetTransitions, TArray<bool>{true});
+		TestEqual(TEXT("One physical enable"), Effect->TargetTransitions, TArray<bool>{true});
 		const bool OtherFirst = Shared && Reverse;
 		API::DeactivateQuest(Game.World, OtherFirst ? B.Tag : A.Tag);
 		auto* Retired = OtherFirst ? Other : First;
@@ -5603,12 +5779,15 @@ bool FQuestTargetLeaseTest::RunTest(const FString&)
 		Retired->SetTarget(Target, true);
 		if (Shared)
 		{
-			TestEqual(TEXT("A surviving owner keeps its highlight"), Sink->TargetTransitions, TArray<bool>{true});
+			TestEqual(TEXT("A surviving owner keeps its highlight"), Effect->TargetTransitions, TArray<bool>{true});
 			API::DeactivateQuest(Game.World, OtherFirst ? A.Tag : B.Tag);
 		}
 		TestTrue(TEXT("Actual target, including classes"), Sink->LastTarget == Target);
-		TestEqual(TEXT("Exactly one disable on final teardown"), Sink->TargetTransitions, TArray<bool>{true, false});
-		TestTrue(TEXT("No orphan disable for the second observer"), Peer->TargetTransitions.IsEmpty());
+		TestEqual(TEXT("Exactly one disable on final teardown"), Effect->TargetTransitions, TArray<bool>{true, false});
+		TestEqual(TEXT("Every local registration receives its pair"), Sink->TargetTransitions,
+			Claims == EClaims::SharedObserver ? TArray<bool>{true,true,false,false} : TArray<bool>{true,false});
+		TestEqual(TEXT("Distinct listeners receive independent pairs"), Peer->TargetTransitions,
+			Claims == EClaims::DistinctObservers ? TArray<bool>{true,false} : TArray<bool>{});
 	}
 	// Completing a step keeps its objective alive until the end of the frame.
 	FCountingGraph Replay;

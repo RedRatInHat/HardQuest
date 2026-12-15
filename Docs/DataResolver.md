@@ -83,6 +83,14 @@ An in-place graph preview includes the root, its owned rewards and the editable 
 
 These contracts run under `SimpleQuest.Resolver` as `Read.TypedSource`, `Plan.ResetReference`, `RoundTrip.RemovedWire` and `RowApplyReviewedValues`.
 
+### Extension contracts
+
+A re-import invokes property notifications on the edited objects once, inside the caller's transaction. The resolver can simulate its own graph structure. A custom node may opt into read-only pin prediction with `UCLASS(meta=(QuestPreviewPins))` if allocating pins on scratch data has no side effects. Custom schemas and arbitrary edit hooks are verified on the actual edited graph. Include all affected levels if the resolver cannot prove that protected connections survive. Check the returned refusals, execution counts and compilation status. An edit that fails verification after a callback must be undone in the editor. Undo cannot retract external I/O performed by an extension.
+
+A named custom output uses `wire:Category(PinName)`. Output names must be unique in that category. A schema that accepts multiple prerequisite sources must provide the corresponding compiler through `RegisterCompilerFactory` and override `CompilePrerequisiteExpression`. The default schema accepts a single source.
+
+If publication reports competing edits, preserve the journal and backup directory. Resolve foreign edits before retrying. The exporter's lease coordinates participating exporters only.
+
 ## Gating it in CI
 
 The plan the panel shows can also run with no editor session, across a whole tree of exported data at once - which is the form a build server needs.

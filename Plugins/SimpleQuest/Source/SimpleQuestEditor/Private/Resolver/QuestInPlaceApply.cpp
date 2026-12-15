@@ -5,6 +5,8 @@
 #include "Resolver/QuestGraphStaging.h"
 #include "Graph/QuestTopology.h"
 
+#include "Graph/QuestlineGraphSchema.h"
+#include "UObject/UObjectHash.h"
 #include "CoreGlobals.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
@@ -155,15 +157,18 @@ int32 ApplyQuestChangesToObject(UObject* Owner, const FString& OwnerKey, const T
 
 		// Modify the OWNING OBJECT even when the write lands in a struct inside it - undo records objects, and a struct
 		// has nothing of its own to record.
-		Target->Owner->Modify();
-		Target->Owner->PreEditChange(Prop);
+		if (!CompiledSource)
+		{
+			Target->Owner->Modify();
+			Target->Owner->PreEditChange(Prop);
+		}
 		if (!RestoreQuestCell(Prop, Prop->ContainerPtrToValuePtr<void>(Target->Memory), Change.IncomingValue))
 		{
 			OutSkipped.Add(FString::Printf(TEXT("'%s' could not be written to '%s' - the value does not fit that property"),
 				*Change.Property, *OwnerKey));
 			continue;
 		}
-		PendingNotifies.Emplace(Target->Owner, Prop);
+		if (!CompiledSource) PendingNotifies.Emplace(Target->Owner, Prop);
 		++Written;
 	}
 
@@ -305,7 +310,7 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 	}
 
 	// Record the questline for undo. The actual edits below mark it dirty.
-	Target.Modify(false);
+	if (!CompiledSource) Target.Modify(false);
 
 	// Shared by the create and move passes, consumed by the single pin-refresh below. Declared out here because a move
 	// can land in a container a create just made, and both have to reach the same refresh.
@@ -348,7 +353,7 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 				}
 				else
 				{
-					Level->Modify();
+					if (!CompiledSource) Level->Modify();
 					if (UEdGraphNode* Node = SpawnQuestNodeFromRow(Level, **Row, Bundle, NodeByKey, Consumed, SpawnWarnings))
 					{
 						if (auto* Container = Cast<UQuestlineNode_Quest>(Node); Container && LevelsWithAuthoredEntry.Contains(Entry.Key))
@@ -400,9 +405,9 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			if (Source == Dest) { continue; }   // the plan and the graph already agree; nothing to relocate
 
 			// Modify all three before touching anything: the two node arrays change, and the node's outer changes.
-			Source->Modify();
-			Dest->Modify();
-			Node->Modify();
+			if (!CompiledSource) Source->Modify();
+			if (!CompiledSource) Dest->Modify();
+			if (!CompiledSource) Node->Modify();
 			Source->Nodes.Remove(Node);
 			Dest->Nodes.Add(Node);
 			Node->Rename(nullptr, Dest);
@@ -454,8 +459,8 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 					*Edge.From, *Edge.Type, *Edge.To));
 				return;
 			}
-			(*FromNode)->Modify();
-			(*ToNode)->Modify();
+			if (!CompiledSource) (*FromNode)->Modify();
+			if (!CompiledSource) (*ToNode)->Modify();
 			SourcePin->BreakLinkTo(LinkedTarget);
 			++OutResult.EdgesChanged;
 		}
@@ -494,8 +499,8 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 			UEdGraph* OwningGraph = Node->GetGraph();
 			if (!OwningGraph) { OutResult.Skipped.Add(FString::Printf(TEXT("orphan '%s' has no owning graph"), *Entry.Key)); continue; }
 
-			OwningGraph->Modify();
-			Node->Modify();
+			if (!CompiledSource) OwningGraph->Modify();
+			if (!CompiledSource) Node->Modify();
 			Node->BreakAllNodeLinks();
 			OwningGraph->RemoveNode(Node);
 			++OutResult.EntitiesDeleted;
@@ -535,7 +540,7 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 		});
 		if (bChildTopologyChanged)
 		{
-			Object->Modify();
+			if (!CompiledSource) Object->Modify();
 			TSet<FString> Consumed;
 			TArray<FString> ChildWarnings;
 			ReattachQuestInstancedChildren(Object, Entry.Key, Bundle, Consumed, ChildWarnings, EQuestChildImportMode::Reconcile);
@@ -652,10 +657,99 @@ static void ApplyQuestPlanToGraph(UQuestlineGraph& Target, const FQuestInPlacePl
 	// pre-apply state until something unrelated forces a redraw. Here rather than in the passes so every caller gets
 	// it, the panel included, and no future pass has to remember. Skipped when nothing was written, so a no-op apply
 	// stays genuinely inert.
-	if (OutResult.ChangedAnything())
+	if (!CompiledSource && OutResult.ChangedAnything())
 	{
 		FSimpleQuestEditorUtilities::NotifyGraphAndDescendants(Target.QuestlineEdGraph);
 	}
+}
+
+// Only run the structural simulation over implementations owned by this module.
+// Unknown editor hooks (including PostDuplicate and ReconstructNode) may mutate
+// other assets even when their object lives in a transient package.
+static bool CanStageStructure(const UQuestlineGraph& Target, const FQuestDataBundle& Bundle)
+{
+	const auto Owned = [](const UClass& Type)
+	{
+		return Type.GetOutermost() == UQuestlineGraph::StaticClass()->GetOutermost()
+			|| Type.GetOutermost() == UQuestlineNodeBase::StaticClass()->GetOutermost()
+			|| Type.GetOutermost() == UEdGraph::StaticClass()->GetOutermost()
+			|| Type.GetOutermost() == UObject::StaticClass()->GetOutermost();
+	};
+	bool Safe = Owned(*Target.GetClass());
+	ForEachObjectWithOuter(&Target, [&](UObject* Object)
+	{
+		if (!Owned(*Object->GetClass())) Safe = false;
+		if (const auto* Level = Cast<UEdGraph>(Object))
+			if (Level->Schema != UQuestlineGraphSchema::StaticClass()) Safe = false;
+	});
+	if (!Safe) return false;
+	for (const auto& Table : Bundle.TablesByType)
+		for (const auto& Row : Table.Value.Rows)
+			if (const auto* Class = ResolveQuestBundleClass(Row.Get(TEXT("class"))); Class && !Owned(*Class)) return false;
+	return true;
+}
+
+static void VerifyQuestEdit(const UQuestlineGraph& Graph, const FQuestInPlacePlan& Plan, const FQuestDataBundle& Bundle,
+	const TMap<FString, const FQuestDataRow*>& NodeRowsByKey, TArray<FString>& Errors)
+{
+	FQuestInPlacePlan Remaining;
+	PlanQuestInPlace(Graph, Bundle, NodeRowsByKey, {}, Remaining, Plan.ImportPolicies);
+	Errors.Append(Remaining.Refusals);
+	auto ReportProtectedWire = [&Errors](const FQuestInPlacePlan& Owner, const FQuestDataEdge& Edge)
+	{
+		const auto Label = [&Owner](const FString& Key)
+		{
+			const FString* Name = Owner.LabelByKey.Find(Key);
+			return Name ? *Name : Key;
+		};
+		Errors.Add(FString::Printf(TEXT("Include the affected graph level before changing '%s' %s '%s'."),
+			*Label(Edge.From), *Edge.Type, *Label(Edge.To)));
+	};
+	for (const auto& [Id, Edge] : Plan.ProtectedEdges)
+	{
+		// Explicit deletion of an enclosing container includes its inner nodes.
+		if (Remaining.ProtectedEdges.Contains(Id) || !Remaining.LabelByKey.Contains(Edge.From)
+			|| !Remaining.LabelByKey.Contains(Edge.To)) continue;
+		ReportProtectedWire(Plan, Edge);
+	}
+	for (const auto& [Id, Edge] : Remaining.ProtectedEdges)
+	{
+		if (!Plan.ProtectedEdges.Contains(Id)) ReportProtectedWire(Remaining, Edge);
+	}
+	for (const auto* Edges : {&Remaining.AddedEdges, &Remaining.RemovedEdges})
+	{
+		for (const auto& Edge : *Edges)
+		{
+			Errors.Add(FString::Printf(TEXT("The final graph would %s '%s' %s '%s'."),
+				Edges == &Remaining.AddedEdges ? TEXT("lose the edge") : TEXT("keep an extra edge"),
+				*Edge.From, *Edge.Type, *Edge.To));
+		}
+	}
+	for (const FQuestNodePlanEntry& Entry : Remaining.Entries)
+	{
+		// Playing the plan twice must be a no-op for every promised edit. A partial
+		// import can legitimately leave unrelated fields of the preview at defaults.
+		const auto* Requested = Plan.Entries.FindByPredicate([&Entry](const auto& Item)
+		{
+			return Item.Key == Entry.Key;
+		});
+		if (Requested)
+		{
+			for (const auto& RemainingChange : Entry.Changes)
+			{
+				if (FQuestPropertyChange::WriteRestriction(Requested->bIsQuestlineSelf, RemainingChange.Property)) continue;
+				if (Requested->Action == EQuestNodePlanAction::Create ||
+					Requested->Changes.ContainsByPredicate([&](const auto& Edit) { return Edit.Property == RemainingChange.Property; }))
+				{
+					Errors.Add(FString::Printf(TEXT("The final graph would not apply '%s' on '%s'."),
+						*RemainingChange.Property, *Entry.Key));
+				}
+			}
+		}
+		if (Entry.Action != EQuestNodePlanAction::Create && !Entry.bMoved) continue;
+		Errors.Add(FString::Printf(TEXT("The final graph would not contain '%s' in '%s'."), *Entry.Key, *Entry.GraphCell));
+	}
+	if (!Remaining.AmbiguousKeys.IsEmpty()) Errors.Add(TEXT("The final graph would contain ambiguous node keys."));
 }
 
 void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, const FQuestDataBundle& Bundle,
@@ -668,7 +762,14 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 				|| (Entry.Action == EQuestNodePlanAction::Orphan && Options.bDeleteOrphanedNodes);
 		});
 
-	if (bChangesGraph && Target.QuestlineEdGraph && Plan.Refusals.IsEmpty() && Plan.AmbiguousKeys.IsEmpty())
+	if (!bChangesGraph || !Target.QuestlineEdGraph || !Plan.Refusals.IsEmpty() || !Plan.AmbiguousKeys.IsEmpty())
+	{
+		if (!Plan.Refusals.IsEmpty() || !Plan.AmbiguousKeys.IsEmpty()) OutResult.bRefused = true;
+		else if (!Target.QuestlineEdGraph && bChangesGraph) OutResult.bRefused = true;
+		return;
+	}
+
+	if (CanStageStructure(Target, Bundle))
 	{
 		const TStrongObjectPtr<UQuestlineGraph> Preview(QuestGraphStaging::Copy(Target));
 		if (!Preview.IsValid() || !Preview->QuestlineEdGraph)
@@ -689,66 +790,7 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 			return;
 		}
 
-		// Property notifications can reconstruct pins or re-enable orphaned wires. The same planner reads the complete
-		// effective edges and reachable graph levels after staging, including edges absent from the original delta.
-		FQuestInPlacePlan Remaining;
-		PlanQuestInPlace(*Preview, Bundle, NodeRowsByKey, {}, Remaining, Plan.ImportPolicies);
-		OutResult.Skipped.Append(Remaining.Refusals);
-		auto ReportProtectedWire = [&OutResult](const FQuestInPlacePlan& Owner, const FQuestDataEdge& Edge)
-		{
-			const auto Label = [&Owner](const FString& Key)
-			{
-				const FString* Name = Owner.LabelByKey.Find(Key);
-				return Name ? *Name : Key;
-			};
-			OutResult.Skipped.Add(FString::Printf(TEXT("Include the affected graph level before changing '%s' %s '%s'."),
-				*Label(Edge.From), *Edge.Type, *Label(Edge.To)));
-		};
-		for (const auto& [Id, Edge] : Plan.ProtectedEdges)
-		{
-			// Explicit deletion of an enclosing container includes its inner nodes.
-			if (Remaining.ProtectedEdges.Contains(Id) || !Remaining.LabelByKey.Contains(Edge.From)
-				|| !Remaining.LabelByKey.Contains(Edge.To)) continue;
-			ReportProtectedWire(Plan, Edge);
-		}
-		for (const auto& [Id, Edge] : Remaining.ProtectedEdges)
-		{
-			if (!Plan.ProtectedEdges.Contains(Id)) ReportProtectedWire(Remaining, Edge);
-		}
-		for (const auto* Edges : {&Remaining.AddedEdges, &Remaining.RemovedEdges})
-		{
-			for (const auto& Edge : *Edges)
-			{
-				OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would %s '%s' %s '%s'."),
-					Edges == &Remaining.AddedEdges ? TEXT("lose the edge") : TEXT("keep an extra edge"),
-					*Edge.From, *Edge.Type, *Edge.To));
-			}
-		}
-		for (const FQuestNodePlanEntry& Entry : Remaining.Entries)
-		{
-			// Playing the plan twice must be a no-op for every promised edit. A partial
-			// import can legitimately leave unrelated fields of the preview at defaults.
-			const auto* Requested = Plan.Entries.FindByPredicate([&Entry](const auto& Item)
-			{
-				return Item.Key == Entry.Key;
-			});
-			if (Requested)
-			{
-				for (const auto& RemainingChange : Entry.Changes)
-				{
-					if (FQuestPropertyChange::WriteRestriction(Requested->bIsQuestlineSelf, RemainingChange.Property)) continue;
-					if (Requested->Action == EQuestNodePlanAction::Create ||
-						Requested->Changes.ContainsByPredicate([&](const auto& Edit) { return Edit.Property == RemainingChange.Property; }))
-					{
-						OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would not apply '%s' on '%s'."),
-							*RemainingChange.Property, *Entry.Key));
-					}
-				}
-			}
-			if (Entry.Action != EQuestNodePlanAction::Create && !Entry.bMoved) continue;
-			OutResult.Skipped.Add(FString::Printf(TEXT("The final graph would not contain '%s' in '%s'."), *Entry.Key, *Entry.GraphCell));
-		}
-		if (!Remaining.AmbiguousKeys.IsEmpty()) OutResult.Skipped.Add(TEXT("The final graph would contain ambiguous node keys."));
+		VerifyQuestEdit(*Preview, Plan, Bundle, NodeRowsByKey, OutResult.Skipped);
 		if (!OutResult.Skipped.IsEmpty())
 		{
 			OutResult.bRefused = true;
@@ -756,6 +798,28 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 			return;
 		}
 	}
+	else if (Plan.ProtectedEdges.Num())
+	{
+		// A partial update cannot promise anything about wires outside the source
+		// if the final pin layout depends on arbitrary code.
+		const auto& Edge = Plan.ProtectedEdges.CreateConstIterator().Value();
+		OutResult.bRefused = true;
+		OutResult.Skipped.Add(FString::Printf(TEXT("Cannot preview extension wiring. Include the graph level containing '%s' %s '%s' before importing."),
+			*Edge.From, *Edge.Type, *Edge.To));
+		return;
+	}
 
 	ApplyQuestPlanToGraph(Target, Plan, Bundle, NodeRowsByKey, OutResult, Options);
+	if (!OutResult.bRefused && OutResult.ChangedAnything())
+	{
+		TArray<FString> Errors;
+		VerifyQuestEdit(Target, Plan, Bundle, NodeRowsByKey, Errors);
+		if (Errors.Num())
+		{
+			OutResult.bRefused = true;
+			OutResult.Skipped.Append(MoveTemp(Errors));
+		}
+	}
+	if (OutResult.bRefused && OutResult.ChangedAnything())
+		OutResult.Skipped.Add(TEXT("The applied edit did not match the reviewed plan. Compilation stopped. Undo the edit before retrying."));
 }

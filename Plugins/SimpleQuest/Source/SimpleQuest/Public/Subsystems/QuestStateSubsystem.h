@@ -392,9 +392,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Quest|Source")
 	TArray<FQuestRoleSourceInfo> GetActiveObserversForTag(FGameplayTag QueryTag) const;
 
-	/** Exact placement first. Alias-only requests must identify one placement. */
+	/** Read the last registered objective for a key. For commands use exact placement addresses. */
 	UFUNCTION(BlueprintCallable, Category = "Quest|Source")
 	UQuestObjective* GetActiveObjectiveForTag(FGameplayTag QueryTag) const;
+	/** Game-wide physical effect. Separate from each objective's local OnEnableTarget. */
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnQuestTargetVisibility, UObject*, Target, bool, bVisible);
+	UPROPERTY(BlueprintAssignable, Category = "Quest|Source")
+	FOnQuestTargetVisibility OnQuestTargetVisibility;
+
 	// Compatibility lookup only. Gameplay delivery resolves a unique live placement in the manager.
 	void RegisterActiveObjective(UQuestObjective* Objective, const TArray<FGameplayTag>& TagSet);
 	void UnregisterActiveObjective(UQuestObjective* Objective);
@@ -537,10 +542,11 @@ private:
 	struct FTargetUse
 	{
 		TSet<TWeakObjectPtr<const UQuestObjective>> Owners;
-		// Pair the physical disable with the listeners that received the first enable.
-		TFunction<void(UObject*, const UQuestObjective&)> Disable;
+		bool bVisible = false;
+		bool bNotifying = false;
 	};
 	TMap<TWeakObjectPtr<UObject>, FTargetUse> TargetOwners;
+	void UpdateTarget(const UQuestObjective& Owner, UObject* Target, bool Enable);
 	friend class UQuestObjective;
 	TSharedPtr<struct FSignalDeliveryDomain> Delivery;
 	bool bCapturingSnapshot = false;

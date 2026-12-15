@@ -9,6 +9,15 @@
 
 namespace QuestGraphStaging
 {
+    // The plugin can project its own pin builders. An extension may explicitly
+    // opt into the read-only layout contract, without opting into duplicate,
+    // reconstruction, property notification or transaction callbacks.
+    inline bool CanProjectPins(const UClass& Type)
+    {
+        return Type.GetOutermost()->GetFName() == TEXT("/Script/SimpleQuestEditor")
+            || Type.HasMetaData(TEXT("QuestPreviewPins"));
+    }
+
     /** A simulation needs the author's root, owned subobjects and stable identities.
      * External linked assets remain references and are read-only during verification. */
     inline UQuestlineGraph* Copy(UQuestlineGraph& Author)

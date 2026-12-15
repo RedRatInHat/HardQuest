@@ -228,9 +228,7 @@ void ForEachQuestInstancedChild(
 FString QuestEdgeVerb(FName PinCategory, FName TargetCategory)
 {
 	const FString Verb = QuestEdgeVerbs::VerbForConnection(PinCategory, TargetCategory);
-	// The "wire:" spelling stays HERE rather than in the shared table: it is this path's way of writing down a category it
-	// does not have a verb for, and the import direction has no matching parser for it. An asymmetry worth leaving visible
-	// rather than burying in a table that would then look bidirectional.
+	// QuestEdgeVerbs::Parse also accepts the category spelling for extension pins.
 	return Verb.IsEmpty() ? FString::Printf(TEXT("wire:%s"), *PinCategory.ToString()) : Verb;
 }
 
@@ -296,6 +294,7 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 		// Text selectors name a pin in the incoming layout. Existing links already know the physical pin they use.
 		const UQuestlineNodeBase* Node = bIncoming && IncomingPinLayouts ? IncomingPinLayouts->FindRef(Result.From) : nullptr;
 		// Step outcomes can be previewed directly from ObjectiveClass. Container outcomes depend on their child graphs.
+		if (!Node && bIncoming && IncomingPinLayouts && IncomingPinLayouts->Contains(Result.From)) return Result;
 		if (!Node) Node = NodeByGuid.FindRef(Result.From);
 		if (!Node) return Result;
 
@@ -307,7 +306,8 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 			const auto Selector = QuestEdgeVerbs::Parse(Edge.Type);
 			FName TargetCategory = Selector.TargetCategory();
 			const UQuestlineNodeBase* Destination = bIncoming && IncomingPinLayouts ? IncomingPinLayouts->FindRef(Result.To) : nullptr;
-			if (!Destination) Destination = NodeByGuid.FindRef(Result.To);
+			if (!Destination && (!bIncoming || !IncomingPinLayouts || !IncomingPinLayouts->Contains(Result.To)))
+				Destination = NodeByGuid.FindRef(Result.To);
 			const UEdGraphPin* Input = Destination ? ResolveQuestInput(*Destination, Pin->PinType.PinCategory, Edge.Type,
 				EQuestInputUse::Preview) : nullptr;
 			// A combinator's inputs form a bank. The resolver assigns its next vacant slot on connect.
@@ -315,7 +315,7 @@ void CompareQuestEdges(const TArray<FQuestDataEdge>& Incoming, const TArray<FQue
 			{
 				auto& Sources = ProjectedSources.FindOrAdd(Input);
 				Sources.Add(Result.From + TEXT(".") + Pin->PinName.ToString());
-				if (QuestTopology::OverCapacity(*Input, Sources.Num()))
+				if (QuestTopology::OverCapacity(*Input, Sources.Num(), Pin))
 					OutRefusals->AddUnique(FString::Printf(TEXT("Multiple prerequisite sources on %s.%s"),
 						*Edge.To, *Input->PinName.ToString()));
 			}

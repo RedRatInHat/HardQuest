@@ -72,6 +72,15 @@ namespace QuestEdgeVerbs
 		FString BaseVerb, Target;
 		const bool bExplicitTarget = Verb.Split(TEXT("@"), &BaseVerb, &Target);
 		if (bExplicitTarget && Target.IsEmpty()) return Selector;
+		// The wire: form is the exporter's spelling for an extension category.
+		// It still requires a named, unambiguous output of exactly that category.
+		const FString& Name = bExplicitTarget ? BaseVerb : Verb;
+		if (Name.StartsWith(TEXT("wire:")) && Name.Len() > 5 && !Selector.PinName.IsEmpty())
+		{
+			Selector.SourceCategory = FName(*Name.Mid(5));
+			if (bExplicitTarget) Selector.ExplicitTarget = FName(*Target);
+			return Selector;
+		}
 		for (const FEntry& Entry : All())
 		{
 			if ((bExplicitTarget ? BaseVerb : Verb) != Entry.Verb) continue;

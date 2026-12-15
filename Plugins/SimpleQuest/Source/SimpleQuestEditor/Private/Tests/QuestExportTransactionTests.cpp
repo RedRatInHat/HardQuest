@@ -96,6 +96,35 @@ bool FQuestExportTransactionContract::RunTest(const FString& Format)
         TestTrue(TEXT("A case change publishes exactly one new name"), !ExistsExactly(Lower) && ExistsExactly(Upper)
             && FFileHelper::LoadFileToString(Value, *(Folder / Upper)) && Value == TEXT("new"));
     }
+    // A retired name can reappear before marker publication, even on a
+    // case-insensitive volume. No timing assumptions about an external writer.
+    for (bool SameBytes : {false, true})
+    {
+        const FString Folder = Root / (SameBytes ? TEXT("ReappearedSame") : TEXT("Reappeared"));
+        const FString Name = TEXT("old.") + Format.ToLower();
+        const FString External = SameBytes ? TEXT("original") : TEXT("mine");
+        FQuestExportMarker Prior = Previous;
+        Prior.Files = {Name};
+        if (!Write(Folder / Name, TEXT("original")) || !WriteQuestExportMarker(Folder, Prior)) return false;
+        {
+            FQuestExportTransaction Writer(Folder);
+            if (!Writer.Open(Error)) return false;
+            FQuestExportMarker Next = Prior;
+            int32 Removed = 0;
+            Writer.Interrupt = [&](int32 Index)
+            {
+                if (Index == 1) TestTrue(TEXT("Recreate retired file"), Write(Folder / Name, External));
+                return false;
+            };
+            TestFalse(TEXT("Reappearing file blocks publication"),
+                Writer.Publish({{TEXT("other.") + Format.ToLower(), TEXT("new")}}, Prior, Next, Removed, Error));
+            TestFalse(TEXT("Diagnostic names the conflict"), Error.IsEmpty());
+        }
+        FString Value;
+        FQuestExportTransaction Retry(Folder);
+        TestFalse(TEXT("Conflict remains detectable on reopen"), Retry.Open(Error));
+        TestTrue(TEXT("Never replace the external copy"), FFileHelper::LoadFileToString(Value, *(Folder / Name)) && Value == External);
+    }
     // T11. A different editor can create or edit the destination after staging.
     for (const bool Existing : {false, true})
     for (const bool SameBytes : {false, true})

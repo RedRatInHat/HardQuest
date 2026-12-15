@@ -1207,18 +1207,53 @@ UQuestObjective* UQuestStateSubsystem::GetObjectiveAtPlacement(FGameplayTag Addr
 UQuestObjective* UQuestStateSubsystem::GetActiveObjectiveForTag(FGameplayTag QueryTag) const
 {
 	if (!QueryTag.IsValid()) return nullptr;
-	// The consumer registry is a read projection. The manager alone owns placements.
-	if (const auto* External = ActiveObjectivesByTag.Find(QueryTag))
-		if (auto* Value = External->Get()) return Value;
+	// As in the original public registry, removal never revives a displaced
+	// entry. Only the separate placement API may resolve a step directly.
+	const auto Registered = [&](FGameplayTag Key) -> UQuestObjective*
+	{
+		const auto* Entry = ActiveObjectivesByTag.Find(Key);
+		auto* Value = Entry ? Entry->Get() : nullptr;
+		return Value && !Value->HasCompleted() && !Value->IsReleased() ? Value : nullptr;
+	};
+	if (auto* Value = Registered(QueryTag)) return Value;
 	const auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr;
-	UQuestObjective* Current = nullptr;
-	// An inactive exact address is a result. Looking through aliases here can pick a sibling.
-	if (Manager && Manager->QueryObjectiveAt(QueryTag, Current)) return Current;
-	for (const auto& Key : BuildTagSynonymSet(QueryTag))
-		if (const auto* External = ActiveObjectivesByTag.Find(Key))
-			if (auto* Value = External->Get()) return Value;
+	UQuestObjective* Ignored = nullptr;
+	if (Manager && Manager->QueryObjectiveAt(QueryTag, Ignored)) return nullptr;
 	const auto* Linked = ContextualTagsByAssetScopedTag.Find(QueryTag);
-	return Linked && Linked->Num() == 1 ? GetObjectiveAtPlacement((*Linked)[0]) : nullptr;
+	return Linked && Linked->Num() == 1 ? Registered((*Linked)[0]) : nullptr;
+}
+
+void UQuestStateSubsystem::UpdateTarget(const UQuestObjective& Owner, UObject* Target, bool Enable)
+{
+	// Update membership before calling out. An observer can change it again,
+	// including acquiring the target from inside the last release.
+	const TWeakObjectPtr<UObject> Key(Target);
+	{
+		FTargetUse& Use = TargetOwners.FindOrAdd(Key);
+		for (auto It = Use.Owners.CreateIterator(); It; ++It)
+			if (!It->IsValid()) It.RemoveCurrent();
+		if (Enable) Use.Owners.Add(&Owner);
+		else if (!Use.Owners.Remove(&Owner) && Owner.IsReleased())
+		{
+			if (!Use.bNotifying && !Use.bVisible && Use.Owners.IsEmpty()) TargetOwners.Remove(Key);
+			return;
+		}
+	}
+	Owner.OnEnableTarget.Broadcast(Target, Enable);
+	while (auto* Use = TargetOwners.Find(Key))
+	{
+		if (Use->bNotifying) break;
+		const bool Requested = !Use->Owners.IsEmpty();
+		if (!Key.IsValid() || Use->bVisible == Requested)
+		{
+			if (!Requested || !Key.IsValid()) TargetOwners.Remove(Key);
+			break;
+		}
+		Use->bVisible = Requested;
+		Use->bNotifying = true;
+		OnQuestTargetVisibility.Broadcast(Target, Requested);
+		if (auto* Current = TargetOwners.Find(Key)) Current->bNotifying = false;
+	}
 }
 
 void UQuestStateSubsystem::RegisterActiveObjective(UQuestObjective* Objective, const TArray<FGameplayTag>& TagSet)

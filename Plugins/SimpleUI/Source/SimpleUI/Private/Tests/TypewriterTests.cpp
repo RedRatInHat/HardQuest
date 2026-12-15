@@ -14,7 +14,7 @@ IMPLEMENT_COMPLEX_AUTOMATION_TEST(FTypewriterQueueContract, "SimpleUI.Typewriter
 void FTypewriterQueueContract::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
     Names = Commands = { TEXT("Instant"), TEXT("AppendDuringSkip"), TEXT("ReplaceDuringSkip"),
-        TEXT("InsertDuringSkip"), TEXT("PauseFromEnd"), TEXT("ClearDuringSkip"), TEXT("InterruptStart"), TEXT("InterruptChar"), TEXT("PauseAndRelease"), TEXT("TimedDwell"), TEXT("EndIdentity"), TEXT("DelayDuringChar") };
+        TEXT("InsertDuringSkip"), TEXT("PauseFromEnd"), TEXT("ClearDuringSkip"), TEXT("InterruptStart"), TEXT("InterruptChar"), TEXT("PauseAndRelease"), TEXT("TimedDwell"), TEXT("EndIdentity"), TEXT("DelayDuringChar"), TEXT("FinishActiveLine") };
 }
 bool FTypewriterQueueContract::RunTest(const FString& Mode)
 {
@@ -43,6 +43,23 @@ bool FTypewriterQueueContract::RunTest(const FString& Mode)
     Text->SetDisplayDelayMinMax(Instant ? FVector2D::ZeroVector : FVector2D(1.0,1.0));
     Text->SetNextTextDelay(0);
     const FText Line = FText::FromString(TEXT("Same line"));
+    if (Mode == TEXT("FinishActiveLine"))
+    {
+        for (bool Disable : {false, true})
+        {
+            Text->SetUseTypewriterEffect(true);
+            Events->Chunks.Reset();
+            const int32 Before = Events->Ends;
+            Text->QueueText(FText::FromString(TEXT("ABC")));
+            if (Disable) Text->SetUseTypewriterEffect(false);
+            else Text->SkipToEndOfCurrentText();
+            TestEqual(TEXT("Deliver the remainder of the active line"), Events->Chunks, TArray<FString>{TEXT("A"), TEXT("BC")});
+            TestEqual(TEXT("Visible line"), Text->GetText().ToString(), FString(TEXT("ABC")));
+            TestEqual(TEXT("One end"), Events->Ends, Before + 1);
+            Text->SkipAllRemaining();
+        }
+        return !HasAnyErrors();
+    }
     if (Mode == TEXT("DelayDuringChar"))
     {
         Events->AtChar = [Widget = Text.Get()] { Widget->SetDisplayDelayMinMax(FVector2D(0.1, 0.1)); };

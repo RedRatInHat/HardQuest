@@ -42,22 +42,40 @@ void UQuestObjective::OnObjectiveActivated_Implementation(const FQuestObjectiveA
 void UQuestObjective::DispatchOnObjectiveActivated(const FQuestObjectiveAuthoredConfig& Authored, const FQuestObjectiveRuntimeContext& Runtime, FGameplayTag InOwningStepTag)
 {
 	// Detached objects are also used for authoring previews. A live step initializes its instance once.
-	if (bIsReleased || bHasCompleted || OwningStepTag.IsValid()) return;
+	if (!CanWriteProgress() || OwningStepTag.IsValid()) return;
+	if (auto* Parent = GetTypedOuter<UQuestObjective>()) Parent->Parts.AddUnique(this);
 	OwningStepTag = InOwningStepTag;
 	OnObjectiveActivated(Authored, Runtime);
 }
 
+UQuestObjective::FActivation UQuestObjective::Activation() const
+{
+	// A composite can forward work into its tree, but only the actual root
+	// can report to a step. Recheck the chain after any call into user code.
+	if (bIsReleased) return {false, nullptr};
+	const UQuestObjective* Root = this;
+	for (auto* Outer = GetOuter(); Outer; Outer = Outer->GetOuter())
+	{
+		if (auto* Step = Cast<UQuestStep>(Outer))
+			return {Step->GetLiveObjective() == Root, Root == this ? Step : nullptr};
+		if (const auto* Parent = Cast<UQuestObjective>(Outer))
+		{
+			if (Parent->bIsReleased || Parent->bHasCompleted) return {false, nullptr};
+			Root = Parent;
+		}
+	}
+	return {true, nullptr};
+}
+
 UQuestStep* UQuestObjective::LiveOwner() const
 {
-	auto* Step = GetTypedOuter<UQuestStep>();
-	return Step && Step->GetLiveObjective() == this ? Step : nullptr;
+	const FActivation Scope = Activation();
+	return Scope.bCurrent ? Scope.RootStep : nullptr;
 }
 
 bool UQuestObjective::CanWriteProgress() const
 {
-	if (bIsReleased || bHasCompleted) return false;
-	const auto* Step = GetTypedOuter<UQuestStep>();
-	return !Step || Step->GetLiveObjective() == this;
+	return !bHasCompleted && Activation().bCurrent;
 }
 
 void UQuestObjective::Deliver(FDeliveryKey, const FQuestObjectiveTriggerContext& Trigger)
@@ -75,14 +93,15 @@ void UQuestObjective::Deliver(FDeliveryKey, const FSimpleQuestObjectiveSaveState
 bool UQuestObjective::ConsumeRestore()
 {
 	if (!CanWriteProgress()) return false;
-	if (!GetTypedOuter<UQuestStep>()) return true;
+	if (!LiveOwner()) return true;
 	return std::exchange(bRestoringProgress, false);
 }
 
 void UQuestObjective::DispatchTryCompleteObjective(const FQuestObjectiveTriggerContext& InContext)
 {
-	if (!CanWriteProgress()) return;
-	if (auto* Step = GetTypedOuter<UQuestStep>())
+	const FActivation Scope = Activation();
+	if (bHasCompleted || !Scope.bCurrent) return;
+	if (auto* Step = Scope.RootStep)
 	{
 		auto* GI = Step->GetWorld() ? Step->GetWorld()->GetGameInstance() : nullptr;
 		if (auto* Manager = GI ? GI->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
@@ -153,7 +172,7 @@ TArray<FGameplayTag> UQuestObjective::GetPossibleOutcomes() const
 
 bool UQuestObjective::WarnIfReleased(const TCHAR* EntryPoint) const
 {
-	if (!bIsReleased) return false;
+	if (Activation().bCurrent) return false;
 
 	UE_LOG(LogSimpleQuestActivation, Warning,
 		TEXT("%s: '%s' was released by its owning Step, so nothing in the framework is listening any more. Work placed ")
@@ -215,7 +234,7 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 	// explicit PathIdentity from the node's authored PathName.
 	const FName ResolvedPath = PathIdentity.IsNone() ? OutcomeTag.GetTagName() : PathIdentity;
 	if (auto* Owner = LiveOwner()) Owner->OnObjectiveComplete(OutcomeTag, ResolvedPath);
-	if (bIsReleased) return;
+	if (!Activation().bCurrent) return;
 	OnQuestObjectiveComplete.Broadcast(OutcomeTag, ResolvedPath);
 
 	// No forced teardown. The Step releases its reference at the end of THIS frame (UQuestStep::ScheduleCompletedObjectiveRelease) -
@@ -230,7 +249,7 @@ void UQuestObjective::ReportProgress(const FQuestObjectiveTriggerContext& Progre
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(ProgressContext);
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("ReportProgress: %d/%d - %s"), Effective.CurrentCount, Effective.RequiredCount, *GetFullName());
 	if (auto* Owner = LiveOwner()) Owner->OnObjectiveProgress(Effective);
-	if (bIsReleased) return;
+	if (!Activation().bCurrent) return;
 	OnQuestObjectiveProgress.Broadcast(Effective);
 }
 
@@ -243,7 +262,7 @@ void UQuestObjective::RefuseTrigger(FGameplayTag RefusalReason, const FQuestObje
 		Effective.TriggeredActor ? *Effective.TriggeredActor->GetName() : TEXT("(none)"),
 		*GetFullName());
 	if (auto* Owner = LiveOwner()) Owner->OnObjectiveRefused(RefusalReason, Effective);
-	if (bIsReleased) return;
+	if (!Activation().bCurrent) return;
 	OnQuestObjectiveRefused.Broadcast(RefusalReason, Effective);
 }
 
@@ -255,7 +274,7 @@ void UQuestObjective::PublishTriggerDeactivation(FGameplayTag OutcomeTag, const 
 		*OutcomeTag.ToString(),
 		*GetFullName());
 	if (auto* Owner = LiveOwner()) Owner->OnObjectiveTriggerDeactivation(OutcomeTag, Effective);
-	if (bIsReleased) return;
+	if (!Activation().bCurrent) return;
 	OnQuestObjectiveTriggerDeactivation.Broadcast(OutcomeTag, Effective);
 }
 
@@ -267,7 +286,7 @@ void UQuestObjective::PublishTriggerSatisfied(const FQuestObjectiveTriggerContex
 		Effective.TriggeredActor ? *Effective.TriggeredActor->GetName() : TEXT("null"),
 		*GetFullName());
 	if (auto* Owner = LiveOwner()) Owner->OnObjectiveTriggerSatisfied(Effective);
-	if (bIsReleased) return;
+	if (!Activation().bCurrent) return;
 	OnQuestObjectiveTriggerSatisfied.Broadcast(Effective);
 }
 
@@ -280,6 +299,10 @@ void UQuestObjective::MarkReleased()
 	const auto Lifetime = State ? State->Delivery : nullptr;
 	TOptional<TGuardValue<bool>> Cleanup;
 	if (Lifetime) Cleanup.Emplace(Lifetime->bCleanupOnly, true);
+	if (State) State->UnregisterActiveObjective(this);
+	const auto Children = MoveTemp(Parts);
+	for (const auto& Weak : Children)
+		if (auto* Child = Weak.Get()) Child->MarkReleased();
 	if (DeactivationReason == EQuestObjectiveDeactivationReason::Interrupted) OnObjectiveDeactivated();
 	if (!State) return;
 	// Remove first, then notify. A receiver may legitimately re-enter this code.
@@ -294,50 +317,12 @@ void UQuestObjective::MarkReleased()
 
 void UQuestObjective::EnableTargetObject(UObject* Target, bool bIsTargetEnabled) const
 {
-	if (!IsValid(Target) || (bIsReleased && bIsTargetEnabled)) return;
+	if (!IsValid(Target) || (bIsTargetEnabled && !Activation().bCurrent)) return;
 	auto* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
-	auto* State = GI ? GI->GetSubsystem<UQuestStateSubsystem>() : nullptr;
-	if (!State)
-	{
-		if (!bIsReleased) OnEnableTarget.Broadcast(Target, bIsTargetEnabled);
-		return;
-	}
-
-	auto& Use = State->TargetOwners.FindOrAdd(Target);
-	for (auto It = Use.Owners.CreateIterator(); It; ++It)
-		if (!It->IsValid()) It.RemoveCurrent();
-	if (bIsTargetEnabled)
-	{
-		if (Use.Owners.IsEmpty()) Use.Disable = nullptr;
-		Use.Owners.Add(this);
-		if (Use.Disable) return;
-		const auto Listeners = OnEnableTarget.GetAllObjects();
-		if (Listeners.IsEmpty()) return;
-		// The original external audience keeps its matching release. A handler bound to
-		// the objective itself has a shorter lifetime and can transfer to the last owner.
-		const TWeakObjectPtr<const UQuestObjective> LocalHandler(Listeners.Contains(this) ? this : nullptr);
-		Use.Disable = [Notify = OnEnableTarget, LocalHandler](UObject* Object, const UQuestObjective& LastOwner)
-		{
-			if (LocalHandler.IsStale())
-			{
-				auto Successor = LastOwner.OnEnableTarget;
-				for (const auto* Listener : Successor.GetAllObjects())
-					if (Listener != &LastOwner) Successor.RemoveAll(Listener);
-				Successor.Broadcast(Object, false);
-			}
-			Notify.Broadcast(Object, false);
-		};
-		OnEnableTarget.Broadcast(Target, true);
-		return;
-	}
-
-	// Remove ownership before calling out. No reference into the map survives reentry.
-	const bool Owned = Use.Owners.Remove(this) != 0;
-	if (!Use.Owners.IsEmpty()) return;
-	auto Disable = MoveTemp(Use.Disable);
-	State->TargetOwners.Remove(Target);
-	if (Owned && Disable) Disable(Target, *this);
-	else if (!bIsReleased) OnEnableTarget.Broadcast(Target, false); // standalone trigger notification
+	if (auto* State = GI ? GI->GetSubsystem<UQuestStateSubsystem>() : nullptr)
+		State->UpdateTarget(*this, Target, bIsTargetEnabled);
+	else if (Activation().bCurrent)
+		OnEnableTarget.Broadcast(Target, bIsTargetEnabled);
 }
 
 void UQuestObjective::EnableQuestTargetActors(bool bIsTargetEnabled)

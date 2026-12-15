@@ -481,6 +481,12 @@ namespace
 FString UQuestManagerSubsystem::CheckEnvelope(const FSimpleQuestSaveSnapshot& Candidate)
 {
     if (!FSimpleQuestSaveSnapshot::SupportsVersion(Candidate.Version)) return TEXT("Unsupported quest snapshot version");
+    for (const auto& Pair : Candidate.ObjectiveStates)
+    {
+        if (!Pair.Key.IsValid()) return TEXT("Invalid objective progress key");
+        if (!Pair.Value.bHasState)
+            return TEXT("Missing objective state marker at placement ") + Pair.Key.ToString();
+    }
     if (Candidate.Version < 3) return {};
     for (const auto* Flags : {&Candidate.BlockedPlacements, &Candidate.DeactivatedPlacements})
         for (const FGuid& Key : *Flags)
@@ -529,7 +535,13 @@ bool UQuestManagerSubsystem::ApplySession(const FSimpleQuestSaveSnapshot& Source
     if (!AllowsReplacement() || !QuestStateSubsystem || QuestStateSubsystem->bCapturingSnapshot) return false;
     // Reject malformed work before disarming the live run. Actual bindings remain a world-dependent check.
     const uint64 Preparing = GetSessionGeneration();
-    const FSimpleQuestSaveSnapshot Snapshot = Source;
+    FSimpleQuestSaveSnapshot Snapshot = Source;
+    // v1/v2 writers only inserted rows with bHasState. SaveGame archives
+    // omitted the bit, even for a real counter at zero. v3 has two writers
+    // with different layouts and no discriminator, so never infer it there.
+    if (Snapshot.Version == 1 || Snapshot.Version == 2)
+        for (auto& Pair : Snapshot.ObjectiveStates)
+            Pair.Value.bHasState = true;
     TArray<TStrongObjectPtr<UQuestlineGraph>> Definitions;
     FString Error = CheckEnvelope(Snapshot);
     if (Error.IsEmpty()) Error = PrepareDefinitions(Snapshot, Definitions);

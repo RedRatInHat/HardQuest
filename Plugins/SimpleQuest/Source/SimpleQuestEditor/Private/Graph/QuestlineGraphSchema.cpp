@@ -433,7 +433,7 @@ FPinConnectionResponse UQuestlineGraphSchema::ValidatePrerequisiteConnection(con
 	const bool bInputIsPrereq  = (InputPin->PinType.PinCategory  == TEXT("QuestPrerequisite"));
 
 	// A QuestPrerequisite input pin may only carry one wire
-	if (QuestTopology::OverCapacity(*InputPin, InputPin->LinkedTo.Num() + 1))
+	if (QuestTopology::ExceedsDefaultCapacity(*InputPin, InputPin->LinkedTo.Num() + 1))
 	{
 		return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW, NSLOCTEXT("SimpleQuestEditor", "PrerequisiteSingleInput",
 			"This prerequisite input already has a connection. Use an AND or OR node to combine conditions."));

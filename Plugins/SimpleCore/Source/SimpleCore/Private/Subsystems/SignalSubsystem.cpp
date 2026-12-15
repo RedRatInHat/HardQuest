@@ -265,8 +265,8 @@ void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, 
             if (!Entry.Accepts || Entry.Accepts(Payload)) Pending.Add({Bound, Actual, Entry, Depth});
         });
     }
-    // Keep each listener's position in the input sequence. Specificity resolves an
-    // overlap for the same handler only, never the order of independent subscribers.
+    // A handler claims its first eligible registration in publication order.
+    // Specificity only resolves several matches of that same subscription.
     const auto SameRoute = [bAllChannels](const FDelivery& A, const FDelivery& B)
     {
         if (bAllChannels && A.Actual != B.Actual) return false;
@@ -291,7 +291,7 @@ void USignalSubsystem::DispatchOnChannels(const TArray<FGameplayTag>& Channels, 
         const FDelivery* Match = &Item;
         if (!bAllChannels)
             for (const auto& Candidate : Pending)
-                if (Candidate.Depth > Match->Depth && SameRoute(Item, Candidate)
+                if (Candidate.Record.Handle == Entry.Handle && Candidate.Depth > Match->Depth
                     && IsSubscribed(Candidate.Bound, Candidate.Record.Handle))
                     Match = &Candidate;
         Delivered.Add(Match);

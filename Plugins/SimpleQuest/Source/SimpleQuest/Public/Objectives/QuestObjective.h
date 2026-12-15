@@ -394,6 +394,13 @@ private:
 	FQuestObjectiveTriggerContext LastTriggerContext;
 	const FQuestObjectiveTriggerContext* ActiveTrigger = nullptr;
 	// Domain delivery uses the live relationship. Public multicast delegates are notifications.
+	struct FActivation
+	{
+		bool bCurrent;
+		UQuestStep* RootStep;
+	};
+	FActivation Activation() const;
+	TArray<TWeakObjectPtr<UQuestObjective>> Parts;
 	UQuestStep* LiveOwner() const;
 
 	/**
