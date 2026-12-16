@@ -98,11 +98,22 @@ bool QuestImport_ValidateBundle(const UQuestImportMapping* Mapping,
  */
 struct FQuestCreateOutcome
 {
+	// Preserve the borrowed result for callers. Verification never publishes an
+	// asset, so the outcome itself owns the graph through the caller's last read.
+	void Adopt(TStrongObjectPtr<UQuestlineGraph>&& Result)
+	{
+		Owner = MoveTemp(Result);
+		Graph = Owner.Get();
+	}
 	UQuestlineGraph* Graph = nullptr;
 	FString AssetName;
 	FString AssetPath;
 	int32 NodeCount = 0;
 	bool bCompiled = false;
+	bool bVerifiedByNameOnly = false;
+
+private:
+	TStrongObjectPtr<UQuestlineGraph> Owner;
 };
 
 /**
@@ -120,7 +131,7 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	const FString& AssetNameSuffix,
 	FQuestCreateOutcome& Out,
 	TArray<FString>& OutWarnings,
-	FString& OutError);
+	FString& OutError, const UQuestlineGraph* VerificationAuthor = nullptr);
 
 /** The in-place operation from an already-read bundle. QuestImport_RunInPlace is this plus the endpoint read. */
 bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
@@ -133,3 +144,4 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 	bool bApply,
 	FQuestImportOutcome& Out);
 
+bool QuestExport_ConfirmReview(FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current);

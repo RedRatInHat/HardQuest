@@ -3,23 +3,55 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "Utilities/QuestPublicationFiles.h"
+#include "GameplayTagsSettings.h"
+#include "AssetRegistry/IAssetRegistry.h"
+#include "Components/QuestGiverComponent.h"
+#include "Components/QuestObserverComponent.h"
+#include "DataTableEditorUtils.h"
 #include "Editor.h"
+#include "EdGraphSchema_K2.h"
+#include "Engine/Blueprint.h"
 #include "Engine/DataTable.h"
+#include "Engine/Engine.h"
+#include "Engine/GameInstance.h"
+#include "Engine/SCS_Node.h"
+#include "Engine/SimpleConstructionScript.h"
+#include "Engine/World.h"
+#include "Framework/Commands/UICommandList.h"
+#include "K2Node_VariableGet.h"
+#include "K2Node_VariableSet.h"
 #include "Graph/QuestlineGraphSchema.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
+#include "HAL/PlatformFileManager.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Misc/FileHelper.h"
+#include "Misc/PackageName.h"
 #include "Misc/Paths.h"
+#include "Misc/FileHelper.h"
+#include "Misc/ScopeExit.h"
+#include "Nodes/QuestlineNode_Entry.h"
 #include "Nodes/QuestlineNode_Exit.h"
+#include "Nodes/QuestlineNode_Knot.h"
 #include "Nodes/QuestlineNode_Quest.h"
+#include "Nodes/QuestlineNode_LinkedQuestline.h"
 #include "Nodes/QuestlineNode_Step.h"
 #include "Nodes/Utility/QuestlineNode_Reward.h"
+#include "Objectives/CountingQuestObjective.h"
+#include "PackageTools.h"
+#include "Quests/QuestNodeBase.h"
 #include "Quests/QuestlineGraph.h"
 #include "Resolver/QuestBundleDiff.h"
 #include "Resolver/QuestImportMapping.h"
 #include "Resolver/QuestMappingSource.h"
 #include "Resolver/QuestBundleTransforms.h"
 #include "Resolver/QuestDataBundle.h"
+#include "Resolver/QuestGraphBuilder.h"
+#include "Resolver/QuestImportOperations.h"
 #include "Resolver/QuestExportOperations.h"
 #include "Resolver/QuestFlowConventions.h"
 #include "Resolver/QuestInPlaceApply.h"
@@ -27,25 +59,44 @@
 #include "Resolver/QuestInPlacePlanner.h"
 #include "Resolver/QuestInstancedChildren.h"
 #include "Resolver/QuestNodeIdentity.h"
+#include "Resolver/QuestPlanBroker.h"
 #include "Resolver/QuestRowApply.h"
 #include "Resolver/QuestRowPlanner.h"
 #include "Resolver/QuestRowRestore.h"
 #include "Resolver/TsvQuestDataFormat.h"
+#include "Resolver/JsonQuestDataFormat.h"
+#include "Quests/QuestStep.h"
 #include "Rewards/XPReward.h"
 #include "ScopedTransaction.h"
+#include "Subsystems/AssetEditorSubsystem.h"
+#include "Subsystems/WorldStateSubsystem.h"
+#include "HAL/PlatformFileManager.h"
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#endif
+#include "Serialization/MemoryReader.h"
+#include "Serialization/MemoryWriter.h"
+#include "Serialization/ObjectAndNameAsStringProxyArchive.h"
 #include "Kismet2/StructureEditorUtils.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "Resolver/QuestDataFormatIO.h"
 #include "Resolver/QuestExportOutput.h"
 #include "Resolver/QuestPlanReport.h"
 #include "Rewards/LootTableReward.h"
 #include "Rewards/AmountReward.h"
 #include "Tests/QuestResolverTestRow.h"
+#include "Tests/QuestGraphFixture.h"
+#include "Tests/QuestEditingTestNode.h"
+#include "Toolkit/QuestlineGraphEditor.h"
+#include "Toolkit/QuestlineGraphEditorCommands.h"
+#include "UObject/LinkerInstancingContext.h"
+#include "UObject/SavePackage.h"
+#include "Utilities/QuestlineGraphCompiler.h"
+#include "Utilities/ScopedFixtureGameplayTags.h"
 #include "Utilities/SimpleQuestEditorUtils.h"
 
 
-// The mapping guard is the one place a drifted source is refused instead of silently dropping rows, so its REFUSALS are the
-// behaviour worth pinning: a guard that stops refusing looks identical to a guard that has nothing to refuse. Each failing
-// case is paired with a passing one — green is only trustworthy once the detector has gone red on a known-bad input.
 
 namespace
 {
@@ -2622,6 +2673,298 @@ bool FQuestResolver_EnumeratedColumnsUseAuthoredNames::RunTest(const FString& Pa
 	Table->RemoveFromRoot();
 	Struct->RemoveFromRoot();
 	return true;
+}
+
+namespace
+{
+	UQuestlineGraph* MakeTestQuestlineGraph(UPackage* Package = nullptr)
+	{
+		UQuestlineGraph* Graph = Package
+			? NewObject<UQuestlineGraph>(Package, TEXT("QL_Shape"), RF_Public | RF_Standalone | RF_Transactional)
+			: NewObject<UQuestlineGraph>(GetTransientPackage());
+		Graph->QuestlineEdGraph = NewObject<UEdGraph>(Graph, NAME_None, RF_Transactional);
+		Graph->QuestlineEdGraph->Schema = UQuestlineGraphSchema::StaticClass();
+		Graph->QuestlineEdGraph->GetSchema()->CreateDefaultNodesForGraph(*Graph->QuestlineEdGraph);
+		return Graph;
+	}
+}
+
+namespace QuestTestFixtures
+{
+struct FRowWrite
+{
+	TStrongObjectPtr<UDataTable> Table{NewObject<UDataTable>(GetTransientPackage(), NAME_None, RF_Transactional)};
+	FQuestDataBundle Source;
+	UQuestImportMapping* Mapping = MakeMapping();
+	FQuestInPlacePlan Plan;
+	FQuestApplyResult Result;
+
+	explicit FRowWrite(int32 InitialAmount = 7)
+	{
+		Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+		FQuestResolverTestRow Boss;
+		Boss.type = TEXT("step");
+		Boss.label = TEXT("Slay the boss");
+		Boss.amount = InitialAmount;
+		Table->AddRow(TEXT("kill_boss"), Boss);
+		AddRow(Content(), TEXT("kill_boss"), {{TEXT("type"), TEXT("step")}, {TEXT("label"), TEXT("Kill the boss")}});
+	}
+
+	FQuestDataTable& Content() { return Source.TablesByType.FindOrAdd(TEXT("content")); }
+	void Prepare() { PlanQuestRowsIntoTable(Source, *Table, *Mapping, Plan); }
+	void Apply() { ApplyQuestRowPlan(*Table, Plan, Result); }
+	void Write() { Prepare(); Apply(); }
+	const FQuestResolverTestRow* Find(FName Id = TEXT("kill_boss")) const
+	{
+		return Table->FindRow<FQuestResolverTestRow>(Id, TEXT("Row check"), false);
+	}
+};
+}
+
+// T04. Exercise the editor's first public notification, including re-entrant edits.
+class FQuestRowPublication : public FAutomationTestBase
+{
+public:
+	using FAutomationTestBase::FAutomationTestBase;
+	bool RunVariant(const FString& Mode);
+};
+
+bool FQuestRowPublication::RunVariant(const FString& Mode)
+{
+	QuestTestFixtures::FRowWrite Rows;
+	const FName B(TEXT("kill_boss"));
+	FQuestResolverTestRow Preserve;
+	Preserve.amount = 31;
+	Rows.Table->AddRow(TEXT("extra"), Preserve);
+	FDataTableRowHandle Ref;
+	Ref.DataTable = Rows.Table.Get();
+	Ref.RowName = B;
+	const bool UpdateOnly = Mode == TEXT("UpdateOnly");
+	if (!UpdateOnly)
+	{
+		AddRow(Rows.Content(), TEXT("added"), {{TEXT("type"), TEXT("step")}, {TEXT("label"), TEXT("new")}});
+		AddRow(Rows.Content(), TEXT("last"), {{TEXT("type"), TEXT("step")}, {TEXT("label"), TEXT("last")}});
+	}
+	Rows.Prepare();
+	const auto Original = Rows.Table->GetRowNames();
+	TestEqual(TEXT("No preview write"), Original.Num(), 2);
+	TestEqual(TEXT("No preview change"), Rows.Find()->label, FString(TEXT("Slay the boss")));
+	const bool Conflict = Mode == TEXT("Conflict") || Mode == TEXT("Field");
+	if (Mode == TEXT("Conflict")) Rows.Table->FindRow<FQuestResolverTestRow>(B,TEXT("edit"))->label = TEXT("manual");
+	if (Mode == TEXT("Field"))
+	{
+		if (!Rows.Plan.Entries[0].Changes.Num()) return false;
+		Rows.Plan.Entries[0].Changes[0].Property = TEXT("missingField");
+	}
+	int32 Notices = 0;
+	const auto Handle = Rows.Table->OnDataTableChanged().AddLambda([&]
+	{
+		if (++Notices != 1) return;
+		auto* Changed = Rows.Table->FindRow<FQuestResolverTestRow>(B,TEXT("handler"),false);
+		TestTrue(TEXT("First notification sees full plan"), (UpdateOnly || (Rows.Find(TEXT("added")) && Rows.Find(TEXT("last")))) &&
+			Changed && Changed->label == TEXT("Kill the boss"));
+		if ((Mode == TEXT("Edit") || UpdateOnly) && Changed) Changed->amount = 8;
+		if (Mode == TEXT("Delete")) Rows.Table->RemoveRow(B);
+	});
+	{
+		TGuardValue<const UDataTable*> Watch(FQuestResolverTestRow::WatchImport, Rows.Table.Get());
+		FScopedTransaction Tx(INVTEXT("Apply reviewed row changes"));
+		Rows.Apply();
+	}
+	Rows.Table->OnDataTableChanged().Remove(Handle);
+	TestEqual(TEXT("Expected refusal"), Rows.Result.bRefused, Conflict);
+	if (Conflict)
+	{
+		TestEqual(TEXT("No notice"), Notices, 0);
+		TestEqual(TEXT("Plan unchanged"), Rows.Table->GetRowNames(), Original);
+		TestEqual(TEXT("Original/manual label survives"), Rows.Find()->label, FString(Mode == TEXT("Conflict") ? TEXT("manual") : TEXT("Slay the boss")));
+		return !HasAnyErrors();
+	}
+	TestTrue(TEXT("Delivered change"), Notices > 0);
+	if (Mode == TEXT("Delete")) return TestNull(TEXT("No resurrection"), Rows.Find()) && !HasAnyErrors();
+	if (!Rows.Find() || (!UpdateOnly && !Rows.Find(TEXT("added"))) || !Rows.Find(TEXT("extra"))) return false;
+	TestTrue(TEXT("Row handle resolves after structure change"), Ref.GetRow<FQuestResolverTestRow>(TEXT("check")) == Rows.Find());
+	TestEqual(TEXT("Neighbor preserved"), Rows.Find(TEXT("extra"))->amount, 31);
+	if (!UpdateOnly) TestEqual(TEXT("Default"), Rows.Find(TEXT("added"))->amount, 0);
+	TestEqual(TEXT("Handler edit wins"), Rows.Find()->amount, (Mode == TEXT("Edit") || UpdateOnly) ? 8 : 7);
+	const auto Now = Rows.Table->GetRowNames();
+	TestTrue(TEXT("Existing order"), Now.Num() == (UpdateOnly ? 2 : 4) && Now[0] == Original[0] && Now[1] == Original[1]);
+	if (!GEditor || !TestTrue(TEXT("One undo"), GEditor->UndoTransaction())) return false;
+	TestEqual(TEXT("Keys restored"), Rows.Table->GetRowNames(), Original);
+	if (!Rows.Find()) return false;
+	TestEqual(TEXT("Content restored"), Rows.Find()->label, FString(TEXT("Slay the boss")));
+	if (!TestTrue(TEXT("One redo"), GEditor->RedoTransaction())) return false;
+	TestEqual(TEXT("Order restored"), Rows.Table->GetRowNames(), Now);
+	TestTrue(TEXT("Mixed update restored"), Rows.Find() && Rows.Find()->label == TEXT("Kill the boss"));
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(FQuestRowPublication_Conflict, FQuestRowPublication, "SimpleQuest.Resolver.RowPublish.Conflict", TestFlags)
+bool FQuestRowPublication_Conflict::RunTest(const FString&)
+{
+	return RunVariant(TEXT("Conflict"));
+}
+
+IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(FQuestRowPublication_Delete, FQuestRowPublication, "SimpleQuest.Resolver.RowPublish.Delete", TestFlags)
+bool FQuestRowPublication_Delete::RunTest(const FString&)
+{
+	return RunVariant(TEXT("Delete"));
+}
+
+IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(FQuestRowPublication_Edit, FQuestRowPublication, "SimpleQuest.Resolver.RowPublish.Edit", TestFlags)
+bool FQuestRowPublication_Edit::RunTest(const FString&)
+{
+	return RunVariant(TEXT("Edit"));
+}
+
+IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(FQuestRowPublication_Field, FQuestRowPublication, "SimpleQuest.Resolver.RowPublish.Field", TestFlags)
+bool FQuestRowPublication_Field::RunTest(const FString&)
+{
+	return RunVariant(TEXT("Field"));
+}
+
+IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(FQuestRowPublication_Mixed, FQuestRowPublication, "SimpleQuest.Resolver.RowPublish.Mixed", TestFlags)
+bool FQuestRowPublication_Mixed::RunTest(const FString&)
+{
+	return RunVariant(TEXT("Mixed"));
+}
+
+IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(FQuestRowPublication_UpdateOnly, FQuestRowPublication, "SimpleQuest.Resolver.RowPublish.UpdateOnly", TestFlags)
+bool FQuestRowPublication_UpdateOnly::RunTest(const FString&)
+{
+	return RunVariant(TEXT("UpdateOnly"));
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRowReviewTest, "SimpleQuest.Resolver.RowApplyReviewedValues", TestFlags)
+bool FQuestRowReviewTest::RunTest(const FString&)
+{
+	enum class EEdit { Same, Target, Source, Case, Other };
+	for (auto Edit : {EEdit::Same,EEdit::Target,EEdit::Source,EEdit::Case,EEdit::Other})
+	{
+		QuestTestFixtures::FRowWrite Rows;
+		auto* Target = Rows.Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"),TEXT("Author edit"));
+		auto& Source = Rows.Content().Rows[0].Cells;
+		Target->amount = 3;
+		Source.Remove(TEXT("label"));
+		Source.Add(TEXT("amount"),FQuestDataValue::MakeString(TEXT("5")));
+		const auto Preview = [&]
+		{
+			FQuestInPlacePlan Plan;
+			PlanQuestRowsIntoTable(Rows.Source,*Rows.Table,*Rows.Mapping,Plan);
+			return Plan;
+		};
+		auto Reviewed = Preview();
+		if (Edit == EEdit::Other) Target->label = TEXT("unrelated");
+		if (Edit == EEdit::Target) Target->amount = 7;
+		if (Edit == EEdit::Source) Source[TEXT("amount")].StringForm = TEXT("9");
+		if (Edit == EEdit::Case) Source[TEXT("type")].StringForm = TEXT("Step");
+		const auto Apply = [&]
+		{
+			const auto Current = Preview();
+			if (!QuestExport_ConfirmReview(Reviewed, Current)) return false;
+			FScopedTransaction Tx(INVTEXT("Apply reviewed data"));
+			FQuestApplyResult Result;
+			ApplyQuestRowPlan(*Rows.Table,Current,Result);
+			return !Result.bRefused && Result.ChangedAnything();
+		};
+		const bool Conflict = Edit != EEdit::Same && Edit != EEdit::Other;
+		const int32 Before = Target->amount;
+		const FString Note = Target->label;
+		TestEqual(TEXT("Only relevant changes require another review"),Apply(),!Conflict);
+		if (Conflict)
+		{
+			TestEqual(TEXT("No stale writes"),Rows.Find()->amount,Before);
+			TestTrue(TEXT("Updated plan is sufficient"),Apply());
+		}
+		TestTrue(TEXT("Only reviewed values applied"),Rows.Find()->amount == (Edit == EEdit::Source ? 9 : 5) && Rows.Find()->label == Note);
+		if (Rows.Find()->amount != Before) TestTrue(TEXT("Undo returns to latest author value"),GEditor->UndoTransaction() && Rows.Find()->amount == Before);
+	}
+	QuestTestFixtures::FRowWrite Rows;
+	PlanQuestRowsIntoTable(Rows.Source,*Rows.Table,*Rows.Mapping,Rows.Plan);
+	auto* Target = Rows.Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"),TEXT("Late edit"));
+	Target->label = TEXT("concurrent");
+	ApplyQuestRowPlan(*Rows.Table,Rows.Plan,Rows.Result);
+	TestTrue(TEXT("Even a late edit is safe"),Rows.Result.bRefused && Rows.Find()->label == TEXT("concurrent"));
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRemovedWire, "SimpleQuest.Resolver.RoundTrip.RemovedWire", TestFlags)
+bool FQuestRemovedWire::RunTest(const FString&)
+{
+	for (const bool Last : {false,true})
+	{
+		QuestTestFixtures::FRowWrite Rows;
+		AddKind(*Rows.Mapping,UQuestlineNode_Step::StaticClass(),{TEXT("step")});
+		auto& Wire = Rows.Mapping->WireBindings.AddDefaulted_GetRef();
+		Wire.SourceColumn = TEXT("label");
+		Wire.EdgeVerb = TEXT("activates");
+		const FString Initial = Last ? TEXT("dest") : TEXT("(dest,other)");
+		auto* Target = Rows.Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"),TEXT("Wire"));
+		Target->label = Initial;
+		FQuestResolverTestRow Extra;
+		Extra.type = TEXT("step");
+		Extra.amount = 9;
+		Rows.Table->AddRow(TEXT("dest"),Extra);
+		Rows.Table->AddRow(TEXT("other"),Extra);
+		FQuestDataEndpoint Endpoint;
+		Endpoint.Kind = EQuestEndpointKind::DataTable;
+		Endpoint.Table = TSoftObjectPtr<UDataTable>(Rows.Table.Get());
+		TArray<FString> Warnings;
+		const auto Import = [&](TMap<FString, UEdGraphNode*>& ByKey)
+		{
+			FQuestDataBundle Input;
+			FString Error;
+			TMap<FString, const FQuestDataRow*> Nodes;
+			TSet<FString> Keys, Consumed;
+			if (!QuestImport_ReadAndValidate(Endpoint, Rows.Mapping, Input, Nodes, Keys, Warnings, Error))
+			{
+				AddError(Error);
+				return static_cast<UQuestlineGraph*>(nullptr);
+			}
+			auto* Graph = MakeTestQuestlineGraph();
+			ClearQuestGraphDefaults(Graph->QuestlineEdGraph);
+			ImportQuestGraphLevel(Graph->QuestlineEdGraph, TEXT("root"), Input, Nodes, ByKey, Consumed, Warnings);
+			if (!WireQuestEdges(Input, ByKey, Consumed, Warnings, Error)) AddError(Error);
+			return Graph;
+		};
+		TMap<FString, UEdGraphNode*> ByKey;
+		auto* Graph = Import(ByKey);
+		auto* Step = ByKey.FindRef(TEXT("kill_boss"));
+		auto* Dest = ByKey.FindRef(TEXT("dest"));
+		if (!Graph || !Step || !Dest) return false;
+		auto* Output = Step->FindPinChecked(TEXT("Any Outcome"));
+		if (!TestEqual(TEXT("Imported real pins"), Output->LinkedTo.Num(), Last ? 1 : 2)) return false;
+		Output->BreakLinkTo(Dest->FindPinChecked(TEXT("Activate")));
+
+		FQuestExportRequest Request;
+		Request.Graph = Graph;
+		Request.Endpoint = Endpoint;
+		Request.Mapping = Rows.Mapping;
+		FQuestExportOutcome Out;
+		if (!QuestExport_Run(Request, Out) || !Out.bPlanned) { AddError(Out.Error); return false; }
+		Rows.Plan = MoveTemp(Out.RowPlan);
+		{
+			FScopedTransaction Transaction(INVTEXT("Remove outgoing wire"));
+			ApplyQuestRowPlan(*Rows.Table,Rows.Plan,Rows.Result);
+		}
+		if (!TestTrue(TEXT("Removing an edge writes the mapped cell"),Rows.Result.ChangedAnything())) continue;
+		const FString Expected = Last ? TEXT("") : TEXT("other");
+		TestTrue(TEXT("Exactly one target removed"), Rows.Find()->label == Expected && Rows.Find()->amount == 7 && Rows.Find(TEXT("other"))->amount == 9);
+		TestTrue(TEXT("Undo restores original wire"),GEditor->UndoTransaction() && Rows.Find()->label == Initial);
+		TestTrue(TEXT("Redo confirms removal"),GEditor->RedoTransaction() && Rows.Find()->label == Expected);
+		TMap<FString, UEdGraphNode*> Reloaded;
+		if (!Import(Reloaded)) return false;
+		auto* Restored = Reloaded.FindRef(TEXT("kill_boss"));
+		if (!TestNotNull(TEXT("Reimported owner"), Restored)) return false;
+		const auto& Links = Restored->FindPinChecked(TEXT("Any Outcome"))->LinkedTo;
+		TestEqual(TEXT("Deleted edge stays absent"), Links.Num(), Last ? 0 : 1);
+		if (!Last && Links.Num() == 1)
+			TestTrue(TEXT("Other edge still executes"), Links[0]->GetOwningNode() == Reloaded.FindRef(TEXT("other")));
+		FQuestExportOutcome Repeated;
+		if (!QuestExport_Run(Request, Repeated) || !Repeated.bPlanned) { AddError(Repeated.Error); return false; }
+		TestEqual(TEXT("Repeated export is empty"), Repeated.RowPlan.ChangedNodeCount(), 0);
+	}
+	return !HasAnyErrors();
 }
 
 #endif // WITH_DEV_AUTOMATION_TESTS

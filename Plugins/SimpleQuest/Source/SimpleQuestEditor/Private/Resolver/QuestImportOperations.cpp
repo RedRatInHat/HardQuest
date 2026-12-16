@@ -2,22 +2,29 @@
 // SPDX-License-Identifier: MIT
 
 #include "QuestImportOperations.h"
+#include "Utilities/QuestCompilation.h"
+#include "Misc/ScopeExit.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
-#include "AssetToolsModule.h"
 #include "Factories/QuestlineGraphFactory.h"
-#include "IAssetTools.h"
+#include "QuestBundleDiff.h"
 #include "ISimpleQuestEditorModule.h"
+#include "JsonQuestDataFormat.h"
 #include "Misc/PackageName.h"
 #include "QuestBundleTransforms.h"
+#include "QuestExportOperations.h"
 #include "QuestFlowConventions.h"
 #include "QuestGraphBuilder.h"
+#include "QuestGraphExport.h"
 #include "QuestInPlaceApply.h"
 #include "QuestInPlacePlanner.h"
 #include "QuestInstancedChildren.h"
+#include "QuestPlanReport.h"
+#include "Resolver/QuestRowPlanner.h"
 #include "QuestRowRestore.h"
 #include "Quests/QuestlineGraph.h"
 #include "Resolver/QuestDataBundle.h"
+#include "Resolver/QuestDataFormatIO.h"
 #include "Resolver/QuestImportMapping.h"
 #include "UObject/SavePackage.h"
 #include "Utilities/QuestlineGraphCompiler.h"
@@ -152,14 +159,25 @@ bool QuestImport_RunInPlaceFromBundle(UQuestlineGraph& Target,
 	return true;
 }
 
+bool QuestExport_ConfirmReview(FQuestInPlacePlan& Reviewed, const FQuestInPlacePlan& Current)
+{
+	if (Reviewed.Direction == Current.Direction &&
+		Reviewed.TargetAssetPath.Equals(Current.TargetAssetPath, ESearchCase::CaseSensitive) &&
+		QuestRowsMatchReview(Reviewed, Current)) return true;
+	Reviewed = Current;
+	return false;
+}
+
 bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	const TMap<FString, const FQuestDataRow*>& NodeRowsByKey,
 	const FString& DestPackagePath,
 	const FString& AssetNameSuffix,
 	FQuestCreateOutcome& Out,
 	TArray<FString>& OutWarnings,
-	FString& OutError)
+	FString& OutError, const UQuestlineGraph* VerificationAuthor)
 {
+	Out = {};
+	const bool bVerifyOnly = VerificationAuthor != nullptr;
 	const FQuestDataTable* SelfTable = Bundle.TablesByType.Find(TEXT("questline_graph"));
 	if (!SelfTable || SelfTable->Rows.Num() == 0)
 	{
@@ -180,17 +198,42 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	// REFUSE rather than overwrite, and refuse rather than let CreateAsset quietly mint a numbered variant - silently
 	// producing 'QL_Chapter1_2' is worse than stopping, because nothing downstream would ever name the collision.
 	const FString FullPackagePath = DestPackagePath / AssetName;
-	if (FPackageName::DoesPackageExist(FullPackagePath))
+	if (!bVerifyOnly && !FPackageName::IsValidLongPackageName(FullPackagePath))
+	{
+		OutError = FString::Printf(TEXT("Invalid package name '%s'"), *FullPackagePath);
+		return false;
+	}
+	if (!bVerifyOnly && (FindPackage(nullptr, *FullPackagePath) || FPackageName::DoesPackageExist(FullPackagePath)))
 	{
 		OutError = FString::Printf(TEXT("'%s' already exists. This creates a NEW questline and will not overwrite one - "
 			"plan and apply are the path for updating an existing asset. Nothing was created."), *FullPackagePath);
 		return false;
 	}
 
-	IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get();
+	// Validate with the same typed conversion as an in-place preview before creating a package.
+	FQuestInPlacePlan Validation;
+	FQuestNodePlanEntry Scratch;
+	ValidateQuestChildRows(Bundle, NodeRowsByKey, Validation);
+	DiffQuestObjectAgainstRow(GetDefault<UQuestlineGraph>(), SelfRow, FString(), Scratch, Validation);
+	for (const auto& Pair : NodeRowsByKey)
+	{
+		UClass* Class = ResolveQuestBundleClass(Pair.Value->Get(TEXT("class")));
+		if (Class) DiffQuestObjectAgainstRow(Class->GetDefaultObject(), *Pair.Value, FString(), Scratch, Validation);
+		else Validation.Refusals.Add(FString::Printf(TEXT("Unknown node class in row '%s'"), *Pair.Key));
+	}
+	if (!Validation.Refusals.IsEmpty())
+	{
+		OutError = FString::Join(Validation.Refusals, TEXT("; "));
+		return false;
+	}
+
+	// Build in isolation. An invalid connection cannot create an empty asset or shadow a live one.
+	UPackage* Staging = CreatePackage(*(TEXT("/Temp/QuestImport_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+	Staging->SetFlags(RF_Transient);
 	UQuestlineGraphFactory* Factory = NewObject<UQuestlineGraphFactory>();
-	UObject* Created = AssetTools.CreateAsset(AssetName, DestPackagePath, UQuestlineGraph::StaticClass(), Factory);
-	UQuestlineGraph* Graph = Cast<UQuestlineGraph>(Created);
+	UObject* Created = Factory->FactoryCreateNew(UQuestlineGraph::StaticClass(), Staging, FName(*AssetName), RF_Transactional, nullptr, GWarn);
+	TStrongObjectPtr<UQuestlineGraph> Staged(Cast<UQuestlineGraph>(Created));
+	auto* Graph = Staged.Get();
 	if (!Graph || !Graph->QuestlineEdGraph)
 	{
 		OutError = FString::Printf(TEXT("asset creation failed at '%s/%s'. Nothing was created."), *DestPackagePath, *AssetName);
@@ -230,17 +273,36 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	RefreshQuestNodePins(Bundle, NodeRowsByKey, NodeByKey, OutWarnings);
 
 	// P4 - wire edges + contains-edge cross-check.
-	WireQuestEdges(Bundle, NodeByKey, Consumed, OutWarnings);
+	if (!WireQuestEdges(Bundle, NodeByKey, Consumed, OutWarnings, OutError)) return false;
+	if (!bVerifyOnly)
+	{
+		if (FindPackage(nullptr, *FullPackagePath) || FPackageName::DoesPackageExist(FullPackagePath)
+			|| !Graph->Rename(*AssetName, CreatePackage(*FullPackagePath), REN_DontCreateRedirectors | REN_NonTransactional))
+		{
+			OutError = FString::Printf(TEXT("Could not publish new questline '%s'"), *FullPackagePath);
+			return false;
+		}
+		Graph->SetFlags(RF_Public | RF_Standalone);
+	}
 
 	// Wrap the double-compile in a compile batch so the gameplay-tag-tree rebuild coalesces to ONCE (at EndCompileBatch)
 	// instead of once PER compile pass. The batch's incremental AddNativeTagsForGraph keeps pass 2's RequestGameplayTag
 	// lookups valid against pass 1's registrations (that's exactly what the first-compile-identity double-compile needs),
 	// while the expensive tree rebuild + INI write defer to batch end. Same mechanism CompileAllQuestlineGraphs uses.
-	ISimpleQuestEditorModule::Get().BeginCompileBatch();
-	TUniquePtr<FQuestlineGraphCompiler> Compiler = ISimpleQuestEditorModule::Get().CreateCompiler();
-	Compiler->Compile(Graph);                          // pass 1: registers the identity + state tags
-	const bool bCompiled = Compiler->Compile(Graph);   // pass 2: identity now valid -> complete resolution records
-	ISimpleQuestEditorModule::Get().EndCompileBatch();
+	auto& EditorModule = ISimpleQuestEditorModule::Get();
+	if (!bVerifyOnly) EditorModule.BeginSaveCompileBatch();
+	ON_SCOPE_EXIT { if (!bVerifyOnly) EditorModule.EndCompileBatch(); };
+	if (VerificationAuthor)
+	{
+		Out.Adopt(MoveTemp(Staged));
+		const auto Compiler = EditorModule.CreateCompiler();
+		Out.bCompiled = Compiler->CompileForVerification(*Graph, *VerificationAuthor);
+		Out.bVerifiedByNameOnly = Compiler->VerifiedByNameOnly();
+		if (!Out.bCompiled) OutError = TEXT("Reconstructed graph failed to compile.");
+		return Out.bCompiled;
+	}
+	FQuestCompilation Compilation(*Graph, EQuestCompilationMode::Create);
+	const bool bCompiled = Compilation.bPublished;
 
 	UPackage* Package = Graph->GetPackage();
 	Package->MarkPackageDirty();
@@ -248,16 +310,23 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	const FString FileName = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
 	FSavePackageArgs SaveArgs;
 	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-	UPackage::SavePackage(Package, Graph, *FileName, SaveArgs);
+	SaveArgs.SaveFlags = SAVE_NoError;
+	if (!UPackage::SavePackage(Package, Graph, *FileName, SaveArgs))
+	{
+		Compilation.Finish(false);
+		OutError = FString::Printf(TEXT("'%s' was imported into the editor but could not be saved to its package."), *AssetName);
+		return false;
+	}
 
 	// A failed compile is a WARNING rather than a refusal: the asset exists and is saved by this point, so failing the
 	// call would report "nothing created" about something that was. The caller decides how loudly to say it.
+	Compilation.Finish(true);
 	if (!bCompiled)
 	{
 		OutWarnings.Add(FString::Printf(TEXT("'%s' was created and saved, but its compile FAILED."), *AssetName));
 	}
 
-	Out.Graph = Graph;
+	Out.Adopt(MoveTemp(Staged));
 	Out.AssetName = AssetName;
 	Out.AssetPath = Package->GetName();
 	Out.NodeCount = NodeByKey.Num();
