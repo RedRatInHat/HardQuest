@@ -1,7 +1,11 @@
 ﻿// Copyright (c) 2026 Greg Bussell
 // SPDX-License-Identifier: MIT
 
+#include "Utilities/QuestPublicationFiles.h"
 #include "SimpleQuestEditor.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 #include "AssetTypes/QuestlineGraphAssetTypeActions.h"
 #include "AssetToolsModule.h"
 #include "Modules/ModuleManager.h"
@@ -154,7 +158,7 @@ FString FSimpleQuestEditor::GetCompiledTagsIniPath()
 	// travel with nor stay isolated to a single project. A dedicated subfolder (not Config/Tags/) keeps this auto-generated,
 	// compile-overwritten file out of the Gameplay Tag editor's save-picker. StartupModule registers this directory as a
 	// gameplay-tag search path, which the manager re-applies on every tag-tree rebuild.
-	return FPaths::ConvertRelativePathToFull(FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini"));
+	return FPaths::ConvertRelativePathToFull(QuestPublication::ConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledTags.ini"));
 }
 
 class FQuestlineGraphNodeFactory : public FGraphPanelNodeFactory
@@ -201,6 +205,10 @@ class FQuestlineGraphNodeFactory : public FGraphPanelNodeFactory
 
 void FSimpleQuestEditor::StartupModule()
 {
+#if WITH_DEV_AUTOMATION_TESTS
+	FAutomationTestFramework::Get().OnTestStartEvent.AddRaw(this, &FSimpleQuestEditor::BeginPublicationTest);
+	FAutomationTestFramework::Get().OnTestEndEvent.AddRaw(this, &FSimpleQuestEditor::EndPublicationTest);
+#endif
 	IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get();
 
 	// One category for everything SimpleQuest adds, so a designer finds quest content in one place rather than
@@ -679,6 +687,11 @@ void FSimpleQuestEditor::OnAssetRemoved(const FAssetData& AssetData)
 
 void FSimpleQuestEditor::ShutdownModule()
 {
+#if WITH_DEV_AUTOMATION_TESTS
+	FAutomationTestFramework::Get().OnTestStartEvent.RemoveAll(this);
+	FAutomationTestFramework::Get().OnTestEndEvent.RemoveAll(this);
+	EndPublicationTest(nullptr);
+#endif
 	FEditorDelegates::MapChange.RemoveAll(this);
 
 	FQuestDataFormatRegistry::Get().Reset();
@@ -1192,8 +1205,8 @@ void FSimpleQuestEditor::MigrateLegacyTagsIni()
 	// recompiled since the upgrade; the next Compile All Questlines pass writes to the new plugin location.
 	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("SimpleQuest"));
 	TArray<FString> LegacyPaths = {
-		FPaths::ConvertRelativePathToFull(FPaths::ProjectConfigDir() / TEXT("Tags/SimpleQuestCompiledTags.ini")),
-		FPaths::ConvertRelativePathToFull(FPaths::ProjectConfigDir() / TEXT("SimpleQuest/CompiledTags.ini")),
+		FPaths::ConvertRelativePathToFull(QuestPublication::ConfigDir() / TEXT("Tags/SimpleQuestCompiledTags.ini")),
+		FPaths::ConvertRelativePathToFull(QuestPublication::ConfigDir() / TEXT("SimpleQuest/CompiledTags.ini")),
 	};
 	if (Plugin.IsValid())   // the previous plugin-local destination, superseded by the project-local path
 	{
@@ -1299,7 +1312,7 @@ FString FSimpleQuestEditor::GetCompiledDisplayIniPath()
 {
 	// Same project-local home as the compiled-tags ini (see GetCompiledTagsIniPath) - generated, per-project data
 	// lives with the consuming project, not the plugin folder, so an engine-installed plugin stays writable/isolated.
-	return FPaths::ConvertRelativePathToFull(FPaths::ProjectConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledDisplay.ini"));
+	return FPaths::ConvertRelativePathToFull(QuestPublication::ConfigDir() / TEXT("SimpleQuest/SimpleQuestCompiledDisplay.ini"));
 }
 
 void FSimpleQuestEditor::AccumulateCompiledDisplay(const UQuestlineGraph* Graph)

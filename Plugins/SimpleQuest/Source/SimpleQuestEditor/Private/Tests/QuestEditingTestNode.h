@@ -18,6 +18,51 @@ struct FWorldStateFactAddedEvent;
 struct FWorldStateFactRemovedEvent;
 struct FQuestGivenEvent;
 struct FQuestUnblockedEvent;
+
+/** Extension node with no editor/menu registration. Its identity must stay unique across a cut. */
+UCLASS(Transient, NotBlueprintable, Hidden, HideDropdown)
+class UQuestEditingTestNode : public UQuestlineNode_Step
+{
+	GENERATED_BODY()
+public:
+	virtual bool CanDuplicateNode() const override { return false; }
+};
+
+UCLASS(Transient)
+class UQuestEditingProgressObserver : public UObject
+{
+	GENERATED_BODY()
+public:
+	TFunction<void()> OnDirect;
+	int32 DirectProgress = 0, Refusals = 0, Deactivations = 0, Satisfied = 0;
+	void Watch(UQuestObjective& Objective)
+	{
+		Objective.OnQuestObjectiveProgress.AddDynamic(this, &UQuestEditingProgressObserver::OnDirectProgress);
+		Objective.OnQuestObjectiveRefused.AddDynamic(this, &UQuestEditingProgressObserver::OnRefused);
+		Objective.OnQuestObjectiveTriggerDeactivation.AddDynamic(this, &UQuestEditingProgressObserver::OnDeactivated);
+		Objective.OnQuestObjectiveTriggerSatisfied.AddDynamic(this, &UQuestEditingProgressObserver::OnSatisfied);
+	}
+	UFUNCTION()
+	void OnDirectProgress(FQuestObjectiveTriggerContext Context) { ++DirectProgress; if (OnDirect) OnDirect(); }
+	UFUNCTION()
+	void OnRefused(FGameplayTag Reason, FQuestObjectiveTriggerContext Context) { ++Refusals; }
+	UFUNCTION()
+	void OnDeactivated(FGameplayTag Outcome, FQuestObjectiveTriggerContext Context) { ++Deactivations; }
+	UFUNCTION()
+	void OnSatisfied(FQuestObjectiveTriggerContext Context) { ++Satisfied; }
+
+	int32 Reports = 0;
+	FQuestEventPayload Progress;
+	TFunction<void()> OnProgress;
+
+	void Observe(FGameplayTag, const FQuestProgressEvent& Event)
+	{
+		++Reports;
+		Progress = Event.Payload;
+		if (OnProgress) OnProgress();
+	}
+};
+
 UCLASS(Transient)
 class UQuestEditingStartObserver : public UObject
 {
@@ -113,5 +158,105 @@ private:
 	{
 		auto Action = MoveTemp(FirstStart);
 		if (Action) Action();
+	}
+};
+
+UCLASS(Transient)
+class UQuestLegacyOfferProbe : public UQuestGiverComponent
+{
+	GENERATED_BODY()
+public:
+	void Assign(const FGameplayTagContainer& Tags) { QuestTagsToGive = Tags; }
+};
+
+UCLASS(Transient)
+class UQuestEditingObjectiveProbe : public UCountingQuestObjective
+{
+	GENERATED_BODY()
+public:
+	// T01. Existing C++ subclasses forward the object initializer to the counter.
+	explicit UQuestEditingObjectiveProbe(const FObjectInitializer& Init = FObjectInitializer::Get()) : Super(Init) {}
+
+	static inline int32 Activations = 0;
+	int32 ReceivedCount = INDEX_NONE;
+	virtual TArray<FGameplayTag> GetPossibleOutcomes() const override
+	{
+		return { FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved")) };
+	}
+	mutable TFunction<void()> OnCapture;
+	virtual FSimpleQuestObjectiveSaveState CaptureObjectiveState_Implementation() const override
+	{
+		auto Notify = MoveTemp(OnCapture);
+		if (Notify) Notify();
+		return Super::CaptureObjectiveState_Implementation();
+	}
+	static inline TFunction<void()> OnNextRestore;
+	TFunction<void()> OnCompletedDeactivation;
+	TFunction<void()> OnInterruptedDeactivation;
+	int32 CompletionHooks = 0;
+	int32 Interruptions = 0;
+	void SetTarget(UObject* Target, bool Enabled) { EnableTargetObject(Target, Enabled); }
+	TArray<bool> TargetTransitions;
+	TFunction<void(UObject*, bool)> ApplyTarget;
+	TFunction<void()> OnTargetReleased;
+	TWeakObjectPtr<UObject> LastTarget;
+	UFUNCTION()
+	void RecordTarget(UObject* Target, bool Enabled)
+	{
+		LastTarget = Target;
+		if (ApplyTarget) ApplyTarget(Target, Enabled);
+		TargetTransitions.Add(Enabled);
+		if (!Enabled && OnTargetReleased) { auto Release = MoveTemp(OnTargetReleased); Release(); }
+	}
+
+	TFunction<void()> OnPart;
+	UFUNCTION()
+	void PartFinished(FGameplayTag Outcome, FName Path) { if (OnPart) OnPart(); }
+
+	int32 Triggers = 0;
+	TFunction<void()> OnTriggered;
+	virtual void TryCompleteObjective_Implementation(const FQuestObjectiveTriggerContext&) override
+	{
+		++Triggers;
+		if (OnTriggered) OnTriggered();
+	}
+	void PublishObservations(FGameplayTag Reason)
+	{
+		ReportProgress({});
+		RefuseTrigger(Reason, {});
+		PublishTriggerDeactivation(Reason, {});
+		PublishTriggerSatisfied({});
+	}
+	bool CompleteByAddingProgress(FGameplayTag Outcome) { return AddProgress({}, Outcome, 1); }
+
+	virtual void OnObjectiveActivated_Implementation(const FQuestObjectiveAuthoredConfig& Authored,
+		const FQuestObjectiveRuntimeContext& Runtime) override
+	{
+		++Activations;
+		ReceivedCount = Runtime.IncomingParams.Config.NumElementsRequired;
+		Super::OnObjectiveActivated_Implementation(Authored, Runtime);
+		if (Runtime.Provenance == EQuestActivationProvenance::Restored)
+		{
+			auto Action = MoveTemp(OnNextRestore);
+			if (Action) Action();
+		}
+	}
+
+	virtual void OnObjectiveDeactivated_Implementation() override
+	{
+		// Observe every call, including a duplicate after a one-shot callback was consumed.
+		if (GetDeactivationReason() == EQuestObjectiveDeactivationReason::Completed) ++CompletionHooks;
+		if (GetDeactivationReason() == EQuestObjectiveDeactivationReason::Completed && OnCompletedDeactivation)
+		{
+			auto Notify = MoveTemp(OnCompletedDeactivation);
+			Notify();
+		}
+		if (GetDeactivationReason() == EQuestObjectiveDeactivationReason::Interrupted)
+		{
+			++Interruptions;
+			auto Notify = MoveTemp(OnInterruptedDeactivation);
+			if (Notify) Notify();
+		}
+		Super::OnObjectiveDeactivated_Implementation();
 	}
 };
