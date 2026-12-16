@@ -95,6 +95,7 @@
 namespace QuestGraphEditingTests
 {
 	using QuestTestFixtures::FCompileFixture;
+	using QuestTestFixtures::FGraphFixture;
 	constexpr auto Flags = EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
 
 	FString NewPackageName()
@@ -225,7 +226,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestGraphSelectionContext, "SimpleQuest.Graph
 bool FQuestGraphSelectionContext::RunTest(const FString& Parameters)
 {
 	using namespace QuestGraphEditingTests;
-	FCompileFixture First(*NewPackageName()), Second(*NewPackageName());
+	FGraphFixture First(*NewPackageName()), Second(*NewPackageName());
 	UEdGraph* A = First.Graph->QuestlineEdGraph;
 	UEdGraph* B = Second.Graph->QuestlineEdGraph;
 	const TSharedRef<SGraphEditor> ViewA = SNew(SGraphEditor).GraphToEdit(A);
@@ -249,7 +250,7 @@ bool FQuestGraphCommentEditing::RunTest(const FString& Parameters)
 {
 	using namespace QuestGraphEditingTests;
 	const FString PackageName = NewPackageName();
-	FCompileFixture Fixture(*PackageName);
+	FGraphFixture Fixture(*PackageName);
 	UEdGraph* Graph = Fixture.Graph->QuestlineEdGraph;
 	TArray<UQuestlineNode_Step*> Steps;
 	Graph->GetNodesOfClass(Steps);
@@ -333,7 +334,7 @@ bool FQuestGraphCommentEditing::RunTest(const FString& Parameters)
 	ON_SCOPE_EXIT
 	{
 		Assets->CloseAllEditorsForAsset(Reopened);
-		// The compile fixture retires the original graph. Its separately loaded copy must be retired too.
+		// The graph fixture retires the original graph. Its separately loaded copy must be retired too.
 		Reopened->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_DoNotDirty | REN_NonTransactional);
 	};
 	if (!TestTrue(TEXT("Open the saved graph in the editor"), Assets->OpenEditorForAsset(Reopened))) return false;
@@ -349,7 +350,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestGraphNativeCommands, "SimpleQuest.GraphEd
 bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 {
 	using namespace QuestGraphEditingTests;
-	FCompileFixture Quest(*NewPackageName());
+	FGraphFixture Quest(*NewPackageName());
 	UEdGraph* QuestGraph = Quest.Graph->QuestlineEdGraph;
 	TArray<UQuestlineNode_Step*> Steps;
 	QuestGraph->GetNodesOfClass(Steps);
@@ -642,7 +643,7 @@ bool FQuestGraphNativeCommands::RunTest(const FString& Parameters)
 
 	// A custom toolkit may bind the same chord as the quest panel. Feed the real UE panel.
 	{
-		FCompileFixture Custom(*NewPackageName());
+		FGraphFixture Custom(*NewPackageName());
 		auto* Graph = Custom.Graph->QuestlineEdGraph.Get();
 		TArray<UQuestlineNode_Step*> CustomSteps;
 		Graph->GetNodesOfClass(CustomSteps);
@@ -752,7 +753,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestGraphMixedEditing, "SimpleQuest.GraphEdit
 bool FQuestGraphMixedEditing::RunTest(const FString& Parameters)
 {
 	using namespace QuestGraphEditingTests;
-	FCompileFixture First(*NewPackageName()), Second(*NewPackageName());
+	FGraphFixture First(*NewPackageName()), Second(*NewPackageName());
 	UEdGraph* Graph = First.Graph->QuestlineEdGraph;
 	UEdGraph* GraphB = Second.Graph->QuestlineEdGraph;
 	TArray<UQuestlineNode_Step*> Steps;
@@ -830,7 +831,8 @@ bool FQuestGraphMixedEditing::RunTest(const FString& Parameters)
 	auto* Here = Steps[1]->FindPinChecked(TEXT("Any Outcome"));
 	auto* There = OtherSteps[0]->FindPinChecked(TEXT("Activate"));
 	const auto* Schema = Graph->GetSchema();
-	TestEqual(TEXT("Cannot offer a wire across different assets"), Schema->CanCreateConnection(Here, There).Response, CONNECT_RESPONSE_DISALLOW);
+	if (!TestEqual(TEXT("Cannot offer a wire across different assets"),
+		Schema->CanCreateConnection(Here, There).Response, CONNECT_RESPONSE_DISALLOW)) return false;
 	TestFalse(TEXT("A dropped wire cannot change the other asset"), Schema->TryCreateConnection(Here, There));
 	TestFalse(TEXT("Target pin in other asset retains its state"), There->LinkedTo.Contains(Here));
 	if (There->LinkedTo.Contains(Here)) Here->BreakLinkTo(There);
@@ -874,7 +876,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestGraphReopenViewport, "SimpleQuest.GraphEd
 bool FQuestGraphReopenViewport::RunTest(const FString&)
 {
 	using namespace QuestGraphEditingTests;
-	FCompileFixture Fixture(*NewPackageName());
+	FGraphFixture Fixture(*NewPackageName());
 	auto* Root = Fixture.Graph->QuestlineEdGraph.Get();
 	auto* Inner = AddNode<UQuestlineNode_Quest>(*Root)->GetInnerGraph();
 	auto* Assets = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
@@ -938,7 +940,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestPasteSignals, "SimpleQuest.GraphEditor.Pa
 bool FQuestPasteSignals::RunTest(const FString& Parameters)
 {
 	using namespace QuestGraphEditingTests;
-	FCompileFixture Fixture(*NewPackageName()), Target(*NewPackageName());
+	FGraphFixture Fixture(*NewPackageName()), Target(*NewPackageName());
 	auto* Graph = Fixture.Graph->QuestlineEdGraph.Get();
 	auto* Outer = AddNode<UQuestlineNode_Quest>(*Graph);
 	auto* Source = AddNode<UQuestlineNode_Step>(*Outer->GetInnerGraph());
@@ -956,9 +958,10 @@ bool FQuestPasteSignals::RunTest(const FString& Parameters)
 	External.CachedSourceLabel = TEXT("External");
 	Inner->GetInnerGraph()->GetSchema()->ReconstructNode(*Entries[0]);
 	auto* Destination = AddNode<UQuestlineNode_Step>(*Inner->GetInnerGraph());
+	auto* SourcePin = Entries[0]->FindPin(TEXT("Any (Source)"));
+	if (!TestNotNull(TEXT("Refresh exposes the source-qualified entry pin"), SourcePin)) return false;
 	if (!TestTrue(TEXT("Source-qualified entry leads to a destination"),
-		Inner->GetInnerGraph()->GetSchema()->TryCreateConnection(Entries[0]->FindPinChecked(TEXT("Any (Source)")),
-			Destination->FindPinChecked(TEXT("Activate"))))) return false;
+		Inner->GetInnerGraph()->GetSchema()->TryCreateConnection(SourcePin, Destination->FindPinChecked(TEXT("Activate"))))) return false;
 
 	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
 	Editors->OpenEditorForAsset(Fixture.Graph);
@@ -3405,20 +3408,22 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRefreshLinkedPins, "SimpleQuest.GraphEdit
 bool FQuestRefreshLinkedPins::RunTest(const FString& Parameters)
 {
 	using namespace QuestGraphEditingTests;
-	FCompileFixture Caller(*NewPackageName()), Library(*NewPackageName());
+	FGraphFixture Caller(*NewPackageName()), Library(*NewPackageName());
 	auto* Graph = Caller.Graph->QuestlineEdGraph.Get();
 	auto* Linked = AddNode<UQuestlineNode_LinkedQuestline>(*Graph);
 	Linked->LinkedGraph = Library.Graph;
-	const auto Outcome = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"), false);
-	const auto OtherOutcome = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Victory"), false);
+	FGameplayTag Outcome, OtherOutcome;
+	const FScopedFixtureGameplayTags Outcomes(TEXT("SimpleQuest"), TEXT("SimpleQuest"),
+		{{Outcome, TEXT("SimpleQuest.Outcome.RefreshConnected")}, {OtherOutcome, TEXT("SimpleQuest.Outcome.RefreshFree")}});
 	if (!TestTrue(TEXT("Fixture outcomes available"), Outcome.IsValid() && OtherOutcome.IsValid())) return false;
 	auto* FirstExit = AddNode<UQuestlineNode_Exit>(*Library.Graph->QuestlineEdGraph);
 	auto* SecondExit = AddNode<UQuestlineNode_Exit>(*Library.Graph->QuestlineEdGraph);
 	FirstExit->OutcomeTag = Outcome;
 	SecondExit->OutcomeTag = OtherOutcome;
 	Linked->RebuildOutcomePinsFromLinkedGraph();
-	auto* Connected = Linked->FindPinChecked(Outcome.GetTagName());
-	auto* Free = Linked->FindPinChecked(OtherOutcome.GetTagName());
+	auto* Connected = Linked->FindPin(Outcome.GetTagName());
+	auto* Free = Linked->FindPin(OtherOutcome.GetTagName());
+	if (!TestTrue(TEXT("Both linked outcomes are exposed"), Connected && Free)) return false;
 	const FGuid ConnectedId = Connected->PinId;
 	const FGuid FreeId = Free->PinId;
 	auto* Destination = AddNode<UQuestlineNode_Step>(*Graph)->FindPinChecked(TEXT("Activate"));
@@ -3520,7 +3525,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestConditionUndo, "SimpleQuest.GraphEditor.C
 bool FQuestConditionUndo::RunTest(const FString& Parameters)
 {
 	using namespace QuestGraphEditingTests;
-	FCompileFixture Fixture(*NewPackageName());
+	FGraphFixture Fixture(*NewPackageName());
 	auto* Graph = Fixture.Graph->QuestlineEdGraph.Get();
 	auto* Marker = Graph->Nodes.Last().Get();
 	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
