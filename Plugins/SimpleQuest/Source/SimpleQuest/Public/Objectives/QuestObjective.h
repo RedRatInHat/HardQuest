@@ -393,13 +393,19 @@ private:
 	UPROPERTY()
 	FQuestObjectiveTriggerContext LastTriggerContext;
 	const FQuestObjectiveTriggerContext* ActiveTrigger = nullptr;
-	// Domain delivery uses the live relationship. Public multicast delegates are notifications.
+	// The tree can still be live while a retired observer has read-only access to it.
+	enum class EAccess : uint8 { Retired, ReadOnly, Gameplay };
 	struct FActivation
 	{
-		bool bCurrent;
-		UQuestStep* RootStep;
+		EAccess Access = EAccess::Retired;
+		UQuestStep* RootStep = nullptr;
+		bool CanMutate() const { return Access == EAccess::Gameplay; }
 	};
 	FActivation Activation() const;
+
+	// Only a live activation routes to the step. Direct subscribers observe this instance.
+	template <typename TOwnerHandler, typename TDelegate, typename... TArgs>
+	void PublishObservation(const TCHAR* EntryPoint, TOwnerHandler Handler, TDelegate& Direct, const TArgs&... Args);
 
 	// An activated part belongs to its parent until release. Completion may
 	// revoke gameplay before the step's timer settles the remaining targets.

@@ -76,30 +76,37 @@ UQuestObjective::FActivation UQuestObjective::Activation() const
 {
 	// A composite can forward work into its tree, but only the actual root
 	// can report to a step. Recheck the chain after any call into user code.
-	if (bIsReleased) return {false, nullptr};
+	if (bIsReleased) return {};
 	const UQuestObjective* Root = this;
 	for (auto* Outer = GetOuter(); Outer; Outer = Outer->GetOuter())
 	{
 		if (auto* Step = Cast<UQuestStep>(Outer))
-			return {Step->GetLiveObjective() == Root, Root == this ? Step : nullptr};
+		{
+			if (Step->GetLiveObjective() != Root) return {};
+			// A direct reference to a replacement objective grants no more authority
+			// than a command sent through the manager during the same callback.
+			const auto* State = ObjectiveState(*this);
+			if (State && State->Delivery && State->Delivery->bCleanupOnly) return {EAccess::ReadOnly};
+			return {EAccess::Gameplay, Root == this ? Step : nullptr};
+		}
 		if (const auto* Parent = Cast<UQuestObjective>(Outer))
 		{
-			if (Parent->bIsReleased || Parent->bHasCompleted) return {false, nullptr};
+			if (Parent->bIsReleased || Parent->bHasCompleted) return {};
 			Root = Parent;
 		}
 	}
-	return {true, nullptr};
+	return {EAccess::Gameplay};
 }
 
 UQuestStep* UQuestObjective::LiveOwner() const
 {
 	const FActivation Scope = Activation();
-	return Scope.bCurrent ? Scope.RootStep : nullptr;
+	return Scope.RootStep;
 }
 
 bool UQuestObjective::CanWriteProgress() const
 {
-	return !bHasCompleted && Activation().bCurrent;
+	return !bHasCompleted && Activation().CanMutate();
 }
 
 void UQuestObjective::Deliver(FDeliveryKey, const FQuestObjectiveTriggerContext& Trigger)
@@ -124,7 +131,7 @@ bool UQuestObjective::ConsumeRestore()
 void UQuestObjective::DispatchTryCompleteObjective(const FQuestObjectiveTriggerContext& InContext)
 {
 	const FActivation Scope = Activation();
-	if (bHasCompleted || !Scope.bCurrent) return;
+	if (bHasCompleted || !Scope.CanMutate()) return;
 	if (auto* Step = Scope.RootStep)
 	{
 		auto* GI = Step->GetWorld() ? Step->GetWorld()->GetGameInstance() : nullptr;
@@ -146,7 +153,8 @@ void UQuestObjective::ExecuteTrigger(const FQuestObjectiveTriggerContext& InCont
 
 FQuestStateChange UQuestObjective::GuardQuestStateChange() const
 {
-	const UWorld* World = GetWorld();
+	// Local notifications from an old objective do not advance the new run's revision.
+	const UWorld* World = Activation().CanMutate() ? GetWorld() : nullptr;
 	const UGameInstance* Instance = World ? World->GetGameInstance() : nullptr;
 	return FQuestStateChange(Instance ? Instance->GetSubsystem<UQuestManagerSubsystem>() : nullptr);
 }
@@ -166,6 +174,7 @@ FQuestObjectiveTriggerContext UQuestObjective::ResolveTriggerContext(const FQues
 void UQuestObjective::DispatchOnObjectiveDeactivated(EQuestObjectiveDeactivationReason Reason)
 {
 	if (DeactivationHook == EHook::InCallback || DeactivationHook == EHook::Delivered) return;
+	if (Activation().Access == EAccess::ReadOnly) return;
 	const bool bInterrupted = Reason == EQuestObjectiveDeactivationReason::Interrupted;
 	if (DeactivationHook == EHook::Available || (bInterrupted && !bIsReleased))
 	{
@@ -207,12 +216,11 @@ TArray<FGameplayTag> UQuestObjective::GetPossibleOutcomes() const
 
 bool UQuestObjective::WarnIfReleased(const TCHAR* EntryPoint) const
 {
-	if (Activation().bCurrent) return false;
+	if (Activation().Access != EAccess::Retired) return false;
 
 	UE_LOG(LogSimpleQuestActivation, Warning,
-		TEXT("%s: '%s' was released by its owning Step, so nothing in the framework is listening any more. Work placed ")
-		TEXT("after a Complete Objective node runs for the rest of that frame - this call arrived later, from a timer, a ")
-		TEXT("Delay, or an async callback. Publish before yielding, or move the work into the next Step."),
+		TEXT("%s: '%s' was released by its owning Step. The step no longer receives this call. ")
+		TEXT("Publish before yielding, or move the work into the next Step."),
 		EntryPoint, *GetFullName());
 	return true;
 }
@@ -249,7 +257,11 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 	// Refused rather than warned-and-continued like the pure publishes below: this one MUTATES state, and letting it
 	// set bHasCompleted / CompletionContext on an Objective nobody is bound to resolves nothing while making a later
 	// legitimate completion impossible.
-	if (WarnIfReleased(TEXT("CompleteObjectiveWithOutcome"))) return;
+	if (!CanWriteProgress())
+	{
+		WarnIfReleased(TEXT("CompleteObjectiveWithOutcome"));
+		return;
+	}
 
 	const auto Updating = GuardQuestStateChange();
 	bHasCompleted = true;
@@ -269,7 +281,7 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 	// explicit PathIdentity from the node's authored PathName.
 	const FName ResolvedPath = PathIdentity.IsNone() ? OutcomeTag.GetTagName() : PathIdentity;
 	if (auto* Owner = LiveOwner()) Owner->OnObjectiveComplete(OutcomeTag, ResolvedPath);
-	if (!Activation().bCurrent) return;
+	if (!Activation().CanMutate()) return;
 	OnQuestObjectiveComplete.Broadcast(OutcomeTag, ResolvedPath);
 
 	// No forced teardown. The Step releases its reference at the end of THIS frame (UQuestStep::ScheduleCompletedObjectiveRelease) -
@@ -277,57 +289,66 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 	// that last reference goes.
 }
 
+template <typename TOwnerHandler, typename TDelegate, typename... TArgs>
+void UQuestObjective::PublishObservation(const TCHAR* EntryPoint, TOwnerHandler Handler, TDelegate& Direct, const TArgs&... Args)
+{
+	// The step may stop the run, replace it and collect garbage inside its handler.
+	const TStrongObjectPtr<UQuestObjective> KeepAlive(this);
+	const FActivation Source = Activation();
+	if (Source.Access == EAccess::ReadOnly) return;
+	if (Source.RootStep) (Source.RootStep->*Handler)(Args...);
+	else if (Source.Access == EAccess::Retired) WarnIfReleased(EntryPoint);
+
+	// A retired sender still owes its observers the notification. It cannot
+	// lend them permission to issue commands against a replacement activation.
+	const auto* State = Activation().CanMutate() ? nullptr : ObjectiveState(*this);
+	const FObjectiveCleanupScope LocalOnly(State ? State->Delivery : nullptr);
+	Direct.Broadcast(Args...);
+}
+
 void UQuestObjective::ReportProgress(const FQuestObjectiveTriggerContext& ProgressContext)
 {
-	if (WarnIfReleased(TEXT("ReportProgress"))) return;
 	const auto Updating = GuardQuestStateChange();
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(ProgressContext);
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("ReportProgress: %d/%d - %s"), Effective.CurrentCount, Effective.RequiredCount, *GetFullName());
-	if (auto* Owner = LiveOwner()) Owner->OnObjectiveProgress(Effective);
-	if (!Activation().bCurrent) return;
-	OnQuestObjectiveProgress.Broadcast(Effective);
+	PublishObservation(TEXT("ReportProgress"), &UQuestStep::OnObjectiveProgress,
+		OnQuestObjectiveProgress, Effective);
 }
 
 void UQuestObjective::RefuseTrigger(FGameplayTag RefusalReason, const FQuestObjectiveTriggerContext& TriggerContext)
 {
-	if (WarnIfReleased(TEXT("RefuseTrigger"))) return;
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(TriggerContext);
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("UQuestObjective::RefuseTrigger : Reason=%s, TriggeredActor=%s - %s"),
 		*RefusalReason.ToString(),
 		Effective.TriggeredActor ? *Effective.TriggeredActor->GetName() : TEXT("(none)"),
 		*GetFullName());
-	if (auto* Owner = LiveOwner()) Owner->OnObjectiveRefused(RefusalReason, Effective);
-	if (!Activation().bCurrent) return;
-	OnQuestObjectiveRefused.Broadcast(RefusalReason, Effective);
+	PublishObservation(TEXT("RefuseTrigger"), &UQuestStep::OnObjectiveRefused,
+		OnQuestObjectiveRefused, RefusalReason, Effective);
 }
 
 void UQuestObjective::PublishTriggerDeactivation(FGameplayTag OutcomeTag, const FQuestObjectiveTriggerContext& FinalContext)
 {
-	if (WarnIfReleased(TEXT("PublishTriggerDeactivation"))) return;
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(FinalContext);
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("UQuestObjective::PublishTriggerDeactivation : Outcome=%s - %s"),
 		*OutcomeTag.ToString(),
 		*GetFullName());
-	if (auto* Owner = LiveOwner()) Owner->OnObjectiveTriggerDeactivation(OutcomeTag, Effective);
-	if (!Activation().bCurrent) return;
-	OnQuestObjectiveTriggerDeactivation.Broadcast(OutcomeTag, Effective);
+	PublishObservation(TEXT("PublishTriggerDeactivation"), &UQuestStep::OnObjectiveTriggerDeactivation,
+		OnQuestObjectiveTriggerDeactivation, OutcomeTag, Effective);
 }
 
 void UQuestObjective::PublishTriggerSatisfied(const FQuestObjectiveTriggerContext& TriggerContext)
 {
-	if (WarnIfReleased(TEXT("PublishTriggerSatisfied"))) return;
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(TriggerContext);
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("UQuestObjective::PublishTriggerSatisfied : actor=%s - %s"),
 		Effective.TriggeredActor ? *Effective.TriggeredActor->GetName() : TEXT("null"),
 		*GetFullName());
-	if (auto* Owner = LiveOwner()) Owner->OnObjectiveTriggerSatisfied(Effective);
-	if (!Activation().bCurrent) return;
-	OnQuestObjectiveTriggerSatisfied.Broadcast(Effective);
+	PublishObservation(TEXT("PublishTriggerSatisfied"), &UQuestStep::OnObjectiveTriggerSatisfied,
+		OnQuestObjectiveTriggerSatisfied, Effective);
 }
 
 void UQuestObjective::MarkReleased()
 {
-	if (!bIsReleased) StopTree({});
+	if (!bIsReleased && Activation().Access != EAccess::ReadOnly) StopTree({});
 }
 
 void UQuestObjective::StopTree(TOptional<EQuestObjectiveDeactivationReason> Reason)
@@ -404,7 +425,9 @@ void UQuestObjective::EnableTargetObject(UObject* Target, bool bIsTargetEnabled)
 	if (!IsValid(Target)) return;
 	// Interruption revokes gameplay before cleanup. A completion hook can instead
 	// lose its owner mid-call, for example by replacing the run.
-	if (!Activation().bCurrent && (bIsTargetEnabled || DeactivationHook != EHook::InCallback)) return;
+	const auto Access = Activation().Access;
+	if (Access == EAccess::ReadOnly) return;
+	if (Access == EAccess::Retired && (bIsTargetEnabled || DeactivationHook != EHook::InCallback)) return;
 	if (auto* State = ObjectiveState(*this))
 		State->UpdateTarget(*this, Target, bIsTargetEnabled);
 	else

@@ -33,6 +33,24 @@ class UQuestEditingProgressObserver : public UObject
 {
 	GENERATED_BODY()
 public:
+	TFunction<void()> OnDirect;
+	int32 DirectProgress = 0, Refusals = 0, Deactivations = 0, Satisfied = 0;
+	void Watch(UQuestObjective& Objective)
+	{
+		Objective.OnQuestObjectiveProgress.AddDynamic(this, &UQuestEditingProgressObserver::OnDirectProgress);
+		Objective.OnQuestObjectiveRefused.AddDynamic(this, &UQuestEditingProgressObserver::OnRefused);
+		Objective.OnQuestObjectiveTriggerDeactivation.AddDynamic(this, &UQuestEditingProgressObserver::OnDeactivated);
+		Objective.OnQuestObjectiveTriggerSatisfied.AddDynamic(this, &UQuestEditingProgressObserver::OnSatisfied);
+	}
+	UFUNCTION()
+	void OnDirectProgress(FQuestObjectiveTriggerContext Context) { ++DirectProgress; if (OnDirect) OnDirect(); }
+	UFUNCTION()
+	void OnRefused(FGameplayTag Reason, FQuestObjectiveTriggerContext Context) { ++Refusals; }
+	UFUNCTION()
+	void OnDeactivated(FGameplayTag Outcome, FQuestObjectiveTriggerContext Context) { ++Deactivations; }
+	UFUNCTION()
+	void OnSatisfied(FQuestObjectiveTriggerContext Context) { ++Satisfied; }
+
 	int32 Reports = 0;
 	FQuestEventPayload Progress;
 	TFunction<void()> OnProgress;
@@ -202,6 +220,13 @@ public:
 	{
 		++Triggers;
 		if (OnTriggered) OnTriggered();
+	}
+	void PublishObservations(FGameplayTag Reason)
+	{
+		ReportProgress({});
+		RefuseTrigger(Reason, {});
+		PublishTriggerDeactivation(Reason, {});
+		PublishTriggerSatisfied({});
 	}
 	bool CompleteByAddingProgress(FGameplayTag Outcome) { return AddProgress({}, Outcome, 1); }
 

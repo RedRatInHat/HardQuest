@@ -237,6 +237,8 @@ private:
 	struct FPendingProjection
 	{
 		int32 Depth = 0;
+		// Counts can change without crossing zero. Only presence edges have a tag order.
+		bool bChanged = false;
 		TArray<FGameplayTag> Order;
 		TMap<FGameplayTag, bool> Before;
 	};

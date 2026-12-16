@@ -222,6 +222,8 @@ void UWorldStateSubsystem::CommitProjection(FGuid Writer, const TArray<FGameplay
 	{
 		const int32 Before = WorldFacts.FindRef(Tag);
 		const int32 After = FMath::Max(0, Before + Delta);
+		if (Before == After) continue;
+		Changes.bChanged = true;
 		if (After) WorldFacts.Add(Tag, After);
 		else WorldFacts.Remove(Tag);
 		if ((Before == 0) != (After == 0) && !Changes.Before.Contains(Tag))
@@ -256,11 +258,12 @@ void UWorldStateSubsystem::FProjectionBatch::Finish()
 	if (!Batch || --Batch->Depth != 0) return;
 	auto Changes = MoveTemp(*Batch);
 	Owner->PendingProjections.Remove(Writer);
-	if (!Changes.Order.IsEmpty()) Owner->PublishProjection(Writer, Changes, Generation);
+	Owner->PublishProjection(Writer, Changes, Generation);
 }
 
 void UWorldStateSubsystem::PublishProjection(FGuid Writer, const FPendingProjection& Pending, uint64 Generation)
 {
+	if (!Pending.bChanged) return;
 	if (auto* Signals = GetGameInstance()->GetSubsystem<USignalSubsystem>())
 	{
 		for (const auto Tag : Pending.Order)

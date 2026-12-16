@@ -3131,8 +3131,39 @@ bool FQuestTriggerSessionTest::RunTest(const FString& Scenario)
 		Signals->SubscribeMessage(Tag, Progress.Get(), &UQuestEditingProgressObserver::Observe, FSignalRoutingDefaults::ExactOnly);
 		auto* Probe = Cast<UQuestEditingObjectiveProbe>(USimpleQuestBlueprintLibrary::GetActiveObjectiveForTag(Game.World, Tag));
 		if (!Probe) return false;
+		TStrongObjectPtr<UQuestEditingObjectiveProbe> Previous(Probe);
+		Progress->Watch(*Probe);
+		// An observer of the old activation cannot resolve a new one under the same tag.
+		const auto Solved = FGameplayTag::RequestGameplayTag(TEXT("SimpleQuest.Outcome.Solved"));
+		int32 DirectWrites = 0;
+		Progress->OnDirect = [&]
+		{
+			USimpleQuestBlueprintLibrary::ResolveQuest(Game.World, Tag, Solved);
+			if (auto* Replacement = Setup.Get(Game); Replacement && Replacement != Probe)
+			{
+				Replacement->SetCurrentElements(++DirectWrites);
+			}
+		};
 		Progress->OnProgress = [&] { Reset(); USimpleQuestBlueprintLibrary::StartQuestline(Game.World, Source.Graph); };
 		Probe->SetCurrentElements(1);
+		Progress->OnProgress = nullptr;
+		TestEqual(TEXT("The original progress reaches its direct observer across Reset"), Progress->DirectProgress, 1);
+		auto* Current = Setup.Get(Game);
+		if (!TestTrue(TEXT("New activation owns a distinct objective"), Previous->IsReleased() && Current && Current != Probe)) return false;
+		TStrongObjectPtr<UQuestEditingProgressObserver> Next(NewObject<UQuestEditingProgressObserver>());
+		Next->Watch(*Current);
+		Signals->SubscribeRawMessage<FQuestTriggerDeactivatedEvent>(Tag, Deactivations.Get(), Count);
+		Previous->PublishObservations(Solved);
+		Progress->OnDirect = nullptr;
+		TestEqual(TEXT("Both old progress callbacks attempted a direct write to the replacement"), DirectWrites, 2);
+		TestEqual(TEXT("Direct progress delivered once per report"), Progress->DirectProgress, 2);
+		TestEqual(TEXT("Direct refusal"), Progress->Refusals, 1);
+		TestEqual(TEXT("Direct deactivation"), Progress->Deactivations, 1);
+		TestEqual(TEXT("Direct satisfaction"), Progress->Satisfied, 1);
+		TestEqual(TEXT("No message on the replacement"), Next->DirectProgress + Next->Refusals + Next->Deactivations + Next->Satisfied, 0);
+		TestEqual(TEXT("Only live progress reaches the manager"), Progress->Reports, 1);
+		TestTrue(TEXT("The replacement stays at its starting count"), Setup.Get(Game) == Current && Current->GetCurrentElements() == 0);
+		TestEqual(TEXT("No new outcome"), Game.Instance->GetSubsystem<UQuestStateSubsystem>()->GetResolutionCount(Tag), 0);
 	}
 	else if (Scenario == TEXT("ResetOnTrigger"))
 	{
@@ -4461,13 +4492,27 @@ bool FQuestResolutionOwnerTest::RunTest(const FString&)
 	TStrongObjectPtr<UCountingQuestObjective> Old(Graph.Start(Game));
 	if (!Old) return false;
 	auto* State = Game.Instance->GetSubsystem<UQuestStateSubsystem>();
+	auto* Facts = Game.Instance->GetSubsystem<UWorldStateSubsystem>();
+	const auto Completed = FQuestTagComposer::ResolveStateFactTag(Graph.Tag, EQuestStateLeaf::Completed);
+	if (!Completed.IsValid()) return false;
+	TStrongObjectPtr<UQuestEditingStartObserver> Added(NewObject<UQuestEditingStartObserver>());
+	Game.Instance->GetSubsystem<USignalSubsystem>()->SubscribeRawMessage<FWorldStateFactAddedEvent>(
+		Completed, Added.Get(), &UQuestEditingStartObserver::CountFeedback);
+	TArray<int32> Counts;
+	const auto Watch = Facts->OnAnyFactChanged.AddLambda([&] { Counts.Add(Facts->GetFactValue(Completed)); });
+	ON_SCOPE_EXIT { Facts->OnAnyFactChanged.Remove(Watch); };
 	USimpleQuestBlueprintLibrary::ResolveQuest(Game.World, Graph.Tag, Solved);
+	TestTrue(TEXT("Subscriber sees the first completion"), Counts == TArray<int32>{1});
+	TestEqual(TEXT("Completion became present"), Added->TriggerFeedback, 1);
 	TestNull(TEXT("External outcome retires the objective"), Graph.Get(Game));
 	// Simulate an old async response on the actual retired object.
 	if (!CompleteInstance(Old.Get(), Solved)) return false;
 	TestEqual(TEXT("Only external resolution recorded"), State->GetResolutionCount(Graph.Tag), 1);
 	USimpleQuestBlueprintLibrary::ResolveQuest(Game.World, Graph.Tag, Solved, true);
 	TestEqual(TEXT("Explicit override adds one record"), State->GetResolutionCount(Graph.Tag), 2);
+	TestEqual(TEXT("Completion projection counts both records"), Facts->GetFactValue(Completed), 2);
+	TestTrue(TEXT("Subscriber observes both committed counts once"), Counts == TArray<int32>({1, 2}));
+	TestEqual(TEXT("No second presence event"), Added->TriggerFeedback, 1);
 	TestNull(TEXT("Override does not restart the objective"), Graph.Get(Game));
 	return !HasAnyErrors();
 }

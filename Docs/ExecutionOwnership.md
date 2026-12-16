@@ -30,6 +30,8 @@ The v1 and v2 writers inserted only captured objectives. A filtered archive can 
 
 During quest reset the manager keeps all registered definitions alive through the last registration callback. The batch ends before any stash hook can load another slot. The editor applies the same lifetime rule to temporary graphs. Hold the result of a staging copy or import while reading it, including during compilation, export and comparison. The importer lends its graph to the caller for the lifetime of the outcome.
 
+Progress, refusal, trigger deactivation and satisfaction route to the current step first. Direct subscribers on the reporting objective receive the same notification once, even if the step stopped inside the first callback or the original objective is already retired. A retired observer callback can read the replacement run, but cannot modify it through either a command or a direct reference to its objective. Completion is a separate state change and requires a current activation.
+
 A composite may create child objectives with the parent as their outer, activate them and forward triggers. Each child owns its progress and reports its result to the composite. Only the root drives the step. Before the first interruption callback the framework revokes gameplay access and retains every live part in the tree until cleanup finishes. A parent can forward `DispatchOnObjectiveDeactivated(GetDeactivationReason())` to its parts in its own order. The first explicit reason is preserved. After the interrupted parent returns, the framework notifies any remaining parts with `Completed` if they already reported an outcome and `Interrupted` otherwise. Each activated part receives at most one deactivation callback, even on re-entry. On success, the parent decides which parts receive a completion. Each callback can finish forwarding within its own scope, even if a nested callback ends the run before it returns. A silent `MarkReleased()` does not synthesize an interruption. A composite that needs persistence captures and restores its own durable state.
 
 `RegisterActiveObjective` and `UnregisterActiveObjective` retain their public lookup contract. The latest registration wins for `GetActiveObjectiveForTag`. Removing a superseded pointer leaves its replacement in place. Internal commands resolve the exact placement separately.
@@ -50,6 +52,8 @@ An override of `GetKnownLoadedGraphPaths` selects the roots of the snapshot, inc
 During compilation, the registrar observes one committed asset. Override `RegisterCompiledTags` to own publication or call its base implementation to publish normally. A candidate can resolve names declared by its own graph before registration.
 
 ## Reward and world ownership
+
+Read counts in `OnAnyFactChanged`. A projection batch refreshes observers once when any count changes, including a repeat completion from one to two. Per-tag added and removed messages describe changes in presence across the batch.
 
 A required grant without a type stops the forward path. The failure delegate receives `InvalidRewardType` once. An optional unroutable grant can be skipped. A reward that produced no grant has no delivery to report.
 
