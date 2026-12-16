@@ -10,7 +10,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Extension compatibility
 
 - Retain every graph through quest reset and every temporary import or verification tree through its last reader.
-- Deliver direct objective notifications across interruption without routing them to a new run.
+- Keep direct notifications on the reporting objective across interruptions.
+  See the [known limitation for listeners that restart a quest](Docs/ExecutionOwnership.md#known-limitation-when-a-listener-restarts-a-quest).
   Refresh fact counts on repeated resolutions and reserve per-tag events for presence changes.
 - Restore native and Blueprint entry points, callback routing, positional initializers and passive graph selection.
   An extension can change a start policy without discarding the original command context.
