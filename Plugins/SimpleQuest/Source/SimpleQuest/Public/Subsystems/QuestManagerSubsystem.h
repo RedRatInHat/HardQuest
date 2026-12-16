@@ -157,6 +157,13 @@ struct FQuestRestoreOperation
 	}
 };
 
+UENUM(BlueprintType)
+enum class EQuestGrantResult : uint8
+{
+    Notified, Applied, MissingHandler, MultipleHandlers, Rejected, Superseded, InvalidRewardType, Skipped
+};
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FQuestGrantFailure, FQuestRewardContext, Grant, EQuestGrantResult, Reason);
+
 /**
  * Opaque orchestration subsystem for the SimpleQuest runtime. Owns the activation cascade, the lifecycle state machine,
  * the giver-component registry, and the event-handler graph that ties them together. Friend-only writer to
@@ -215,6 +222,17 @@ public:
     };
     void Trigger(FRoleCommand, TArray<FGameplayTag> Channels, FInstancedStruct Payload);
     bool FireGroup(FRoleCommand, const UQuestNodeBase& Setter, const FQuestActivationGroupTriggeredEvent& Event);
+
+    UPROPERTY(BlueprintAssignable, Category="Quest|Reward")
+    FQuestGrantFailure OnRewardFailed;
+
+    void RegisterRecipient(UQuestRewardRecipientComponent& Component, bool bListening);
+    class FRewardAuthority
+    {
+        friend class UQuestRewardNode;
+        FRewardAuthority() {}
+    };
+    EQuestGrantResult DeliverReward(FRewardAuthority, FQuestRewardContext& Grant, bool bRequired);
 
     FQuestCommandTicket PrepareRestart(TSoftObjectPtr<UQuestlineGraph> Root);
     FQuestCommandTicket PrepareCancellation(FGameplayTag Address);
@@ -730,6 +748,15 @@ private:
         TSoftObjectPtr<UQuestlineGraph> Restart;
     };
     TMap<FGuid, FIssuedAction> IssuedActions;
+    TSet<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
+	friend class UQuestRewardRecipientComponent;
+	struct FRewardPublication
+	{
+		FGuid Id;
+		uint64 Session;
+		TArray<TWeakObjectPtr<UQuestRewardRecipientComponent>> Recipients;
+	};
+	const FRewardPublication* PublishingReward = nullptr;
     FQuestCommandTicket Issue(FIssuedAction Action);
     bool ConsumeReply(FQuestCommandTicket Ticket, const FQuestDeactivateRequestEvent* Request);
     bool AllowsGameplayCommand(const FQuestEventPayload* Origin = nullptr) const;

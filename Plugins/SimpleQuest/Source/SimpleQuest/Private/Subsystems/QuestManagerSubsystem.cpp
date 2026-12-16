@@ -192,6 +192,66 @@ FQuestStateChange::~FQuestStateChange()
     if (Manager) --Manager->OperationDepth;
 }
 
+void UQuestManagerSubsystem::RegisterRecipient(UQuestRewardRecipientComponent& Component, bool bListening)
+{
+    if (!bListening) Recipients.Remove(&Component);
+    else if (Component.GetWorld() == GetWorld() && Component.IsRegistered()) Recipients.Add(&Component);
+}
+
+EQuestGrantResult UQuestManagerSubsystem::DeliverReward(FRewardAuthority, FQuestRewardContext& Grant, bool bRequired)
+{
+    const auto Session = GetSessionGeneration();
+    const auto Current = [&] { return Session == GetSessionGeneration() && AllowsGameplayCommand(); };
+    if (!Current()) return EQuestGrantResult::Superseded;
+    Grant.DeliveryId = FGuid::NewGuid();
+    const auto Failure = [&](EQuestGrantResult Reason)
+    {
+        OnRewardFailed.Broadcast(Grant, Reason);
+        return Reason;
+    };
+    if (!Grant.RewardType.IsValid())
+    {
+        UE_LOG(LogSimpleQuestActivation, Warning, TEXT("Reward %s at %s produced a grant without a type."),
+            *Grant.RewardGuid.ToString(), *Grant.OriginTag.ToString());
+        return bRequired ? Failure(EQuestGrantResult::InvalidRewardType) : EQuestGrantResult::Skipped;
+    }
+    FRewardPublication Publication{Grant.DeliveryId, Session, {}};
+    auto& Observers = Publication.Recipients;
+    TWeakObjectPtr<UQuestRewardRecipientComponent> Handler;
+    const auto Present = [&](const TWeakObjectPtr<UQuestRewardRecipientComponent>& Candidate)
+    {
+        return Candidate.IsValid() && Candidate->IsRegistered() && Candidate->GetWorld() == GetWorld()
+            && Recipients.Contains(Candidate) && Candidate->ListensTo(Grant.RewardType);
+    };
+    // Match once. A Blueprint predicate may unregister a peer or replace the session.
+    for (const auto& Candidate : Recipients.Array())
+    {
+        if (!Present(Candidate)) continue;
+        const bool Matches = Candidate->DoesRewardTargetMe(Grant);
+        if (!Current()) return EQuestGrantResult::Superseded;
+        if (Matches && Present(Candidate)) Observers.Add(Candidate);
+    }
+    if (bRequired)
+    {
+        for (const auto& Candidate : Observers)
+        {
+            if (!Present(Candidate) || !Candidate->bAppliesRewards) continue;
+            if (Handler.IsValid()) return Failure(EQuestGrantResult::MultipleHandlers);
+            Handler = Candidate;
+        }
+        if (!Handler.IsValid()) return Failure(EQuestGrantResult::MissingHandler);
+        const bool Accepted = Handler->ApplyQuestReward(Grant);
+        if (!Current()) return EQuestGrantResult::Superseded;
+        if (!Accepted) return Failure(EQuestGrantResult::Rejected);
+    }
+    // The effect is complete. Every observer, including the original component API,
+    // now sees the same public notification. A nested grant has its own audience.
+    TGuardValue<const FRewardPublication*> Scope(PublishingReward, &Publication);
+    QuestSignalSubsystem->PublishMessage(Grant.RewardType, FQuestRewardGrantedEvent(Grant));
+    if (!Current()) return EQuestGrantResult::Superseded;
+    return bRequired ? EQuestGrantResult::Applied : EQuestGrantResult::Notified;
+}
+
 FQuestRunToken UQuestManagerSubsystem::ObservePlacement(FGameplayTag Address) const
 {
     auto* Node = LoadedNodeInstances.FindRef(Address.GetTagName()).Get();
