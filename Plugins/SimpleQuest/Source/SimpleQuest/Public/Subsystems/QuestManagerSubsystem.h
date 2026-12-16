@@ -214,6 +214,7 @@ public:
         FRoleCommand() {}
     };
     void Trigger(FRoleCommand, TArray<FGameplayTag> Channels, FInstancedStruct Payload);
+    void Give(FRoleCommand, UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context);
     bool FireGroup(FRoleCommand, const UQuestNodeBase& Setter, const FQuestActivationGroupTriggeredEvent& Event);
 
     FQuestCommandTicket PrepareRestart(TSoftObjectPtr<UQuestlineGraph> Root);
@@ -768,6 +769,7 @@ private:
 	bool HasCurrentActivationTarget(const FQuestDispatchTargets& Targets) const;
     void VisitCurrentTargets(const FQuestDispatchTargets& Targets,
         TFunctionRef<void(FGameplayTag, const FQuestRunToken&)> Action) const;
+	void GiveEnabledQuests(UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context);
 	const FQuestCompiledQuestlineRewards* FindRegisteredQuestlineRewards(FName RootIdentity, FName RewardIdentity) const;
 
 	/** Registered instances are keyed by contextual tag only. Preserve an unregistered address. */

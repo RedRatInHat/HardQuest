@@ -205,6 +205,11 @@ FQuestRunToken UQuestManagerSubsystem::ReadExecution(const UQuestNodeBase* Node)
     return Root ? CaptureRun(Root) : FQuestRunToken{};
 }
 
+void UQuestManagerSubsystem::Give(FRoleCommand, UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context)
+{
+    GiveEnabledQuests(Giver, Context);
+}
+
 bool UQuestManagerSubsystem::FireGroup(FRoleCommand, const UQuestNodeBase& Setter, const FQuestActivationGroupTriggeredEvent& Event)
 {
     return PublishActivationGroup(Setter, Event);
@@ -4723,6 +4728,39 @@ void UQuestManagerSubsystem::VisitCurrentTargets(const FQuestDispatchTargets& Ta
 {
     for (const auto& [Tag, Run] : Targets)
         if (IsCurrentRun(Run)) Action(Tag, Run);
+}
+
+void UQuestManagerSubsystem::GiveEnabledQuests(UQuestGiverComponent& Giver, const FQuestObjectiveActivationParams& Context)
+{
+    if (!AllowsGameplayCommand()) return;
+    // A listener on the request channel can run after our per-grant handler while this interaction is still advancing.
+    const FQuestStateChange Updating(this);
+    TArray<FQuestGivenEvent> Requests;
+    TSet<FGameplayTag> Seen;
+    for (FGameplayTag QuestTag : Giver.GetOfferOrder())
+    {
+        if (!QuestTag.IsValid() || Seen.Contains(QuestTag)) continue;
+        Seen.Add(QuestTag);
+        auto Targets = CaptureGiveTargets(QuestTag);
+        Targets.RemoveAll([this](const auto& Target) { return !IsOfferReady(Target.Key); });
+        if (Targets.IsEmpty()) continue;
+        auto& Request = Requests.Emplace_GetRef(QuestTag, Context);
+        Request.AcceptedTargets.Emplace(MoveTemp(Targets));
+    }
+
+    // Earlier callbacks can change eligibility. Only deliver to placements that still belong to this interaction.
+    for (auto& Request : Requests)
+    {
+        const FGameplayTag QuestTag = Request.GetQuestTag();
+        if (Giver.GetQuestTagsToGive().HasTagExact(QuestTag) && QuestStateSubsystem && QuestStateSubsystem->QueryQuestActivationBlockers(QuestTag).IsEmpty()
+            && Request.AcceptedTargets->ContainsByPredicate([this](const auto& Target)
+            {
+                return IsCurrentRun(Target.Value) && IsOfferReady(Target.Key);
+            }))
+        {
+            Giver.SubmitGiveRequest(MoveTemp(Request));
+        }
+    }
 }
 
 void UQuestManagerSubsystem::HandleGiveQuestEvent(FGameplayTag Channel, const FQuestGivenEvent& Event)
