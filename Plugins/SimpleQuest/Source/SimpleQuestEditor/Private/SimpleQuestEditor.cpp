@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026 Greg Bussell
+// Copyright (c) 2026 Greg Bussell
 // SPDX-License-Identifier: MIT
 
 #include "SimpleQuestEditor.h"
@@ -26,6 +26,7 @@
 #include "Nodes/QuestlineNode_Knot.h"
 #include "Settings/SimpleQuestSettings.h"
 #include "Toolkit/QuestlineGraphEditorCommands.h"
+#include "Toolkit/QuestGraphEditing.h"
 #include "Utilities/QuestTagComposer.h"
 #include "Engine/Blueprint.h"
 #include "Quests/QuestNodeBase.h"
@@ -317,6 +318,7 @@ void FSimpleQuestEditor::StartupModule()
 	// when we subscribe, the delegate will not fire, so we also call immediately as a fallback for that case.
 	AR.OnFilesLoaded().AddRaw(this, &FSimpleQuestEditor::RegisterTagsFromAssetRegistry);
 	AR.OnAssetRemoved().AddRaw(this, &FSimpleQuestEditor::OnAssetRemoved);
+	AssetDuplicateHandle = UQuestlineGraph::OnAuthoredGraphDuplicated.AddStatic(&FQuestGraphEditing::RemapDuplicatedAsset);
 	FEditorDelegates::PostUndoRedo.AddRaw(this, &FSimpleQuestEditor::OnQuestUndoRedo);
 	TagReferencePreSaveHandle = FCoreUObjectDelegates::OnObjectPreSave.AddRaw(this, &FSimpleQuestEditor::BeforeAssetSave);
 	TagReferenceAssetLoadedHandle = FCoreUObjectDelegates::OnAssetLoaded.AddStatic(&FSimpleQuestEditorUtilities::RememberLoadedTagReferenceAsset);
@@ -589,11 +591,20 @@ bool FSimpleQuestEditor::ApplyInPlaceImport(const TMap<FString, FString>& Files,
 
 	const FQuestAbsentPolicyResolver Policies = QuestImport_ResolvePolicies(Mapping, bResetAbsent);
 	if (!QuestImport_RunInPlaceFromBundle(*Target, Bundle, NodeRowsByKey, AllRowKeys, Mapping, Policies,
-		bDeleteOrphans, /*bApply*/ true, Outcome))
+		ReviewedPlan.bDeleteOrphansRequested, /*bApply*/ false, Outcome))
 	{
 		OutError = Outcome.Error;
 		return false;
 	}
+	if (ReviewedPlan.SourceFingerprint != 0 && !QuestImport_MatchesPreview(ReviewedPlan, Outcome.Plan))
+	{
+		OutError = TEXT("the target or import plan changed after review. Build and review a new plan before applying.");
+		return false;
+	}
+	// The public Plan already lists orphaned nodes. Apply's explicit flag controls whether to delete that same set.
+	Outcome.Plan.bDeleteOrphansRequested = bDeleteOrphans;
+	Outcome.Plan.bDeleteOrphans = bDeleteOrphans || (Mapping && Mapping->bDeleteOrphanedNodes);
+	QuestImport_ApplyInPlace(*Target, Bundle, NodeRowsByKey, Outcome);
 
 	OutAppliedPlan = MoveTemp(Outcome.Plan);
 	OutAppliedPlan.SourceFingerprint = QuestDataFormatIO::FingerprintFiles(Files);
@@ -702,6 +713,7 @@ void FSimpleQuestEditor::ShutdownModule()
 	FAutomationTestFramework::Get().OnTestEndEvent.RemoveAll(this);
 	EndPublicationTest(nullptr);
 #endif
+	UQuestlineGraph::OnAuthoredGraphDuplicated.Remove(AssetDuplicateHandle);
 	FEditorDelegates::PostUndoRedo.RemoveAll(this);
 	UPackage::PackageSavedWithContextEvent.RemoveAll(this);
 	FCoreUObjectDelegates::OnObjectPreSave.Remove(TagReferencePreSaveHandle);

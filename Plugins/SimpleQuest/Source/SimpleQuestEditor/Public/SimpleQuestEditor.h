@@ -100,6 +100,7 @@ private:
 	void EndPublicationTest(class FAutomationTestBase* Test);
 	TUniqueFunction<void()> RestorePublication;
 #endif
+	FDelegateHandle AssetDuplicateHandle;
 	TSharedPtr<FQuestlineGraphAssetTypeActions> QuestlineGraphAssetTypeActions;
 
 	/** Renames from an in-memory compile whose package has yet to save successfully. */

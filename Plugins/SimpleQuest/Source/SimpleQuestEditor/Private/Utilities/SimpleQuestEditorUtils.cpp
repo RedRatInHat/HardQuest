@@ -586,6 +586,7 @@ namespace
 
 	void CommitReflectedTagEdits(UObject& Owner)
 	{
+		if (auto* Giver = Cast<UQuestGiverComponent>(&Owner)) Giver->CommitOfferIndexEdit();
 	}
 
 	struct FTagReferenceJournal

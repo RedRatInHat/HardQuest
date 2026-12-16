@@ -3,8 +3,6 @@
 
 #include "Toolkit/QuestlineGraphEditor.h"
 #include "Utilities/QuestCompilation.h"
-#include "EdGraphUtilities.h"
-#include "SNodePanel.h"
 #include "Misc/ScopeExit.h"
 
 #include "DesktopPlatformModule.h"
@@ -32,8 +30,6 @@
 #include "Utilities/SimpleQuestEditorUtils.h"
 #include "Widgets/SGroupExaminerPanel.h"
 #include "Widgets/SPrereqExaminerPanel.h"
-#include "HAL/PlatformApplicationMisc.h"
-#include "EdGraphNode_Comment.h"
 #include "GameplayTagsManager.h"
 #include "GraphEditorActions.h"
 #include "IDesktopPlatform.h"
@@ -61,9 +57,13 @@ const FName FQuestlineGraphEditor::PlanTabId(TEXT("QuestlineGraphEditor_Plan"));
 // Walks the editor graph hierarchy looking for the content node whose compiler-combined GUID matches ContentGuid.
 // OuterGuidChain mirrors the compiler's CurrentOuterGuidChain — extended when descending into a LinkedQuestline's graph,
 // preserved when descending into an inline Quest's inner graph.
-static FQuestlineGraphEditor::FEdNodeLocation FindEdNodeInGraph(UEdGraph* Graph, const FGuid& ContentGuid, const FGuid& OuterGuidChain = FGuid())
+static FQuestlineGraphEditor::FEdNodeLocation FindEdNodeInGraph(UEdGraph* Graph, const FGuid& ContentGuid,
+    const FGuid& OuterGuidChain, TSet<const UEdGraph*>& ActiveGraphs)
 {
-    if (!Graph) return {};
+    if (!Graph || ActiveGraphs.Contains(Graph)) return {};
+    // A draft can contain a linked cycle while the Outliner still displays the last good compile.
+    ActiveGraphs.Add(Graph);
+    ON_SCOPE_EXIT { ActiveGraphs.Remove(Graph); };
 
     for (UEdGraphNode* Node : Graph->Nodes)
     {
@@ -79,7 +79,7 @@ static FQuestlineGraphEditor::FEdNodeLocation FindEdNodeInGraph(UEdGraph* Graph,
         {
             if (UEdGraph* InnerGraph = QuestNode->GetInnerGraph())
             {
-                FQuestlineGraphEditor::FEdNodeLocation Inner = FindEdNodeInGraph(InnerGraph, ContentGuid, OuterGuidChain);
+                FQuestlineGraphEditor::FEdNodeLocation Inner = FindEdNodeInGraph(InnerGraph, ContentGuid, OuterGuidChain, ActiveGraphs);
                 if (Inner.IsValid()) return Inner;
             }
         }
@@ -92,7 +92,7 @@ static FQuestlineGraphEditor::FEdNodeLocation FindEdNodeInGraph(UEdGraph* Graph,
                 if (UQuestlineGraph* LinkedAsset = LinkedNode->LinkedGraph.LoadSynchronous())
                 {
                     const FGuid NewChain = FQuestlineGraphCompiler::CombineGuids(OuterGuidChain, LinkedNode->QuestGuid);
-                    FQuestlineGraphEditor::FEdNodeLocation Linked = FindEdNodeInGraph(LinkedAsset->QuestlineEdGraph, ContentGuid, NewChain);
+                    FQuestlineGraphEditor::FEdNodeLocation Linked = FindEdNodeInGraph(LinkedAsset->QuestlineEdGraph, ContentGuid, NewChain, ActiveGraphs);
                     if (Linked.IsValid()) return Linked;
                 }
             }
@@ -137,12 +137,9 @@ FQuestlineGraphEditor::~FQuestlineGraphEditor()
 
     if (GEditor) GEditor->UnregisterForUndo(this);
     
-    for (int32 i = 0; i < GraphBackwardStack.Num(); ++i)
+    for (const auto& [Graph, Handle] : GraphChangedHandles)
     {
-        if (GraphBackwardStack[i])
-        {
-            GraphBackwardStack[i]->RemoveOnGraphChangedHandler(GraphChangedHandles[i]);
-        }
+        if (UEdGraph* Live = Graph.Get()) Live->RemoveOnGraphChangedHandler(Handle);
     }
 
     /**
@@ -251,6 +248,8 @@ void FQuestlineGraphEditor::InitQuestlineGraphEditor(const EToolkitMode::Type Mo
     DetailsViewArgs.bHideSelectionTip = true;
     DetailsViewArgs.bAllowSearch = false;
     DetailsView = PropertyModule.CreateDetailView(DetailsViewArgs);
+    DetailsView->SetIsPropertyEditingEnabledDelegate(
+        FIsPropertyEditingEnabled::CreateSP(this, &FQuestlineGraphEditor::CanEditActiveGraph));
 
     // Initial target — show the asset itself (QuestlineID, DisplayName, etc.) until the designer selects a node.
     // Matches UE asset-editor convention where empty selection surfaces the asset's properties.
@@ -280,8 +279,15 @@ void FQuestlineGraphEditor::InitQuestlineGraphEditor(const EToolkitMode::Type Mo
         UE_LOG(LogSimpleQuestCompiler, Verbose, TEXT("SourceHash OPEN '%s': stored 0x%08X, live 0x%08X — %s"),
             *QuestlineGraph->GetName(), Stored, Live, (Stored == Live) ? TEXT("MATCH") : TEXT("MISMATCH"));
 
-        CompileStatus = (Stored != 0 && Stored == Live) ? EQuestlineCompileStatus::UpToDate
-                                                        : EQuestlineCompileStatus::Unknown;
+        if (!QuestlineGraph->LastCompileErrors.IsEmpty())
+        {
+            CompileStatus = EQuestlineCompileStatus::Error;
+        }
+        else
+        {
+            CompileStatus = (Stored != 0 && Stored == Live) ? EQuestlineCompileStatus::UpToDate
+                                                            : EQuestlineCompileStatus::Unknown;
+        }
     }
 }
 
@@ -395,10 +401,19 @@ TSharedRef<SDockTab> FQuestlineGraphEditor::SpawnGraphViewportTab(const FSpawnTa
         .OnCrumbClicked(FOnQuestlineCrumbClicked::CreateSP(this, &FQuestlineGraphEditor::NavigateTo))
         .OnDelimiterClicked(FOnQuestlineDelimiterClicked::CreateSP(this, &FQuestlineGraphEditor::NavigateToLocation));
 
-    NavigateTo(QuestlineGraph->QuestlineEdGraph);
+    UEdGraph* Current = GraphBackwardStack.IsEmpty() ? nullptr : GraphBackwardStack.Last().Get();
+    if (IsOwnedGraph(Current))
+    {
+        ShowGraph(Current);
+    }
+    else
+    {
+        NavigateTo(QuestlineGraph->QuestlineEdGraph);
+    }
 
     return SNew(SDockTab)
         .Label(NSLOCTEXT("SimpleQuestEditor", "GraphViewportTabLabel", "Questline Graph"))
+        .OnTabClosed(SDockTab::FOnTabClosedCallback::CreateSP(this, &FQuestlineGraphEditor::OnGraphViewportClosed))
         [
             SNew(SOverlay)
 
@@ -469,6 +484,14 @@ TSharedRef<SDockTab> FQuestlineGraphEditor::SpawnGraphViewportTab(const FSpawnTa
         ];
 }
 
+void FQuestlineGraphEditor::OnGraphViewportClosed(TSharedRef<SDockTab>)
+{
+    if (GraphPanelContainer) GraphPanelContainer->SetContent(SNullWidget::NullWidget);
+    GraphEditorWidget.Reset();
+    GraphPanelContainer.Reset();
+    BreadcrumbBar.Reset();
+}
+
 SGraphEditor::FGraphEditorEvents FQuestlineGraphEditor::MakeGraphEvents()
 {
     SGraphEditor::FGraphEditorEvents GraphEvents;
@@ -484,6 +507,9 @@ TSharedRef<SQuestlineGraphPanel> FQuestlineGraphEditor::CreateGraphEditorWidget(
     check(QuestlineGraph->QuestlineEdGraph);
 
     return SNew(SQuestlineGraphPanel, QuestlineGraph->QuestlineEdGraph, GraphEditorCommands)
+        .AssetEditorToolkit(SharedThis(this))
+        .OnNavigateHistoryBack(FSimpleDelegate::CreateSP(this, &FQuestlineGraphEditor::NavigateBack))
+        .OnNavigateHistoryForward(FSimpleDelegate::CreateSP(this, &FQuestlineGraphEditor::NavigateForward))
         .GraphEvents(MakeGraphEvents());
 }
 
@@ -493,35 +519,6 @@ void FQuestlineGraphEditor::BindGraphCommands()
 
     GraphEditorCommands = MakeShared<FUICommandList>();
     
-    GraphEditorCommands->MapAction(
-        FGenericCommands::Get().Delete,
-        FExecuteAction::CreateSP(this, &FQuestlineGraphEditor::DeleteSelectedNodes),
-        FCanExecuteAction::CreateSP(this, &FQuestlineGraphEditor::CanDeleteNodes));
-
-    GraphEditorCommands->MapAction(
-        FGenericCommands::Get().Copy,
-        FExecuteAction::CreateSP(this, &FQuestlineGraphEditor::CopySelectedNodes),
-        FCanExecuteAction::CreateSP(this, &FQuestlineGraphEditor::CanCopyNodes));
-
-    GraphEditorCommands->MapAction(
-        FGenericCommands::Get().Cut,
-        FExecuteAction::CreateSP(this, &FQuestlineGraphEditor::CutSelectedNodes),
-        FCanExecuteAction::CreateSP(this, &FQuestlineGraphEditor::CanCutNodes));
-
-    GraphEditorCommands->MapAction(
-        FGenericCommands::Get().Paste,
-        FExecuteAction::CreateSP(this, &FQuestlineGraphEditor::PasteNodes),
-        FCanExecuteAction::CreateSP(this, &FQuestlineGraphEditor::CanPasteNodes));
-
-    GraphEditorCommands->MapAction(
-        FGenericCommands::Get().Duplicate,
-        FExecuteAction::CreateSP(this, &FQuestlineGraphEditor::DuplicateNodes),
-        FCanExecuteAction::CreateSP(this, &FQuestlineGraphEditor::CanDuplicateNodes));
-
-    GraphEditorCommands->MapAction(
-        FGraphEditorCommands::Get().CreateComment,
-        FExecuteAction::CreateSP(this, &FQuestlineGraphEditor::OnCreateComment));
-
     GraphEditorCommands->MapAction(
        FQuestlineGraphEditorCommands::Get().CompileQuestlineGraph,
        FExecuteAction::CreateSP(this, &FQuestlineGraphEditor::CompileQuestlineGraph));
@@ -561,193 +558,6 @@ void FQuestlineGraphEditor::BindGraphCommands()
         FQuestlineGraphEditorCommands::Get().NavigateForward,
         FExecuteAction::CreateSP(this, &FQuestlineGraphEditor::NavigateForward),
         FCanExecuteAction::CreateSP(this, &FQuestlineGraphEditor::CanNavigateForward));
-}
-
-void FQuestlineGraphEditor::DeleteSelectedNodes()
-{
-    if (!GraphEditorWidget.IsValid()) return;
-
-    UEdGraph* CurrentGraph = GraphBackwardStack.IsEmpty() ? nullptr : GraphBackwardStack.Last();
-    if (!CurrentGraph) return;
-
-    const FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestEditor", "DeleteSelectedNodes", "Delete Selected Nodes"));
-
-    CurrentGraph->Modify();
-
-    for (UObject* Obj : GraphEditorWidget->GetGraphEditor()->GetSelectedNodes())
-    {
-        UEdGraphNode* Node = Cast<UEdGraphNode>(Obj);
-        if (Node && Node->CanUserDeleteNode())
-        {
-            CurrentGraph->RemoveNode(Node);
-        }
-    }
-}
-
-bool FQuestlineGraphEditor::CanDeleteNodes() const
-{
-    if (!GraphEditorWidget.IsValid()) return false;
-    for (UObject* Obj : GraphEditorWidget->GetGraphEditor()->GetSelectedNodes())
-    {
-        if (const UEdGraphNode* Node = Cast<UEdGraphNode>(Obj))
-        {
-            if (Node->CanUserDeleteNode()) return true;
-        }
-    }
-    return false;
-}
-
-void FQuestlineGraphEditor::CopySelectedNodes()
-{
-    if (!GraphEditorWidget.IsValid()) return;
-    const FGraphPanelSelectionSet SelectedNodes = GraphEditorWidget->GetGraphEditor()->GetSelectedNodes();
-
-    for (UObject* Obj : SelectedNodes)
-    {
-        if (UEdGraphNode* Node = Cast<UEdGraphNode>(Obj))
-        {
-            Node->PrepareForCopying();
-        }
-    }
-
-    FString ExportedText;
-    FEdGraphUtilities::ExportNodesToText(SelectedNodes, ExportedText);
-    FPlatformApplicationMisc::ClipboardCopy(*ExportedText);
-}
-
-bool FQuestlineGraphEditor::CanCopyNodes() const
-{
-    if (!GraphEditorWidget.IsValid()) return false;
-    for (UObject* Obj : GraphEditorWidget->GetGraphEditor()->GetSelectedNodes())
-    {
-        if (const UEdGraphNode* Node = Cast<UEdGraphNode>(Obj))
-        {
-            if (Node->CanDuplicateNode()) return true;
-        }
-    }
-    return false;
-}
-
-void FQuestlineGraphEditor::CutSelectedNodes()
-{
-    CopySelectedNodes();
-    // Existing DeleteSelectedNodes already gates per-node on CanUserDeleteNode, so nothing uncuttable gets removed.
-    DeleteSelectedNodes();
-}
-
-bool FQuestlineGraphEditor::CanCutNodes() const
-{
-    return CanCopyNodes() && CanDeleteNodes();
-}
-
-void FQuestlineGraphEditor::PasteNodes()
-{
-    if (!GraphEditorWidget.IsValid()) return;
-    const TSharedPtr<SGraphEditor> GraphEd = GraphEditorWidget->GetGraphEditor();
-    if (!GraphEd.IsValid()) return;
-    PasteNodesHere(GraphEd->GetCurrentGraph(), GraphEd->GetPasteLocation2f());
-}
-
-void FQuestlineGraphEditor::PasteNodesHere(UEdGraph* DestinationGraph, const FVector2f& GraphLocation)
-{
-    if (!DestinationGraph || !GraphEditorWidget.IsValid()) return;
-    const TSharedPtr<SGraphEditor> GraphEd = GraphEditorWidget->GetGraphEditor();
-    if (!GraphEd.IsValid()) return;
-
-    const FScopedTransaction Transaction(FGenericCommands::Get().Paste->GetDescription());
-    DestinationGraph->Modify();
-
-    // Newly-pasted nodes become the selection.
-    GraphEd->ClearSelectionSet();
-
-    FString TextToImport;
-    FPlatformApplicationMisc::ClipboardPaste(TextToImport);
-
-    TSet<UEdGraphNode*> PastedNodes;
-    FEdGraphUtilities::ImportNodesFromText(DestinationGraph, TextToImport, PastedNodes);
-    if (PastedNodes.Num() == 0) return;
-
-    // Average original position so we can recentre at GraphLocation while preserving relative offsets.
-    FVector2f AvgNodePosition(0.f, 0.f);
-    for (UEdGraphNode* Node : PastedNodes)
-    {
-        AvgNodePosition.X += Node->NodePosX;
-        AvgNodePosition.Y += Node->NodePosY;
-    }
-    const float InvNumNodes = 1.0f / PastedNodes.Num();
-    AvgNodePosition.X *= InvNumNodes;
-    AvgNodePosition.Y *= InvNumNodes;
-
-    for (UEdGraphNode* Node : PastedNodes)
-    {
-        GraphEd->SetNodeSelection(Node, true);
-
-        Node->NodePosX = static_cast<int32>((Node->NodePosX - AvgNodePosition.X) + GraphLocation.X);
-        Node->NodePosY = static_cast<int32>((Node->NodePosY - AvgNodePosition.Y) + GraphLocation.Y);
-        Node->SnapToGrid(SNodePanel::GetSnapGridSize());
-
-        // UEdGraphNode::NodeGuid is separate from our QuestGuid (handled inside PostPasteNode). Both need refresh.
-        Node->CreateNewGuid();
-    }
-
-    DestinationGraph->NotifyGraphChanged();
-}
-
-bool FQuestlineGraphEditor::CanPasteNodes() const
-{
-    if (!GraphEditorWidget.IsValid()) return false;
-    const TSharedPtr<SGraphEditor> GraphEd = GraphEditorWidget->GetGraphEditor();
-    if (!GraphEd.IsValid()) return false;
-    FString ClipboardContent;
-    FPlatformApplicationMisc::ClipboardPaste(ClipboardContent);
-    return FEdGraphUtilities::CanImportNodesFromText(GraphEd->GetCurrentGraph(), ClipboardContent);
-}
-
-void FQuestlineGraphEditor::DuplicateNodes()
-{
-    CopySelectedNodes();
-    PasteNodes();
-}
-
-bool FQuestlineGraphEditor::CanDuplicateNodes() const
-{
-    return CanCopyNodes();
-}
-
-void FQuestlineGraphEditor::OnCreateComment()
-{
-    if (!GraphEditorWidget.IsValid()) return;
-    TSharedPtr<SGraphEditor> Inner = GraphEditorWidget->GetGraphEditor();
-    if (!Inner.IsValid()) return;
-
-    UEdGraph* Graph = Inner->GetCurrentGraph();
-    if (!Graph) return;
-
-    const FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestEditor", "CreateCommentNode", "Create Comment"));
-    Graph->Modify();
-
-    // If nodes are selected, size the new comment to enclose their bounds with standard 50px padding.
-    // Otherwise, spawn a small default-sized comment at the cursor / last paste location.
-    FSlateRect SelBounds;
-    const bool bHasSelection = Inner->GetBoundsForSelectedNodes(SelBounds, 50.0f);
-
-    const FVector2f SpawnPos = bHasSelection
-        ? FVector2f(SelBounds.Left, SelBounds.Top)
-        : Inner->GetPasteLocation2f();
-
-    UEdGraphNode_Comment* Comment = NewObject<UEdGraphNode_Comment>(Graph);
-    Comment->SetFlags(RF_Transactional);
-    Graph->AddNode(Comment, true, true);
-    Comment->CreateNewGuid();
-    Comment->PostPlacedNewNode();
-    Comment->AllocateDefaultPins();
-
-    Comment->NodePosX = FMath::RoundToInt(SpawnPos.X);
-    Comment->NodePosY = FMath::RoundToInt(SpawnPos.Y);
-    Comment->NodeWidth  = bHasSelection ? FMath::RoundToInt(SelBounds.Right - SelBounds.Left) : 400;
-    Comment->NodeHeight = bHasSelection ? FMath::RoundToInt(SelBounds.Bottom - SelBounds.Top) : 100;
-
-    Graph->NotifyGraphChanged();
 }
 
 void FQuestlineGraphEditor::CompileQuestlineGraph()
@@ -904,7 +714,15 @@ void FQuestlineGraphEditor::FillToolbar(FToolBarBuilder& ToolbarBuilder)
         FQuestlineGraphEditorCommands::Get().CompileQuestlineGraph,
         NAME_None,
         TAttribute<FText>(),
-        TAttribute<FText>(),
+        TAttribute<FText>::CreateLambda([this]()
+        {
+            if (CompileStatus == EQuestlineCompileStatus::Error && QuestlineGraph && !QuestlineGraph->LastCompileErrors.IsEmpty())
+            {
+                return FText::Format(NSLOCTEXT("SimpleQuestEditor", "LastCompileErrors", "Last compile failed\n{0}"),
+                    FText::FromString(FString::Join(QuestlineGraph->LastCompileErrors, TEXT("\n"))));
+            }
+            return FQuestlineGraphEditorCommands::Get().CompileQuestlineGraph->GetDescription();
+        }),
         TAttribute<FSlateIcon>::CreateLambda([this]() -> FSlateIcon
         {
             return GetCompileStatusIcon();
@@ -1267,7 +1085,7 @@ namespace
     }
 }
 
-bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, bool bApply)
+bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, const FQuestInPlacePlan* ReviewedPlan)
 {
     if (!QuestlineGraph || !QuestlineGraph->QuestlineEdGraph) { return false; }
 
@@ -1280,7 +1098,8 @@ bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, bool bAp
     // un-runnable from this editor even when the record it came from named the table perfectly well.
     Request.Endpoint = QuestEndpointFromPlanSource(Source);
     Request.Mapping = Mapping;
-    Request.Policies = QuestImport_ResolvePolicies(Mapping, false);
+    Request.bResetAbsent = ReviewedPlan && ReviewedPlan->bResetAbsentRequested;
+    Request.bDeleteOrphans = ReviewedPlan && ReviewedPlan->bDeleteOrphansRequested;
 
     // Defaulted at the USE site as well as at init, because a format is only ever absent by accident - and the error it
     // produces names the folder, which is the one thing the user did supply.
@@ -1289,26 +1108,16 @@ bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, bool bAp
         Request.Endpoint.FormatName = TEXT("TSV");
     }
 
-    // The caller owns the transaction, so an apply driven from the toolbar is ONE undo step covering everything the
-    // plan performs - the same guarantee the console gives. Held by SCOPE, not by use: constructing it opens the
-    // transaction and this pointer's destruction closes it, which is why nothing below refers to it again. Conditional,
-    // so a read-only plan opens no transaction at all.
-    TUniquePtr<FScopedTransaction> Transaction;
-    if (bApply)
-    {
-        Transaction = MakeUnique<FScopedTransaction>(
-            NSLOCTEXT("SimpleQuestEditor", "ApplyImportPlanTransaction", "Apply Import Plan"));
-    }
-
     FQuestImportOutcome Outcome;
-    if (!QuestImport_RunInPlace(*QuestlineGraph, Request, bApply, Outcome))
+    FQuestPreparedImport Prepared;
+    if (!QuestImport_PrepareInPlace(*QuestlineGraph, Request, Prepared, Outcome))
     {
         UE_LOG(LogSimpleQuestResolver, Error, TEXT("Build Plan: %s. Nothing was modified."), *Outcome.Error);
 
         // Published as well as logged. Picking the wrong format is now one click, and a failure that only reaches the
         // log leaves the panel saying "no plan has been computed" - which reads as "try again" for the thing that just
         // failed. The notification catches the eye; the panel is where the reason stays.
-        FQuestPlanBroker::Get().PublishFailure(QuestlineGraph->GetPathName(), Outcome.Error, LastImportSource);
+        FQuestPlanBroker::Get().PublishFailure(QuestlineGraph->GetPathName(), Outcome.Error, Source);
 
         FNotificationInfo Info(FText::Format(
             NSLOCTEXT("SimpleQuestEditor", "ImportReadFailed", "Could not read the source — {0}"),
@@ -1321,16 +1130,35 @@ bool FQuestlineGraphEditor::RunImport(const FQuestPlanEndpoint& Source, bool bAp
 
     Outcome.Plan.TargetAssetPath = QuestlineGraph->GetPathName();
 
+    const bool bApply = ReviewedPlan && QuestImport_MatchesPreview(*ReviewedPlan, Outcome.Plan);
+    if (bApply)
+    {
+        const FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestEditor", "ApplyImportPlanTransaction", "Apply Import Plan"));
+        QuestImport_ApplyInPlace(*QuestlineGraph, Prepared.Bundle, Prepared.NodeRowsByKey, Outcome);
+    }
+    else if (ReviewedPlan)
+    {
+        FNotificationInfo Info(NSLOCTEXT("SimpleQuestEditor", "ImportPreviewChanged",
+            "The source or graph changed. Review the updated plan and apply it again."));
+        Info.ExpireDuration = 6.f;
+        FSlateNotificationManager::Get().AddNotification(Info);
+    }
+
     UE_LOG(LogSimpleQuestResolver, Log, TEXT("%s: %s"),
         bApply ? TEXT("Apply Plan") : TEXT("Build Plan"),
         *BuildQuestPlanSummary(Outcome.Plan, EQuestPlanSubject::Questline));
     
     FQuestPlanBroker::Get().Publish(Outcome.Plan.TargetAssetPath, Outcome.Plan, Source);
 
-    // An APPLIED plan describes the past, so it goes once it has run - keeping it leaves Apply lit over work already
-    // done. Published FIRST and cleared after, rather than skipped: an apply that REFUSES has not run, and the plan
-    // together with its refusals is precisely what should still be on screen.
-    if (bApply && !Outcome.ApplyResult.bRefused)
+    // Keep refused plans and their diagnostics visible even after a partial edit.
+    if (bApply && Outcome.ApplyResult.RefusedDuringEdit())
+    {
+        FNotificationInfo Info(QuestImportInterruptedMessage());
+        Info.ExpireDuration = 8.f;
+        Info.bUseSuccessFailIcons = true;
+        FSlateNotificationManager::Get().AddNotification(Info)->SetCompletionState(SNotificationItem::CS_Fail);
+    }
+    else if (bApply && !Outcome.ApplyResult.bRefused)
     {
         FQuestPlanBroker::Get().Clear(Outcome.Plan.TargetAssetPath);
 
@@ -1609,6 +1437,7 @@ bool FQuestlineGraphEditor::IsPlanProvenanceStale() const
 
 void FQuestlineGraphEditor::ApplyImportPlan()
 {
+    if (!CanApplyImportPlan()) return;
     if (!QuestlineGraph) { return; }
     const FQuestPlanRecord* Record = FQuestPlanBroker::Get().Find(QuestlineGraph->GetPathName());
     if (!Record || !Record->Provenance.IsValid()) { return; }
@@ -1624,7 +1453,9 @@ void FQuestlineGraphEditor::ApplyImportPlan()
         ApplyRowPlan(Record->Provenance);
         return;
     }
-    RunImport(Record->Provenance, true);
+    const FQuestPlanEndpoint Source = Record->Provenance;
+    const FQuestInPlacePlan ReviewedPlan = Record->Plan;
+    RunImport(Source, &ReviewedPlan);
 }
 
 /**
@@ -1821,7 +1652,7 @@ void FQuestlineGraphEditor::BuildImportPlan()
         LastImportSource.Table.IsValid() ? TEXT("") : *FString::Printf(TEXT(" as %s"), *LastImportSource.FormatName),
         *QuestlineGraph->GetPathName());
 
-    RunImport(LastImportSource, false);
+    RunImport(LastImportSource);
 }
 
 bool FQuestlineGraphEditor::CanBuildImportPlan() const
@@ -1841,7 +1672,10 @@ bool FQuestlineGraphEditor::CanApplyImportPlan() const
     if (!QuestlineGraph) { return false; }
     const FQuestPlanRecord* Record = FQuestPlanBroker::Get().Find(QuestlineGraph->GetPathName());
     return Record
+        && Record->Error.IsEmpty()
         && Record->Provenance.IsValid()
+        && (Record->Plan.Direction != EQuestPlanDirection::IntoGraph ||
+            (GetOpenMethod() == EAssetOpenMethod::Edit && QuestlineGraph->QuestlineEdGraph && QuestlineGraph->QuestlineEdGraph->bEditable))
         && Record->Plan.Refusals.IsEmpty()
         && Record->Plan.AmbiguousKeys.IsEmpty()
         && !Record->Plan.IsNoOp();
@@ -1939,7 +1773,8 @@ TArray<FQuestlineBreadcrumb> FQuestlineGraphEditor::BuildBreadcrumbs(UEdGraph* G
 
 FQuestlineGraphEditor::FEdNodeLocation FQuestlineGraphEditor::FindEdNodeLocation(const FGuid& ContentGuid) const
 {
-    return FindEdNodeInGraph(QuestlineGraph->QuestlineEdGraph, ContentGuid);
+    TSet<const UEdGraph*> ActiveGraphs;
+    return FindEdNodeInGraph(QuestlineGraph->QuestlineEdGraph, ContentGuid, FGuid(), ActiveGraphs);
 }
 
 void FQuestlineGraphEditor::PinPrereqExaminer(UEdGraphNode* ContextNode)
@@ -1981,15 +1816,7 @@ void FQuestlineGraphEditor::OnOutlinerItemNavigate(TSharedPtr<FQuestlineOutliner
     if (!Item->Node)
     {
         if (Item->ItemType != EOutlinerItemType::LinkedGraph || !Item->SourceGraph) return;
-        UAssetEditorSubsystem* AssetEditors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
-        if (!AssetEditors) return;
-        AssetEditors->OpenEditorForAsset(Item->SourceGraph);
-        IAssetEditorInstance* Instance = AssetEditors->FindEditorForAsset(Item->SourceGraph, false);
-        FAssetEditorToolkit* Toolkit = static_cast<FAssetEditorToolkit*>(Instance);
-        if (!Toolkit || Toolkit->GetToolkitFName() != TEXT("QuestlineGraphEditor")) return;
-        FQuestlineGraphEditor* LinkedEditor = static_cast<FQuestlineGraphEditor*>(Toolkit);
-        LinkedEditor->CrossAssetBackEditor = StaticCastSharedRef<FQuestlineGraphEditor>(AsShared());
-        LinkedEditor->NavigateToEntry();
+        NavigateToLinkedAsset(Item->SourceGraph);
         return;
     }
 
@@ -2017,25 +1844,80 @@ void FQuestlineGraphEditor::OnOutlinerItemNavigate(TSharedPtr<FQuestlineOutliner
         return;
     }
 
-    // Cross-asset: open the host asset's editor, hand off navigation to it.
-    UAssetEditorSubsystem* AssetEditors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
-    if (!AssetEditors) return;
-    AssetEditors->OpenEditorForAsset(HostAsset);
-    IAssetEditorInstance* Instance = AssetEditors->FindEditorForAsset(HostAsset, false);
-    FAssetEditorToolkit* Toolkit = static_cast<FAssetEditorToolkit*>(Instance);
-    if (!Toolkit || Toolkit->GetToolkitFName() != TEXT("QuestlineGraphEditor")) return;
-    FQuestlineGraphEditor* LinkedEditor = static_cast<FQuestlineGraphEditor*>(Toolkit);
-    LinkedEditor->CrossAssetBackEditor = StaticCastSharedRef<FQuestlineGraphEditor>(AsShared());
-    LinkedEditor->NavigateToLocation(Location.HostGraph, Location.EdNode);
+    NavigateToLinkedAsset(HostAsset, Location.EdNode);
+}
+
+void FQuestlineGraphEditor::NavigateToLinkedAsset(UQuestlineGraph* Target, UEdGraphNode* TargetNode, UEdGraphNode* CallSite)
+{
+    UAssetEditorSubsystem* Editors = GEditor ? GEditor->GetEditorSubsystem<UAssetEditorSubsystem>() : nullptr;
+    if (!Editors || !Target || Target == QuestlineGraph || !Editors->OpenEditorForAsset(Target)) return;
+    IAssetEditorInstance* Instance = Editors->FindEditorForAsset(Target, false);
+    if (!Instance || Instance->GetEditorName() != TEXT("QuestlineGraphEditor")) return;
+    auto* Linked = static_cast<FQuestlineGraphEditor*>(Instance);
+    if (TargetNode) Linked->NavigateToLocation(TargetNode->GetGraph(), TargetNode);
+    else Linked->NavigateToEntry();
+
+    Linked->CrossAssetBackEditor = StaticCastSharedRef<FQuestlineGraphEditor>(AsShared());
+    Linked->CrossAssetBackNode = CallSite;
+    Linked->CrossAssetArrivalDepth = Linked->GraphBackwardStack.Num();
+}
+
+bool FQuestlineGraphEditor::IsOwnedGraph(const UEdGraph* Graph) const
+{
+    if (!QuestlineGraph || !IsValid(Graph)) return false;
+    const UEdGraph* Root = QuestlineGraph->QuestlineEdGraph;
+    while (Graph != Root)
+    {
+        const auto* Container = Cast<UQuestlineNode_Quest>(Graph->GetOuter());
+        if (!Container || Container->GetInnerGraph() != Graph) return false;
+        Graph = Container->GetGraph();
+        if (!Graph || !Graph->Nodes.Contains(Container)) return false;
+    }
+    return true;
+}
+
+bool FQuestlineGraphEditor::CanEditActiveGraph() const
+{
+    const UEdGraph* Graph = GraphBackwardStack.IsEmpty() ? nullptr : GraphBackwardStack.Last().Get();
+    return Graph ? Graph->bEditable && IsOwnedGraph(Graph) : GraphBackwardStack.IsEmpty();
+}
+
+void FQuestlineGraphEditor::AddGraphEditorPinActionsToContextMenu(FToolMenuSection& Section) const
+{
+    if (!CanEditActiveGraph())
+    {
+        Section.Blocks.RemoveAll([](const FToolMenuEntry& Entry) { return Entry.Name == TEXT("StraightenPinConnection"); });
+    }
 }
 
 void FQuestlineGraphEditor::NavigateTo(UEdGraph* Graph)
 {
-    if (!bIsNavigatingHistory) GraphForwardStack.Empty();
-    GraphBackwardStack.Add(Graph);
-    GraphChangedHandles.Add(Graph->AddOnGraphChangedHandler(FOnGraphChanged::FDelegate::CreateSP(this, &FQuestlineGraphEditor::OnGraphChanged)));
+    if (!IsOwnedGraph(Graph)) return;
+    const bool bAlreadyCurrent = !GraphBackwardStack.IsEmpty() && GraphBackwardStack.Last().Get() == Graph;
+    if (!bAlreadyCurrent)
+    {
+        if (!bIsNavigatingHistory) GraphForwardStack.Empty();
+        GraphBackwardStack.Add(Graph);
+    }
+    if (GraphPanelContainer.IsValid())
+    {
+        if (!bAlreadyCurrent) ShowGraph(Graph);
+    }
+    else if (auto Tabs = GetAssociatedTabManager())
+    {
+        Tabs->TryInvokeTab(GraphViewportTabId);
+    }
+}
 
-    TSharedRef<SQuestlineGraphPanel> Panel = SNew(SQuestlineGraphPanel, Graph, GraphEditorCommands).GraphEvents(MakeGraphEvents());
+void FQuestlineGraphEditor::ShowGraph(UEdGraph* Graph)
+{
+    if (!GraphChangedHandles.Contains(Graph))
+        GraphChangedHandles.Add(Graph, Graph->AddOnGraphChangedHandler(FOnGraphChanged::FDelegate::CreateSP(this, &FQuestlineGraphEditor::OnGraphChanged)));
+
+    TSharedRef<SQuestlineGraphPanel> Panel = SNew(SQuestlineGraphPanel, Graph, GraphEditorCommands).AssetEditorToolkit(SharedThis(this))
+        .OnNavigateHistoryBack(FSimpleDelegate::CreateSP(this, &FQuestlineGraphEditor::NavigateBack))
+        .OnNavigateHistoryForward(FSimpleDelegate::CreateSP(this, &FQuestlineGraphEditor::NavigateForward))
+        .GraphEvents(MakeGraphEvents());
     GraphEditorWidget = Panel;
     GraphPanelContainer->SetContent(Panel);
 
@@ -2052,9 +1934,7 @@ void FQuestlineGraphEditor::NavigateToContentNode(const FGuid& ContentGuid)
 
 void FQuestlineGraphEditor::NavigateToEntry()
 {
-    UEdGraph* CurrentGraph = GraphBackwardStack.IsEmpty() ? nullptr : GraphBackwardStack.Last();
-    if (CurrentGraph != QuestlineGraph->QuestlineEdGraph)
-        NavigateTo(QuestlineGraph->QuestlineEdGraph);
+    NavigateTo(QuestlineGraph->QuestlineEdGraph);
 
     if (!GraphEditorWidget.IsValid()) return;
 
@@ -2070,16 +1950,15 @@ void FQuestlineGraphEditor::NavigateToEntry()
 
 void FQuestlineGraphEditor::NavigateToLocation(UEdGraph* HostGraph, UEdGraphNode* EdNode)
 {
-    if (!HostGraph || !EdNode) return;
+    if (!IsOwnedGraph(HostGraph) || !EdNode || !HostGraph->Nodes.Contains(EdNode)) return;
 
-    UEdGraph* CurrentGraph = GraphBackwardStack.IsEmpty() ? nullptr : GraphBackwardStack.Last();
+    UEdGraph* CurrentGraph = GraphBackwardStack.IsEmpty() ? nullptr : GraphBackwardStack.Last().Get();
 
-    if (HostGraph != CurrentGraph)
+    if (HostGraph != CurrentGraph && HostGraph != QuestlineGraph->QuestlineEdGraph && CurrentGraph != QuestlineGraph->QuestlineEdGraph)
     {
-        if (HostGraph != QuestlineGraph->QuestlineEdGraph && CurrentGraph != QuestlineGraph->QuestlineEdGraph)
-            NavigateTo(QuestlineGraph->QuestlineEdGraph);
-        NavigateTo(HostGraph);
+        NavigateTo(QuestlineGraph->QuestlineEdGraph);
     }
+    NavigateTo(HostGraph);
 
     if (GraphEditorWidget.IsValid())
         GraphEditorWidget->JumpToNodeWhenReady(EdNode);
@@ -2087,36 +1966,44 @@ void FQuestlineGraphEditor::NavigateToLocation(UEdGraph* HostGraph, UEdGraphNode
 
 void FQuestlineGraphEditor::NavigateBack()
 {
-    if (GraphBackwardStack.Num() > 1)
+    if (TSharedPtr<FQuestlineGraphEditor> Parent = CrossAssetBackEditor.Pin();
+        Parent && GraphBackwardStack.Num() <= CrossAssetArrivalDepth)
     {
-        UEdGraph* Leaving = GraphBackwardStack.Pop();
-        Leaving->RemoveOnGraphChangedHandler(GraphChangedHandles.Pop());
-        GraphForwardStack.Add(Leaving);                                                     // Save for forward navigation
-        TGuardValue<bool> Guard(bIsNavigatingHistory, true);
-        NavigateTo(GraphBackwardStack.Pop());                                         // re-navigate to previous (re-adds it)
-    }
-    else if (TSharedPtr<FQuestlineGraphEditor> Parent = CrossAssetBackEditor.Pin())
-    {
+        UEdGraphNode* CallSite = CrossAssetBackNode.Get();
         CrossAssetBackEditor.Reset();
-        if (Parent.IsValid()) Parent->FocusWindow();
+        CrossAssetBackNode.Reset();
+        Parent->FocusWindow();
+        if (CallSite) Parent->NavigateToLocation(CallSite->GetGraph(), CallSite);
+        return;
     }
+    if (GraphBackwardStack.Num() <= 1) return;
+    const auto Leaving = GraphBackwardStack.Pop();
+    if (IsOwnedGraph(Leaving.Get())) GraphForwardStack.Add(Leaving);
+    while (!GraphBackwardStack.IsEmpty() && !IsOwnedGraph(GraphBackwardStack.Last().Get())) GraphBackwardStack.Pop();
+    UEdGraph* Destination = GraphBackwardStack.IsEmpty() ? QuestlineGraph->QuestlineEdGraph.Get() : GraphBackwardStack.Pop().Get();
+    TGuardValue<bool> Guard(bIsNavigatingHistory, true);
+    NavigateTo(Destination);
+}
+
+bool FQuestlineGraphEditor::CanNavigateForward() const
+{
+    return GraphForwardStack.ContainsByPredicate([this](const auto& Graph) { return IsOwnedGraph(Graph.Get()); });
 }
 
 void FQuestlineGraphEditor::NavigateForward()
 {
-    if (GraphForwardStack.Num() == 0) return;
-    UEdGraph* Next = GraphForwardStack.Pop();
-    TGuardValue Guard(bIsNavigatingHistory, true);
+    while (!GraphForwardStack.IsEmpty() && !IsOwnedGraph(GraphForwardStack.Last().Get())) GraphForwardStack.Pop();
+    if (GraphForwardStack.IsEmpty()) return;
+    UEdGraph* Next = GraphForwardStack.Pop().Get();
+    TGuardValue<bool> Guard(bIsNavigatingHistory, true);
     NavigateTo(Next);
 }
 
 void FQuestlineGraphEditor::OnNodeDoubleClicked(UEdGraphNode* Node)
 {
-    if (UQuestlineNode_Quest* QuestNode = Cast<UQuestlineNode_Quest>(Node))
-    {
-        if (QuestNode->GetInnerGraph())
-        {
-            NavigateTo(QuestNode->GetInnerGraph());
-        }
-    }
+    if (!Node || !Node->CanJumpToDefinition()) return;
+    UObject* Target = Node->GetJumpTargetForDoubleClick();
+    if (auto* Graph = Cast<UEdGraph>(Target)) NavigateTo(Graph);
+    else if (auto* Asset = Cast<UQuestlineGraph>(Target)) NavigateToLinkedAsset(Asset, nullptr, Node);
+    else Node->JumpToDefinition();
 }
