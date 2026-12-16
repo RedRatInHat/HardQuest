@@ -86,6 +86,7 @@ public:
 	FSimpleMulticastDelegate& OnCompiledTagsRegistered() { return CompiledTagsRegisteredDelegate; }
 
 private:
+	FDelegateHandle AssetDuplicateHandle;
 	TSharedPtr<FQuestlineGraphAssetTypeActions> QuestlineGraphAssetTypeActions;
 
 	/**

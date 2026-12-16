@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "SimpleQuestEditor.h"
+#include "Toolkit/QuestGraphEditing.h"
 #include "AssetTypes/QuestlineGraphAssetTypeActions.h"
 #include "AssetToolsModule.h"
 #include "Modules/ModuleManager.h"
@@ -306,6 +307,7 @@ void FSimpleQuestEditor::StartupModule()
 	// when we subscribe, the delegate will not fire, so we also call immediately as a fallback for that case.
 	AR.OnFilesLoaded().AddRaw(this, &FSimpleQuestEditor::RegisterTagsFromAssetRegistry);
 	AR.OnAssetRemoved().AddRaw(this, &FSimpleQuestEditor::OnAssetRemoved);
+	AssetDuplicateHandle = UQuestlineGraph::OnAuthoredGraphDuplicated.AddStatic(&FQuestGraphEditing::RemapDuplicatedAsset);
 	if (!AR.IsLoadingAssets())
 	{
 		RegisterTagsFromAssetRegistry();
@@ -679,6 +681,7 @@ void FSimpleQuestEditor::OnAssetRemoved(const FAssetData& AssetData)
 
 void FSimpleQuestEditor::ShutdownModule()
 {
+	UQuestlineGraph::OnAuthoredGraphDuplicated.Remove(AssetDuplicateHandle);
 	FEditorDelegates::MapChange.RemoveAll(this);
 
 	FQuestDataFormatRegistry::Get().Reset();

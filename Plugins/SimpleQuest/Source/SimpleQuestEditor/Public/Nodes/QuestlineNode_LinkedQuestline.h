@@ -32,7 +32,15 @@ public:
 	/** The external questline graph asset this node references. */
 	UPROPERTY(EditAnywhere, Category = "Quest")
 	TSoftObjectPtr<UQuestlineGraph> LinkedGraph;
+	virtual bool CanJumpToDefinition() const override { return !LinkedGraph.IsNull(); }
+	virtual UObject* GetJumpTargetForDoubleClick() const override;
 
 	/** Scans the linked graph's Exit nodes and syncs QuestOutcome output pins to match. */
 	void RebuildOutcomePinsFromLinkedGraph();
+
+protected:
+	virtual void AllocateOutcomePins() override;
+
+private:
+	TArray<FName> CollectLinkedOutcomes() const;
 };
