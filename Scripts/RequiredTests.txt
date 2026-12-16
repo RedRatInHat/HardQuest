@@ -368,6 +368,7 @@ SimpleQuest.Reward.NestedSetsFlattenDepthFirst
 SimpleQuest.Reward.ScaleAmountModifier
 SimpleQuest.Reward.SelfIncludingSetIsRefused
 SimpleQuest.Reward.SetFlattensAheadOfInline
+SimpleQuest.Reward.SetsOnlyEntryOnStaleOutcomeFails
 SimpleQuest.RunTeardown.DropsHoldsOnTheRunsTags
 SimpleQuest.RunTeardown.DropsOnlyTheRunsParkedActivations
 SimpleQuest.RunTeardown.RunEndedFiresNoDeactivatedRoutes
