@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: MIT
 
 #include "Toolkit/QuestlineGraphEditor.h"
+#include "Utilities/QuestCompilation.h"
+#include "EdGraphUtilities.h"
+#include "SNodePanel.h"
+#include "Misc/ScopeExit.h"
 
 #include "DesktopPlatformModule.h"
-#include "EdGraphUtilities.h"
 #include "Toolkit/QuestlineGraphPanel.h"
 #include "Quests/QuestlineGraph.h"
 #include "GraphEditor.h"
+#include "ToolMenuSection.h"
 #include "GraphEditorActions.h"
 #include "ISimpleQuestEditorModule.h"
 #include "Utilities/QuestlineGraphCompiler.h"
@@ -19,7 +23,6 @@
 #include "Widgets/Notifications/SNotificationList.h"
 #include "PropertyEditorModule.h"
 #include "SimpleQuestLog.h"
-#include "SNodePanel.h"
 #include "Modules/ModuleManager.h"
 #include "Nodes/QuestlineNode_Entry.h"
 #include "Nodes/QuestlineNode_LinkedQuestline.h"
@@ -749,13 +752,15 @@ void FQuestlineGraphEditor::OnCreateComment()
 
 void FQuestlineGraphEditor::CompileQuestlineGraph()
 {
+    CompileQuestlineGraphForEdit(false);
+}
+
+void FQuestlineGraphEditor::CompileQuestlineGraphForEdit(bool bDeferTagRenamesUntilSave)
+{
     // Aggregate state across primary + linked neighborhood.
     int32 TotalErrors = 0;
     int32 TotalWarnings = 0;
-    int32 TotalRenamedActors = 0;
     int32 NeighborSuccessCount = 0;
-    int32 NeighborFailCount = 0;
-    TMap<FName, FName> AllRenames;
 
     FMessageLog CompilerLog("QuestCompiler");
     bool bLogPageOpen = false;
@@ -767,33 +772,15 @@ void FQuestlineGraphEditor::CompileQuestlineGraph()
         bLogPageOpen = true;
     };
 
-    // Per-asset compile body — runs for primary and each neighbor. Broadcasts OnQuestlineCompiled per asset so every open
-    // editor (this one + any others) refreshes via the existing OnExternalCompile path. Renames accumulate into AllRenames
-    // for a single coalesced redirect write at end-of-batch.
+    // Report each result to its open editor. The batch owns publication and redirect writes.
     auto CompileAsset = [&](UQuestlineGraph* Graph, bool bIsPrimary)
     {
         if (!Graph) return;
 
-        TUniquePtr<FQuestlineGraphCompiler> Compiler = ISimpleQuestEditorModule::Get().CreateCompiler();
-        const bool bSuccess = Compiler->Compile(Graph);
-
-        // Capture rename intent regardless of compile success. Renames are detected via the GUID bridge — a
-        // structural property of the graph that's valid whether or not unrelated nodes failed validation in
-        // the same compile. Gating behind bSuccess silently drops the rename when ANY error fires elsewhere
-        // in the graph: RegisterCompiledTags still registers the new tag (so the picker updates), but the
-        // OldName → NewName redirect never lands, and loaded actor instances keep their stale tags with
-        // nothing in the redirect map to heal them.
-        AllRenames.Append(Compiler->GetDetectedRenames());
-
-        if (bSuccess)
-        {
-            ISimpleQuestEditorModule::Get().AccumulateCompiledDisplay(Graph);
-            if (!bIsPrimary) ++NeighborSuccessCount;
-        }
-        else if (!bIsPrimary)
-        {
-            ++NeighborFailCount;
-        }
+        FQuestCompilation Compilation(*Graph, bDeferTagRenamesUntilSave ? EQuestCompilationMode::Save : EQuestCompilationMode::Edit);
+        const auto& Compiler = Compilation.Compiler;
+        const bool bSuccess = Compilation.bPublished;
+        if (bSuccess && !bIsPrimary) ++NeighborSuccessCount;
         TotalErrors += Compiler->GetNumErrors();
         TotalWarnings += Compiler->GetNumWarnings();
 
@@ -803,14 +790,13 @@ void FQuestlineGraphEditor::CompileQuestlineGraph()
             CompilerLog.AddMessages(Compiler->GetMessages());
         }
 
-        ISimpleQuestEditorModule::Get().OnQuestlineCompiled().Broadcast(Graph->GetOutermost()->GetName(), bSuccess);
+        Compilation.Finish();
     };
 
-    // Single batch covers primary + every linked neighbor + the coalesced WriteGameplayTagRedirects call. RegisterCompiledTags
-    // inside Compile() takes the batched path (no per-graph WriteCompiledTagsIni / RebuildNativeTags), so the final rebuild fires
-    // ONCE in EndCompileBatch — under the new redirect map written below — and registers each new canonical name as itself.
+    // Compile linked graphs in the same batch. A Save publishes only the packages Unreal writes successfully.
     {
-        ISimpleQuestEditorModule::Get().BeginCompileBatch();
+        if (bDeferTagRenamesUntilSave) ISimpleQuestEditorModule::Get().BeginSaveCompileBatch();
+        else ISimpleQuestEditorModule::Get().BeginCompileBatch();
         ON_SCOPE_EXIT { ISimpleQuestEditorModule::Get().EndCompileBatch(); };
 
         // Primary first so its status/outliner update (via OnExternalCompile's bIsOwnAsset branch) reflects its own result.
@@ -830,22 +816,6 @@ void FQuestlineGraphEditor::CompileQuestlineGraph()
             CompileAsset(Neighbor, false);
         }
 
-        // Coalesced redirect write inside the batch scope so EndCompileBatch's RebuildNativeTags fires AFTER the CDO + manager
-        // redirect-map are current.
-        if (AllRenames.Num() > 0)
-        {
-            FSimpleQuestEditorUtilities::WriteGameplayTagRedirects(AllRenames);
-        }
-    }
-
-    // Swap helpers run AFTER the batch closes — the tag tree reflects the new redirects and the new canonical names are
-    // registered as themselves, so RequestGameplayTag inside the helpers returns valid tags rather than silently clearing
-    // adopter data on cycle-closing renames.
-    if (AllRenames.Num() > 0)
-    {
-        TotalRenamedActors = FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedWorlds(AllRenames);
-        FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedBlueprintCDOs(AllRenames);
-        FSimpleQuestEditorUtilities::ApplyTagRenamesToLoadedAssets(AllRenames);
     }
 
     // Notifications — MessageLog already shows pages if anything wrote to them. Emit a notify summary for
@@ -875,16 +845,6 @@ void FQuestlineGraphEditor::CompileQuestlineGraph()
         FSlateNotificationManager::Get().AddNotification(Info)->SetCompletionState(SNotificationItem::CS_Success);
     }
 
-    if (AllRenames.Num() > 0)
-    {
-        FNotificationInfo RenameInfo(FText::Format(
-            NSLOCTEXT("SimpleQuestEditor", "TagRenames",
-                "{0} tag(s) renamed. {1} actor(s) updated in loaded levels."),
-            AllRenames.Num(), TotalRenamedActors));
-        RenameInfo.ExpireDuration = 5.f;
-        RenameInfo.bUseSuccessFailIcons = true;
-        FSlateNotificationManager::Get().AddNotification(RenameInfo)->SetCompletionState(SNotificationItem::CS_Success);
-    }
 }
 
 void FQuestlineGraphEditor::ValidatePrereqTags()
@@ -920,7 +880,7 @@ void FQuestlineGraphEditor::ValidatePrereqTags()
 
 void FQuestlineGraphEditor::SaveAsset_Execute()
 {
-    CompileQuestlineGraph();
+    CompileQuestlineGraphForEdit(true);
     FAssetEditorToolkit::SaveAsset_Execute();
 }
 
