@@ -5,6 +5,7 @@
 #include "CoreGlobals.h"
 #include "Quests/QuestlineGraph.h"
 #include "UObject/Package.h"
+#include "UObject/StrongObjectPtr.h"
 #include "UObject/UObjectGlobals.h"
 
 namespace QuestGraphStaging
@@ -20,7 +21,7 @@ namespace QuestGraphStaging
 
     /** A simulation needs the author's root, owned subobjects and stable identities.
      * External linked assets remain references and are read-only during verification. */
-    inline UQuestlineGraph* Copy(UQuestlineGraph& Author)
+    inline TStrongObjectPtr<UQuestlineGraph> Copy(UQuestlineGraph& Author)
     {
         TGuardValue<ITransaction*> SuppressTransactions(GUndo, nullptr);
         UPackage* Stage = CreatePackage(*(TEXT("/Temp/QuestSource_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
@@ -31,6 +32,6 @@ namespace QuestGraphStaging
         Params.DestName = Author.GetFName();
         Params.DuplicateMode = EDuplicateMode::PIE;
         Params.FlagMask &= ~(RF_Public | RF_Standalone | RF_Transactional | RF_WasLoaded);
-        return Cast<UQuestlineGraph>(StaticDuplicateObjectEx(Params));
+        return TStrongObjectPtr<UQuestlineGraph>(Cast<UQuestlineGraph>(StaticDuplicateObjectEx(Params)));
     }
 }

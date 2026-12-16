@@ -776,7 +776,7 @@ void ApplyQuestPlan(UQuestlineGraph& Target, const FQuestInPlacePlan& Plan, cons
 
 	if (CanStageStructure(Target, Bundle))
 	{
-		const TStrongObjectPtr<UQuestlineGraph> Preview(QuestGraphStaging::Copy(Target));
+		const auto Preview = QuestGraphStaging::Copy(Target);
 		if (!Preview.IsValid() || !Preview->QuestlineEdGraph)
 		{
 			OutResult.bRefused = true;

@@ -182,6 +182,8 @@ SimpleQuest.Ownership.OfferAdmission
 SimpleQuest.Ownership.OperationLifetime.Composite
 SimpleQuest.Ownership.OperationLifetime.QuickStart
 SimpleQuest.Ownership.OperationLifetime.Registration
+SimpleQuest.Ownership.OperationLifetime.Reset
+SimpleQuest.Ownership.OperationLifetime.RoundTrip
 SimpleQuest.Ownership.ReplyLifetime
 SimpleQuest.Ownership.ReplyTrace
 SimpleQuest.Ownership.RequiredProgress

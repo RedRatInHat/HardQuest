@@ -239,6 +239,7 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	TArray<FString>& OutWarnings,
 	FString& OutError, const UQuestlineGraph* VerificationAuthor)
 {
+	Out = {};
 	const bool bVerifyOnly = VerificationAuthor != nullptr;
 	const FQuestDataTable* SelfTable = Bundle.TablesByType.Find(TEXT("questline_graph"));
 	if (!SelfTable || SelfTable->Rows.Num() == 0)
@@ -294,7 +295,8 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	Staging->SetFlags(RF_Transient);
 	UQuestlineGraphFactory* Factory = NewObject<UQuestlineGraphFactory>();
 	UObject* Created = Factory->FactoryCreateNew(UQuestlineGraph::StaticClass(), Staging, FName(*AssetName), RF_Transactional, nullptr, GWarn);
-	UQuestlineGraph* Graph = Cast<UQuestlineGraph>(Created);
+	TStrongObjectPtr<UQuestlineGraph> Staged(Cast<UQuestlineGraph>(Created));
+	auto* Graph = Staged.Get();
 	if (!Graph || !Graph->QuestlineEdGraph)
 	{
 		OutError = FString::Printf(TEXT("asset creation failed at '%s/%s'. Nothing was created."), *DestPackagePath, *AssetName);
@@ -355,7 +357,7 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 	ON_SCOPE_EXIT { if (!bVerifyOnly) EditorModule.EndCompileBatch(); };
 	if (VerificationAuthor)
 	{
-		Out.Graph = Graph;
+		Out.Adopt(MoveTemp(Staged));
 		const auto Compiler = EditorModule.CreateCompiler();
 		Out.bCompiled = Compiler->CompileForVerification(*Graph, *VerificationAuthor);
 		Out.bVerifiedByNameOnly = Compiler->VerifiedByNameOnly();
@@ -387,7 +389,7 @@ bool QuestImport_CreateFromBundle(const FQuestDataBundle& Bundle,
 		OutWarnings.Add(FString::Printf(TEXT("'%s' was created and saved, but its compile FAILED."), *AssetName));
 	}
 
-	Out.Graph = Graph;
+	Out.Adopt(MoveTemp(Staged));
 	Out.AssetName = AssetName;
 	Out.AssetPath = Package->GetName();
 	Out.NodeCount = NodeByKey.Num();

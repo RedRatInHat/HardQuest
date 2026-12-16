@@ -8,6 +8,7 @@
 // and the caller decides how to say them, which is what lets a panel show what a log used to be the only witness to.
 
 #include "CoreMinimal.h"
+#include "UObject/StrongObjectPtr.h"
 #include "QuestMappingSource.h"
 #include "Resolver/QuestImportMapping.h"
 #include "Resolver/QuestInPlacePlan.h"
@@ -112,12 +113,22 @@ bool QuestImport_ValidateBundle(const UQuestImportMapping* Mapping,
  */
 struct FQuestCreateOutcome
 {
+	// Preserve the borrowed result for callers. Verification never publishes an
+	// asset, so the outcome itself owns the graph through the caller's last read.
+	void Adopt(TStrongObjectPtr<UQuestlineGraph>&& Result)
+	{
+		Owner = MoveTemp(Result);
+		Graph = Owner.Get();
+	}
 	UQuestlineGraph* Graph = nullptr;
 	FString AssetName;
 	FString AssetPath;
 	int32 NodeCount = 0;
 	bool bCompiled = false;
 	bool bVerifiedByNameOnly = false;
+
+private:
+	TStrongObjectPtr<UQuestlineGraph> Owner;
 };
 
 /**

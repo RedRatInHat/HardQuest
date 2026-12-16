@@ -1627,10 +1627,11 @@ void UQuestManagerSubsystem::ResetQuestState()
     // A deliberate New Game keeps the current environment's passive listeners. Loading a
     // slot instead acquires listeners from that slot's graph roots and reachable groups.
     if (QuestStateSubsystem->bCapturingSnapshot || QuestStateSubsystem->bApplyingSnapshot) return;
-    // Custom graph nodes may also own passive roles. Recreate the definitions, never the old instances.
-    RestartListeners = RegisteredDefinitions.Array();
-    ON_SCOPE_EXIT { RestartListeners.Reset(); };
-    if (!QuestStateSubsystem->ReplaceRegistry(FSimpleQuestSaveSnapshot(), UQuestStateSubsystem::EFactScope::Quests)) return;
+    {
+        // Only this replacement owns the reset batch. A stash hook below may load another slot.
+        const TGuardValue<decltype(RestartListeners)> Batch(RestartListeners, RegisteredDefinitions.Array());
+        if (!QuestStateSubsystem->ReplaceRegistry(FSimpleQuestSaveSnapshot(), UQuestStateSubsystem::EFactScope::Quests)) return;
+    }
 
     // And nothing is left staged to restore over it on the next level load.
     RejectedSnapshot.Reset();
@@ -1745,9 +1746,10 @@ void UQuestManagerSubsystem::FinishRestoringRoles()
 
 void UQuestManagerSubsystem::HandleSnapshotApplied()
 {
-    const auto Listeners = MoveTemp(RestartListeners);
-    for (const auto& Graph : Listeners) RegisterQuestlineGraph(Graph);
-    if (!Listeners.IsEmpty()) EnvironmentPaths = KnownLoadedGraphPaths;
+    // Reset owns the entire batch until ReplaceRegistry returns. Callbacks may
+    // collect garbage before the next definition enters RegisteredDefinitions.
+    for (const auto& Graph : RestartListeners) RegisterQuestlineGraph(Graph);
+    if (!RestartListeners.IsEmpty()) EnvironmentPaths = KnownLoadedGraphPaths;
 }
 
 UQuestManagerSubsystem::FQuestRunTeardownTally UQuestManagerSubsystem::TearDownRun(const TArray<UQuestNodeBase*>& Instances, const TArray<FGameplayTag>& IdentityTags, const bool bPublish)

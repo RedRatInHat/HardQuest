@@ -3,6 +3,12 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Tests/QuestPlacementFixture.h"
+#include "Tests/QuestManagerExtensionProbe.h"
+#include "Settings/SimpleQuestSettings.h"
+#include "HAL/IConsoleManager.h"
+#include "Resolver/QuestDataFormatRegistry.h"
+#include "Resolver/TsvQuestDataFormat.h"
+#include "Misc/StringOutputDevice.h"
 #include "Tests/QuestCompileRewardObserver.h"
 #include "GameFramework/SaveGame.h"
 #include "Kismet/GameplayStatics.h"
@@ -80,6 +86,121 @@ bool FQuestRegistrationLifetime::RunTest(const FString&)
 	TestTrue(TEXT("First step still leads to second"), Game.IsActive(*Graph, TEXT("Second")));
 	return !HasAnyErrors();
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResetLifetime, "SimpleQuest.Ownership.OperationLifetime.Reset", QuestCompilePublicationTests::Flags)
+bool FQuestResetLifetime::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	auto& Setting = GetMutableDefault<USimpleQuestSettings>()->QuestManagerClass;
+	const TGuardValue<TSoftClassPtr<UQuestManagerSubsystem>> ManagerClass(Setting, UQuestManagerExtensionProbe::StaticClass());
+	for (const bool Reverse : {false, true})
+	{
+		FCountingGraph A, B;
+		if (!A.Build() || !B.Build()) return false;
+		const FQuestWorld Game;
+		for (auto* Graph : {Reverse ? &B : &A, Reverse ? &A : &B})
+		{
+			auto* Definition = Graph->Source.Graph;
+			auto* Listener = NewObject<UQuestReplacementProbe>(Definition);
+			Listener->Init();
+			Listener->bPassive = Graph == &B;
+			auto& Nodes = const_cast<TMap<FName, TObjectPtr<UQuestNodeBase>>&>(Definition->GetCompiledNodes());
+			Nodes.Add(FName(Graph == &B ? TEXT("Util_ListenerB") : TEXT("Util_ListenerA")), Listener);
+			if (!Graph->Start(Game)) return false;
+		}
+		TArray<bool> Seen;
+		UQuestReplacementProbe::OnRegistration = [&](bool IsB)
+		{
+			Seen.Add(IsB);
+			// The editor can also retain these assets. Only the manager's own GC-visible
+			// references demonstrate that reset survives without that unrelated help.
+			TArray<UObject*> References;
+			FReferenceFinder Finder(References);
+			Finder.FindReferences(Game.Instance->GetSubsystem<UQuestManagerSubsystem>());
+			TestTrue(TEXT("Reset owns A throughout registration"), References.Contains(A.Source.Graph));
+			TestTrue(TEXT("Reset owns B throughout registration"), References.Contains(B.Source.Graph));
+			if (Seen.Num() == 1 && !HasAnyErrors()) CollectGarbage(RF_NoFlags);
+		};
+		ON_SCOPE_EXIT { UQuestReplacementProbe::OnRegistration = nullptr; };
+		USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+		TestTrue(TEXT("Both listeners registered exactly once"), Seen.Num() == 2 && Seen[0] != Seen[1]);
+		TestTrue(TEXT("Reset registers without starting either quest"), !A.Get(Game) && !B.Get(Game));
+
+		// The first callback after replacement is allowed to install a different registry.
+		auto* Manager = CastChecked<UQuestManagerExtensionProbe>(Game.Instance->GetSubsystem<UQuestManagerSubsystem>());
+		Seen.Reset();
+		bool Accepted = false;
+		Manager->BeforeStash = [&] { Accepted = USimpleQuestBlueprintLibrary::TryApplyQuestSnapshot(Game.World, FSimpleQuestSaveSnapshot{}); };
+		USimpleQuestBlueprintLibrary::ResetQuestState(Game.World);
+		TestTrue(TEXT("An empty replacement from the stash hook succeeds"), Accepted);
+		TestTrue(TEXT("Only the outer reset registers the two listeners"), Seen.Num() == 2 && Seen[0] != Seen[1]);
+		const auto& Paths = Manager->GetKnownLoadedGraphPaths();
+		TestTrue(TEXT("The nested load owns an empty registry"), !Paths.Contains(FSoftObjectPath(A.Source.Graph)) && !Paths.Contains(FSoftObjectPath(B.Source.Graph)));
+	}
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestRoundTripLifetime, "SimpleQuest.Ownership.OperationLifetime.RoundTrip", QuestCompilePublicationTests::Flags)
+bool FQuestRoundTripLifetime::RunTest(const FString&)
+{
+	using namespace QuestCompilePublicationTests;
+	FCountingGraph Fixture;
+	if (!Fixture.Build()) return false;
+	TStrongObjectPtr<UQuestlineGraph> Author(Fixture.Source.Graph);
+	// Read at the export boundary, after the compiler/importer has returned.
+	// A private format keeps the project's compiler and built-in formats untouched.
+	struct FObservedFormat final : ISimpleQuestDataFormat
+	{
+		explicit FObservedFormat(TFunctionRef<void()> InWatch) : Watch(InWatch) {}
+		FString FormatName() const override { return TEXT("LifetimeTSV"); }
+		FString FileExtension() const override { return TEXT("tsv"); }
+		bool ReadBundle(const TMap<FString, FString>& Files, FQuestDataBundle& Bundle) override
+		{
+			return FTsvQuestDataFormat().ReadBundle(Files, Bundle);
+		}
+		bool WriteBundle(const FQuestDataBundle& Bundle, TMap<FString, FString>& Files) override
+		{
+			Watch();
+			return FTsvQuestDataFormat().WriteBundle(Bundle, Files);
+		}
+		TFunctionRef<void()> Watch;
+	};
+	TSet<TWeakObjectPtr<UObject>> Copies;
+	int32 Exports = 0;
+	auto Watch = [&]
+	{
+		++Exports;
+		TArray<UObject*> Objects;
+		GetObjectsOfClass(UQuestlineGraph::StaticClass(), Objects);
+		for (auto* Object : Objects)
+		{
+			auto* Graph = CastChecked<UQuestlineGraph>(Object);
+			if (Graph == Author.Get() || !Graph->QuestlineEdGraph || Graph->GetEffectiveID() != Author->GetEffectiveID()) continue;
+			Copies.Add(Graph);
+			QuestOperationLifetime::Retained(*this, Graph);
+		}
+		TestEqual(TEXT("Each export reads a distinct definition"), Copies.Num(), Exports);
+		if (!HasAnyErrors()) CollectGarbage(RF_NoFlags);
+	};
+	auto& Formats = FQuestDataFormatRegistry::Get();
+	const FString Name = FObservedFormat(Watch).FormatName();
+	if (!TestFalse(TEXT("Test format name available"), Formats.IsRegistered(Name))) return false;
+	Formats.RegisterFormat(Name, FQuestDataFormatFactoryDelegate::CreateLambda([&]() -> TUniquePtr<ISimpleQuestDataFormat>
+	{
+		return MakeUnique<FObservedFormat>(Watch);
+	}));
+	ON_SCOPE_EXIT { Formats.UnregisterFormat(Name); };
+	FStringOutputDevice Output;
+	const FString Command = TEXT("SimpleQuest.RoundTrip ") + Author->GetPathName() + TEXT(" /Temp/") + UniqueName() + TEXT(" --format=") + Name;
+	TestTrue(TEXT("RoundTrip command executed"), IConsoleManager::Get().ProcessUserConsoleInput(*Command, Output, nullptr));
+	TestEqual(TEXT("Both temporary definitions exported"), Exports, 2);
+	TestTrue(TEXT("Both models survived export and comparison"), Output.Contains(TEXT("authored PASS (0), compiled PASS (0)")));
+	if (HasAnyErrors()) return false;
+	CollectGarbage(RF_NoFlags);
+	for (const auto& Copy : Copies) TestFalse(TEXT("No lingering owner after verification"), Copy.IsValid());
+	return !HasAnyErrors();
+}
+
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestQuickStartLifetime, "SimpleQuest.Ownership.OperationLifetime.QuickStart", QuestCompilePublicationTests::Flags)
 bool FQuestQuickStartLifetime::RunTest(const FString&)

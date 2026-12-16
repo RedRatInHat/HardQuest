@@ -71,9 +71,9 @@ namespace
 		const FString AssetPath = Args[0];
 		const TUniquePtr<ISimpleQuestDataFormat> Format = MakeQuestDataFormat(Args, TEXT("RoundTrip"));
 	if (!Format) return;
-	auto* Author = LoadObject<UQuestlineGraph>(nullptr, *AssetPath);
+	const TStrongObjectPtr<UQuestlineGraph> Author(LoadObject<UQuestlineGraph>(nullptr, *AssetPath));
 	if (!Author) { UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip: asset not found %s"), *AssetPath); return; }
-	auto* Src = QuestGraphStaging::Copy(*Author);
+	const auto Src = QuestGraphStaging::Copy(*Author);
 	const auto Compiler = ISimpleQuestEditorModule::Get().CreateCompiler();
 	if (!Src || !Compiler->CompileForVerification(*Src, *Author))
 	{
@@ -111,9 +111,9 @@ namespace
 	TSet<FString> Keys;
 	TArray<FString> Warnings;
 	FQuestCreateOutcome Copy;
-	if (!Export(Src, SrcFolder, SrcDump) ||
+	if (!Export(Src.Get(), SrcFolder, SrcDump) ||
 		!QuestImport_ReadAndValidate(Input, nullptr, Bundle, Rows, Keys, Warnings, Error) ||
-		!QuestImport_CreateFromBundle(Bundle, Rows, TEXT("/Temp/Verification_") + Run, TEXT(""), Copy, Warnings, Error, Author) ||
+		!QuestImport_CreateFromBundle(Bundle, Rows, TEXT("/Temp/Verification_") + Run, TEXT(""), Copy, Warnings, Error, Author.Get()) ||
 		!Copy.bCompiled || !Copy.Graph || !Export(Copy.Graph, RtFolder, RtDump))
 	{
 		UE_LOG(LogSimpleQuestResolver, Error, TEXT("RoundTrip %s ABORTED: %s"), *Run, *Error);

@@ -13,6 +13,8 @@ class UQuestReplacementProbe : public UQuestNodeBase
 	GENERATED_BODY()
 public:
 	void Init() { QuestContentGuid = AuthoredNodeGuid = FGuid::NewGuid(); }
+	static inline TFunction<void(bool)> OnRegistration;
+	void OnRegisteredWithManager() override { if (OnRegistration) OnRegistration(bPassive); }
 	static inline int32 Refreshes = 0;
 	static inline TWeakObjectPtr<UQuestReplacementProbe> Current;
 	// An active graph and a passive extension observe the same replacement independently.

@@ -3201,8 +3201,8 @@ bool FQuestLinkedVerification::RunTest(const FString&)
 	BC->RemovePin(Pin);
 	const auto Before = BC->Pins;
 	const bool WasDirty = B.Package->IsDirty();
-	auto* Copy = QuestGraphStaging::Copy(*A.Graph);
-	if (!TestNotNull(TEXT("Staged authoring graph"), Copy)) return false;
+	const auto Copy = QuestGraphStaging::Copy(*A.Graph);
+	if (!TestNotNull(TEXT("Staged authoring graph"), Copy.Get())) return false;
 	FQuestlineGraphCompiler Compiler;
 	TestTrue(TEXT("Can inspect the temporary graph"), Compiler.CompileForVerification(*Copy, *A.Graph));
 	return TestTrue(TEXT("Verification leaves nested source pins untouched"), BC->Pins == Before && !BC->FindPin(Output, EGPD_Output) && B.Package->IsDirty() == WasDirty);
@@ -5501,9 +5501,9 @@ bool FQuestExitVerification::RunTest(const FString&)
 	};
 	Check(Source.Graph);
 	int32 Count = 0;
-	auto* Copy = QuestGraphStaging::Copy(*Source.Graph);
+	const auto Copy = QuestGraphStaging::Copy(*Source.Graph);
 	if (!Copy || !Compiler.CompileForVerification(*Copy, *Source.Graph)) return false;
-	Check(Copy);
+	Check(Copy.Get());
 	const auto Clean = RenderQuestCompiledModel(*Copy, Count);
 	for (const auto& Pair : Copy->GetCompiledNodes())
 	{
@@ -5533,15 +5533,15 @@ bool FQuestExitVerification::RunTest(const FString&)
 	}
 	// The root and the referenced asset exist, but the second placement is new.
 	const auto Missing = FName(*(Parent.Graph->GetIdentityTag().ToString() + TEXT(".Right.First")));
-	auto* Draft = QuestGraphStaging::Copy(*Parent.Graph);
+	const auto Draft = QuestGraphStaging::Copy(*Parent.Graph);
 	if (!Draft || !Compiler.CompileForVerification(*Draft, *Parent.Graph)) return false;
 	TestTrue(TEXT("Known registered root is insufficient to claim full verification"),
 		Draft->GetCompiledNodes().Contains(Missing) && Compiler.VerifiedByNameOnly());
 	TestFalse(TEXT("Verification did not publish draft names"), FGameplayTag::RequestGameplayTag(Missing, false).IsValid());
 	if (!Compiler.Compile(Parent.Graph)) return false;
-	auto* Nested = QuestGraphStaging::Copy(*Parent.Graph);
+	const auto Nested = QuestGraphStaging::Copy(*Parent.Graph);
 	if (!Nested || !Compiler.CompileForVerification(*Nested, *Parent.Graph)) return false;
-	for (const auto* Model : {Parent.Graph, Nested, Draft})
+	for (const auto* Model : {Parent.Graph, Nested.Get(), Draft.Get()})
 	{
 		for (const TCHAR* Label : {TEXT("Left"), TEXT("Right")})
 		{
