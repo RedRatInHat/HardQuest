@@ -589,11 +589,20 @@ bool FSimpleQuestEditor::ApplyInPlaceImport(const TMap<FString, FString>& Files,
 
 	const FQuestAbsentPolicyResolver Policies = QuestImport_ResolvePolicies(Mapping, bResetAbsent);
 	if (!QuestImport_RunInPlaceFromBundle(*Target, Bundle, NodeRowsByKey, AllRowKeys, Mapping, Policies,
-		bDeleteOrphans, /*bApply*/ true, Outcome))
+		ReviewedPlan.bDeleteOrphansRequested, /*bApply*/ false, Outcome))
 	{
 		OutError = Outcome.Error;
 		return false;
 	}
+	if (ReviewedPlan.SourceFingerprint != 0 && !QuestImport_MatchesPreview(ReviewedPlan, Outcome.Plan))
+	{
+		OutError = TEXT("the target or import plan changed after review. Build and review a new plan before applying.");
+		return false;
+	}
+	// The public Plan already lists orphaned nodes. Apply's explicit flag controls whether to delete that same set.
+	Outcome.Plan.bDeleteOrphansRequested = bDeleteOrphans;
+	Outcome.Plan.bDeleteOrphans = bDeleteOrphans || (Mapping && Mapping->bDeleteOrphanedNodes);
+	QuestImport_ApplyInPlace(*Target, Bundle, NodeRowsByKey, Outcome);
 
 	OutAppliedPlan = MoveTemp(Outcome.Plan);
 	OutAppliedPlan.SourceFingerprint = QuestDataFormatIO::FingerprintFiles(Files);

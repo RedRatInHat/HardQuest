@@ -193,11 +193,12 @@ static void ImportQuestlineCmd(const TArray<FString>& Args)
 		// Resolved out here rather than inside the run, because the mode has to be REPORTED before any work happens:
 		// a plan is only interpretable against the policy that produced it, and the same source and asset yield
 		// different plans under Preserve and Reset.
-		Request.Policies = QuestImport_ResolvePolicies(Request.Mapping, bResetAbsent);
+		Request.bResetAbsent = bResetAbsent;
+		const FQuestAbsentPolicyResolver Policies = QuestImport_ResolvePolicies(Request.Mapping, bResetAbsent);
 
 		const TCHAR* PolicyName =
-			Request.Policies.Default == EQuestAbsentFieldPolicy::Reset   ? TEXT("Reset") :
-			Request.Policies.Default == EQuestAbsentFieldPolicy::Require ? TEXT("Require") : TEXT("Preserve");
+			Policies.Default == EQuestAbsentFieldPolicy::Reset   ? TEXT("Reset") :
+			Policies.Default == EQuestAbsentFieldPolicy::Require ? TEXT("Require") : TEXT("Preserve");
 		const bool bWouldDeleteOrphans =
 			bDeleteOrphans || (Request.Mapping && Request.Mapping->bDeleteOrphanedNodes);
 		UE_LOG(LogSimpleQuestResolver, Log, TEXT("ImportQuestline: in-place %s - source '%s', absent-field policy %s%s.%s"),
@@ -236,6 +237,13 @@ static void ImportQuestlineCmd(const TArray<FString>& Args)
 		if (!bApply)
 		{
 			return;   // planning is the default; mutating is opted into
+		}
+
+		if (Outcome.ApplyResult.RefusedDuringEdit())
+		{
+			UE_LOG(LogSimpleQuestResolver, Error, TEXT("ImportQuestline: %s"),
+				*BuildQuestPlanSummary(Outcome.Plan, EQuestPlanSubject::Questline));
+			return;
 		}
 
 		// A plan carrying refusals or contested keys is not trustworthy in ANY part - those say the planner could not
