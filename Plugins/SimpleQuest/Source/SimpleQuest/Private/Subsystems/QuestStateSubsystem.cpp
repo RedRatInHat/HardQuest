@@ -999,10 +999,23 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 	if (auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
 		return Manager->ApplySession(Snapshot, false);
 	// Detached indices (editor tooling) have no game instance services to restore.
-	return ReplaceRegistry(Snapshot);
+	return ReplaceRegistry(Snapshot, ResolveSavedFacts(Snapshot));
 }
 
-bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot, EFactScope Scope)
+TMap<FGameplayTag, int32> UQuestStateSubsystem::ResolveSavedFacts(const FSimpleQuestSaveSnapshot& Snapshot)
+{
+	TMap<FGameplayTag, int32> Facts;
+	Facts.Reserve(Snapshot.WorldFacts.Num());
+	for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
+	{
+		int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
+		RestoredCount = FMath::Max(RestoredCount, Count);
+	}
+	return Facts;
+}
+
+bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot,
+	const TMap<FGameplayTag, int32>& Facts, EFactScope Scope)
 {
 	// Offline tooling can rebuild the indices without a world. A connected registry
 	// must have reserved its projection before changing either side of the snapshot.
@@ -1046,14 +1059,6 @@ bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snaps
 	// re-checks now (the manager forwards this to its prerequisite rules).
 	if (WorldState)
 	{
-		// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
-		TMap<FGameplayTag, int32> Facts;
-		Facts.Reserve(Snapshot.WorldFacts.Num());
-		for (const auto& [SavedTag, Count] : Snapshot.WorldFacts)
-		{
-			int32& RestoredCount = Facts.FindOrAdd(FQuestTagComposer::ResolveStateFactRedirect(SavedTag));
-			RestoredCount = FMath::Max(RestoredCount, Count);
-		}
 		if (Scope == EFactScope::QuestsAndShared) WorldState->RestoreSnapshot(ProjectionKey, Facts);
 		else WorldState->RestoreProjection(ProjectionKey, Facts);
 	}

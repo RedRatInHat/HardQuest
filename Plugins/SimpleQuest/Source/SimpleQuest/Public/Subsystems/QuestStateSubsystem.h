@@ -523,9 +523,11 @@ private:
 	TMap<FGameplayTag, TWeakObjectPtr<UQuestObjective>> ActiveObjectivesByTag;
 	friend class UQuestManagerSubsystem;
 	FSimpleQuestSaveSnapshot ReadRegistry() const;
+	// Resolve full fact names before reconciling saved placement contributions.
+	static TMap<FGameplayTag, int32> ResolveSavedFacts(const FSimpleQuestSaveSnapshot& Snapshot);
 	enum class EFactScope : uint8 { Quests, QuestsAndShared };
-	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot) { return ReplaceRegistry(Snapshot, EFactScope::QuestsAndShared); }
-	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot, EFactScope Scope);
+	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot, const TMap<FGameplayTag, int32>& Facts,
+		EFactScope Scope = EFactScope::QuestsAndShared);
 	/** Test-only: lets a fixture populate KnownQuests without standing up a manager and a compiled graph. */
 	friend class FQuestObserverDedupeTestAccess;
 	
