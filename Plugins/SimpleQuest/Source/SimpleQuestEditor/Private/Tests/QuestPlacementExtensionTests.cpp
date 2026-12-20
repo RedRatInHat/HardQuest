@@ -26,6 +26,7 @@
 #include "Nodes/Prerequisites/QuestlineNode_PrerequisiteFactTag.h"
 
 // A1/F2/R2/R6/C02: cross the registration, admission and checkpoint boundaries using compiled assets.
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestPlacementBlockIsolation, "SimpleQuest.Ownership.CrossBoundary.BlockIsolation",
 	QuestCompilePublicationTests::Flags)
 bool FQuestPlacementBlockIsolation::RunTest(const FString&)
@@ -59,7 +60,6 @@ bool FQuestPlacementBlockIsolation::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
-// A block can be installed before a graph (or even a listener) is registered.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestEarlyBlock, "SimpleQuest.Ownership.CrossBoundary.EarlyBlock",
 	QuestCompilePublicationTests::Flags)
 bool FQuestEarlyBlock::RunTest(const FString&)
@@ -207,6 +207,94 @@ bool FQuestAddressedReplay::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
+// An existing manager may build its own progress map without ever calling Super.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestCaptureKeys, "SimpleQuest.Ownership.CrossBoundary.CaptureKeys",
+    QuestCompilePublicationTests::Flags)
+bool FQuestCaptureKeys::RunTest(const FString&)
+{
+    using namespace QuestCompilePublicationTests;
+    using API = USimpleQuestBlueprintLibrary;
+    using Result = EQuestSnapshotCaptureResult;
+    auto& Setting = GetMutableDefault<USimpleQuestSettings>()->QuestManagerClass;
+    const TGuardValue<TSoftClassPtr<UQuestManagerSubsystem>> ManagerClass(Setting, UQuestManagerExtensionProbe::StaticClass());
+    FCountingGraph Graph;
+    if (!Graph.Build()) return false;
+    const FQuestWorld Game;
+    auto* Manager = CastChecked<UQuestManagerExtensionProbe>(Game.Instance->GetSubsystem<UQuestManagerSubsystem>());
+    auto* Objective = Graph.Start(Game);
+    if (!TestNotNull(TEXT("Start the counting objective"), Objective)) return false;
+    Objective->SetCurrentElements(2);
+    const auto* Step = CastChecked<UQuestStep>(Objective->GetOuter());
+    const FGuid OldKey = Step->GetQuestGuid();
+
+    FSimpleQuestSaveSnapshot Native;
+    if (!TestEqual(TEXT("Current implementation can save"), API::TryCaptureWithoutAdvancing(Game.World, Native),
+        Result::Captured) || !TestEqual(TEXT("One current placement"), Native.ObjectiveStates.Num(), 1)) return false;
+    const FGuid Key = Native.ObjectiveStates.CreateConstIterator().Key();
+    if (!TestTrue(TEXT("A rooted placement has its own key"), Key != OldKey && Native.RequiredPlacements.Contains(Key)))
+        return false;
+
+    Manager->ProgressOverride = [Step, Objective]
+    {
+        TMap<FGuid, FSimpleQuestObjectiveSaveState> Progress;
+        Progress.Add(Step->GetQuestGuid(), Objective->CaptureObjectiveState());
+        return Progress;
+    };
+    FSimpleQuestSaveSnapshot Saved;
+    const auto Status = API::TryCaptureWithoutAdvancing(Game.World, Saved);
+    TestEqual(TEXT("Legacy progress keyed by the step GUID is accepted"), Status, Result::Captured);
+    TestTrue(TEXT("Only the canonical key is serialized"),
+        Saved.ObjectiveStates.Num() == 1 && Saved.ObjectiveStates.Contains(Key));
+    Manager->ProgressOverride = [Key, OldKey, Objective]
+    {
+        TMap<FGuid, FSimpleQuestObjectiveSaveState> Progress;
+        Progress.Add(Key, Objective->CaptureObjectiveState());
+        Progress.Add(OldKey, Objective->CaptureObjectiveState());
+        return Progress;
+    };
+    FSimpleQuestSaveSnapshot Mixed;
+    TestEqual(TEXT("Two entries cannot claim the same placement"), API::TryCaptureWithoutAdvancing(Game.World, Mixed),
+        Result::Unavailable);
+    Manager->ProgressOverride = nullptr;
+    if (Status != Result::Captured) return false;
+
+    // Two independently saved roots can contain the same authored step. There is no first-wins rule.
+    FCountingGraph Other;
+    auto* SecondRoot = Other.Source.Graph;
+    SecondRoot->SetQuestlineID(UniqueName());
+    auto* Twin = StartFirst(*SecondRoot);
+    if (!Twin) return false;
+    Twin->QuestGuid = OldKey;
+    Twin->ObjectiveClass = UCountingQuestObjective::StaticClass();
+    Twin->NumberOfElements = 3;
+    FQuestlineGraphCompiler Compiler;
+    if (!Compiler.Compile(SecondRoot)) return false;
+    Other.Tag = StepTag(*SecondRoot, TEXT("First"));
+    auto* Second = Other.Start(Game);
+    if (!TestNotNull(TEXT("Both roots are live"), Second)) return false;
+    const auto* TwinStep = CastChecked<UQuestStep>(Second->GetOuter());
+    if (!TestEqual(TEXT("Same legacy key"), TwinStep->GetQuestGuid(), OldKey)) return false;
+    const FGuid TwinKey = Manager->GetNodeSaveKey(*TwinStep);
+    TestTrue(TEXT("The subclass can identify both owners"), Key == Manager->GetNodeSaveKey(*Step) && TwinKey != Key);
+    Manager->ProgressOverride = [=]
+    {
+        TMap<FGuid, FSimpleQuestObjectiveSaveState> Progress;
+        Progress.Add(OldKey, Objective->CaptureObjectiveState());
+        Progress.Add(TwinKey, Second->CaptureObjectiveState());
+        return Progress;
+    };
+    TestEqual(TEXT("One scoped record cannot make an ambiguous GUID unique"),
+        API::TryCaptureWithoutAdvancing(Game.World, Mixed), Result::Unavailable);
+    Manager->ProgressOverride = nullptr;
+    TestEqual(TEXT("Both scoped records remain saveable"), API::TryCaptureWithoutAdvancing(Game.World, Mixed),
+        Result::Captured);
+
+    const FQuestWorld Read;
+    if (!RestoreChecked(*this, Read.World, Saved)) return false;
+    const auto* Resumed = Graph.Get(Read);
+    return TestTrue(TEXT("Legacy capture resumes at two of three"), Resumed && Resumed->GetCurrentElements() == 2);
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestManagerExtension, "SimpleQuest.Ownership.CrossBoundary.ManagerExtension",
 	QuestCompilePublicationTests::Flags)
 bool FQuestManagerExtension::RunTest(const FString&)
@@ -217,6 +305,34 @@ bool FQuestManagerExtension::RunTest(const FString&)
 	if (!Graph.Build()) return false;
 	auto& Setting = GetMutableDefault<USimpleQuestSettings>()->QuestManagerClass;
 	const TGuardValue<TSoftClassPtr<UQuestManagerSubsystem>> ManagerClass(Setting, UQuestManagerExtensionProbe::StaticClass());
+	// The extension controls provenance. It does not have to reconstruct the caller's payload.
+	for (bool Reactivate : {false, true})
+	{
+		const FQuestWorld Session;
+		auto* Extension = CastChecked<UQuestManagerExtensionProbe>(Session.Instance->GetSubsystem<UQuestManagerSubsystem>());
+		FQuestObjectiveActivationParams Request;
+		Request.Instigator = Session.World->SpawnActor<AActor>();
+		if (!Request.Instigator.IsValid()) return false;
+		if (Reactivate)
+		{
+			if (!Graph.Start(Session)) return false;
+			API::DeactivateQuest(Session.World, Graph.Tag, {});
+			if (Graph.Get(Session)) return false;
+			Extension->OverrideProvenance = EQuestActivationProvenance::InitialEntry;
+			API::ActivateQuest(Session.World, Graph.Tag, Request);
+		}
+		else
+		{
+			Extension->OverrideProvenance = EQuestActivationProvenance::ExternalAPI;
+			API::StartQuestline(Session.World, Graph.Source.Graph, Request);
+		}
+		auto* Target = Graph.Get(Session);
+		if (!TestNotNull(TEXT("Override reached the intended step"), Target)) return false;
+		const auto& Received = CastChecked<UQuestStep>(Target->GetOuter())->GetReceivedRuntimeContext();
+		TestTrue(TEXT("Super uses the adjusted provenance"), Received.Provenance == Extension->OverrideProvenance.GetValue());
+		TestTrue(Reactivate ? TEXT("Reactivation keeps the actor") : TEXT("Entry keeps the actor"),
+			Received.IncomingParams.Instigator == Request.Instigator);
+	}
 	// T03/T05. Super remains a valid native entry point, but cannot inherit a retired request.
 	for (bool Reset : {false, true})
 	{

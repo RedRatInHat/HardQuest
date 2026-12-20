@@ -999,7 +999,7 @@ bool UQuestStateSubsystem::ApplySnapshot(const FSimpleQuestSaveSnapshot& Snapsho
 	if (auto* Manager = GetGameInstance() ? GetGameInstance()->GetSubsystem<UQuestManagerSubsystem>() : nullptr)
 		return Manager->ApplySession(Snapshot, false);
 	// Detached indices (editor tooling) have no game instance services to restore.
-	return ReplaceRegistry(Snapshot, ResolveSavedFacts(Snapshot));
+	return ReplaceRegistry(Snapshot);
 }
 
 TMap<FGameplayTag, int32> UQuestStateSubsystem::ResolveSavedFacts(const FSimpleQuestSaveSnapshot& Snapshot)
@@ -1014,8 +1014,7 @@ TMap<FGameplayTag, int32> UQuestStateSubsystem::ResolveSavedFacts(const FSimpleQ
 	return Facts;
 }
 
-bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot,
-	const TMap<FGameplayTag, int32>& Facts, EFactScope Scope)
+bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot, EFactScope Scope)
 {
 	// Offline tooling can rebuild the indices without a world. A connected registry
 	// must have reserved its projection before changing either side of the snapshot.
@@ -1059,6 +1058,8 @@ bool UQuestStateSubsystem::ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snaps
 	// re-checks now (the manager forwards this to its prerequisite rules).
 	if (WorldState)
 	{
+		// Identity redirects also apply to the derived facts in older slots, which store their full tag names.
+		const auto Facts = ResolveSavedFacts(Snapshot);
 		if (Scope == EFactScope::QuestsAndShared) WorldState->RestoreSnapshot(ProjectionKey, Facts);
 		else WorldState->RestoreProjection(ProjectionKey, Facts);
 	}

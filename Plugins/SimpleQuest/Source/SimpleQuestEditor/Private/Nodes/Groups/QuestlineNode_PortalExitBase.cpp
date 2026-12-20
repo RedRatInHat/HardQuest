@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Nodes/Groups/QuestlineNode_PortalExitBase.h"
-#include "Utilities/SimpleQuestEditorUtils.h"
+#include "Settings/SimpleQuestEditorVisualSettings.h"
 
 FLinearColor UQuestlineNode_PortalExitBase::GetNodeTitleColor() const
 {

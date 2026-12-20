@@ -12,13 +12,13 @@
 #include "Resolver/QuestExportOutput.h"
 #include "Resolver/Verification/QuestRoundTripOracle.h"
 
-IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestExportTransactionContract, "SimpleQuest.Resolver.Publication",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestExportTransactionContract, "SimpleQuest.Resolver.Publication", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 void FQuestExportTransactionContract::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-    Names = { TEXT("TSV"), TEXT("JSON") };
-    Commands = Names;
+	Names = Commands = {
+		TEXT("JSON"),
+		TEXT("TSV")
+	};
 }
 
 bool FQuestExportTransactionContract::RunTest(const FString& Format)
@@ -272,13 +272,13 @@ bool FQuestExportTransactionContract::RunTest(const FString& Format)
     return true;
 }
 
-IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestVerificationRoundTrip, "SimpleQuest.Resolver.Verification",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestVerificationRoundTrip, "SimpleQuest.Resolver.Verification", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 void FQuestVerificationRoundTrip::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-    Names = { TEXT("TSV"), TEXT("JSON") };
-    Commands = Names;
+	Names = Commands = {
+		TEXT("JSON"),
+		TEXT("TSV")
+	};
 }
 
 bool FQuestVerificationRoundTrip::RunTest(const FString& Format)

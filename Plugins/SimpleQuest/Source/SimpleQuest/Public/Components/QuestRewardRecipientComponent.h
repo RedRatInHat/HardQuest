@@ -31,7 +31,7 @@ struct FRewardTypeSubscription
 
 /** A matching component observes accepted grants. Exactly one matching component must
  * opt in and implement ApplyQuestReward for a grant requiring acknowledgement. */
-UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent))
+UCLASS(Blueprintable, ClassGroup=(Custom), meta=(BlueprintSpawnableComponent))
 class SIMPLEQUEST_API UQuestRewardRecipientComponent : public USimpleCoreObserverComponent
 {
 	GENERATED_BODY()

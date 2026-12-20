@@ -23,12 +23,12 @@ namespace
 	// Read the same reflected inputs the node will receive on Apply. Pins are exclusively the node's responsibility.
 	// Descendant objects and live pins must never receive preview notifications or writes.
 	UQuestlineNodeBase* ProjectPinLayout(UEdGraph& Scratch, UClass* NodeClass, const UQuestlineNodeBase* Live,
-		const FQuestNodePlanEntry& Entry, const FQuestDataRow& Row, TArray<FString>& Refusals)
+		const FQuestNodePlanEntry& Entry, const FQuestDataRow& Row, FQuestInPlacePlan& Plan)
 	{
 		auto* Node = NewObject<UQuestlineNodeBase>(&Scratch, NodeClass, NAME_None, RF_Transient);
 		if (!Live)
 		{
-			RestoreQuestRowProperties(Node, Row);
+			RestoreQuestRowProperties(Node, Row, Plan.Warnings);
 		}
 		else
 		{
@@ -45,13 +45,13 @@ namespace
 				const auto* Property = FindFProperty<FProperty>(NodeClass, *Change.Property);
 				if (!Property || Property->GetOwnerStruct() == UEdGraphNode::StaticClass()) continue;
 				if (!RestoreQuestCell(Property, Property->ContainerPtrToValuePtr<void>(Node), Change.IncomingValue))
-					Refusals.Add(FString::Printf(TEXT("Cannot restore '%s' on node '%s'."), *Change.Property, *Entry.Key));
+					Plan.Refusals.Add(FString::Printf(TEXT("Cannot restore '%s' on node '%s'."), *Change.Property, *Entry.Key));
 			}
 		}
 		Node->AllocateDefaultPins();
 		if (const auto* Root = Cast<UQuestlineNode_Entry>(Node);
 			Root && !Root->HasConsistentSignalPinOwners(Cast<UQuestlineNode_Entry>(Live)))
-			Refusals.Add(FString::Printf(TEXT("Entry '%s' assigns one persistent pin to different incoming signals."), *Entry.Key));
+			Plan.Refusals.Add(FString::Printf(TEXT("Entry '%s' assigns one persistent pin to different incoming signals."), *Entry.Key));
 		return Node;
 	}
 }
@@ -291,16 +291,31 @@ void PlanQuestInPlace(const UQuestlineGraph& Target, const FQuestDataBundle& Bun
 			if (!QuestGraphStaging::CanProjectPins(*NodeClass))
 			{
 				// Legacy extensions have no pure predictor. Do not guess the final
-				// layout from their current pins. Verify the actual edit on commit.
+				// layout from their current pins. Check pending connections below.
 				IncomingPinLayouts.Add(bCreate ? PlanEntry.Key : PlanEntry.Guid, nullptr);
 				continue;
 			}
-			auto* Preview = ProjectPinLayout(*Scratch, NodeClass, Live, PlanEntry, *Row, OutPlan.Refusals);
+			auto* Preview = ProjectPinLayout(*Scratch, NodeClass, Live, PlanEntry, *Row, OutPlan);
 			Scratch->Nodes.Add(Preview);
 			IncomingPinLayouts.Add(bCreate ? PlanEntry.Key : PlanEntry.Guid, Preview);
 		}
 		CompareQuestEdges(Bundle.Edges, LiveEdges, GuidByKey, NodeByGuid, OutPlan.AddedEdges, OutPlan.RemovedEdges,
 			&IncomingPinLayouts, &OutPlan.Refusals);
+		// Only a connection we actually intend to make needs both future layouts.
+		// Extension callbacks are observable even if the transaction is rolled back.
+		for (const FQuestDataEdge& Edge : OutPlan.AddedEdges)
+		{
+			for (const FString* Endpoint : { &Edge.From, &Edge.To })
+			{
+				const auto* Layout = IncomingPinLayouts.Find(*Endpoint);
+				if (Layout && !*Layout)
+				{
+					OutPlan.Refusals.AddUnique(FString::Printf(TEXT("Cannot plan wire '%s' from '%s' to '%s'. "
+						"The new pins of '%s' are unknown. Provide QuestPreviewPins or edit properties separately."),
+						*Edge.Type, *Edge.From, *Edge.To, **Endpoint));
+				}
+			}
+		}
 	}
 
 	/**

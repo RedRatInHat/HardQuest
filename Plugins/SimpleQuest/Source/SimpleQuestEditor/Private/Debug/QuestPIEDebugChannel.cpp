@@ -1,7 +1,8 @@
-﻿// Copyright (c) 2026 Greg Bussell
+// Copyright (c) 2026 Greg Bussell
 // SPDX-License-Identifier: MIT
 
 #include "Debug/QuestPIEDebugChannel.h"
+#include "Debug/SimpleCorePIEDebugChannel.h"
 
 #include "Editor.h"
 #include "EdGraph/EdGraph.h"
@@ -66,7 +67,7 @@ bool FQuestPIEDebugChannel::IsActive() const
 
 void FQuestPIEDebugChannel::HandlePostPIEStarted(bool bIsSimulating)
 {
-	if (!GEditor || SelectWorld(GEditor->PlayWorld)) return;
+	if (!GEditor || SelectWorld(FSimpleCorePIEDebugChannel::FindWatchedPIEWorld())) return;
 	for (const FWorldContext& Context : GEditor->GetWorldContexts())
 	{
 		if (Context.WorldType == EWorldType::PIE && SelectWorld(Context.World())) return;

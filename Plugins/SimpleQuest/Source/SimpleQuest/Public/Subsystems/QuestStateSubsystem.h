@@ -502,6 +502,9 @@ public:
 	 * Pure read. Lower-level C++ primitive: the Blueprint entry point is USimpleQuestBlueprintLibrary::CaptureQuestState,
 	 * which pairs this with the active-graph list + deferred-activation set that restore needs. Native callers composing
 	 * their own save flow may still call this directly.
+     * Check Version before writing. If the manager rejected a snapshot, even before replacing a playable
+     * session, capture returns InvalidVersion for every destination until a successful restore or ResetQuestState.
+     * A file rejected by an adapter before it calls the manager does not change capture readiness.
 	 */
 	FSimpleQuestSaveSnapshot CaptureSnapshot() const;
 
@@ -523,11 +526,10 @@ private:
 	TMap<FGameplayTag, TWeakObjectPtr<UQuestObjective>> ActiveObjectivesByTag;
 	friend class UQuestManagerSubsystem;
 	FSimpleQuestSaveSnapshot ReadRegistry() const;
-	// Resolve full fact names before reconciling saved placement contributions.
 	static TMap<FGameplayTag, int32> ResolveSavedFacts(const FSimpleQuestSaveSnapshot& Snapshot);
 	enum class EFactScope : uint8 { Quests, QuestsAndShared };
-	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot, const TMap<FGameplayTag, int32>& Facts,
-		EFactScope Scope = EFactScope::QuestsAndShared);
+	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot) { return ReplaceRegistry(Snapshot, EFactScope::QuestsAndShared); }
+	bool ReplaceRegistry(const FSimpleQuestSaveSnapshot& Snapshot, EFactScope Scope);
 	/** Test-only: lets a fixture populate KnownQuests without standing up a manager and a compiled graph. */
 	friend class FQuestObserverDedupeTestAccess;
 	

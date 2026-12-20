@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Greg Bussell
+﻿// Copyright (c) 2026 Greg Bussell
 // SPDX-License-Identifier: MIT
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -87,7 +87,7 @@
 #include "Rewards/AmountReward.h"
 #include "Tests/QuestResolverTestRow.h"
 #include "Tests/QuestGraphFixture.h"
-#include "Tests/QuestEditingTestNode.h"
+#include "Tests/QuestOperationTestObjects.h"
 #include "Toolkit/QuestlineGraphEditor.h"
 #include "Toolkit/QuestlineGraphEditorCommands.h"
 #include "UObject/LinkerInstancingContext.h"
@@ -95,11 +95,10 @@
 #include "Utilities/QuestlineGraphCompiler.h"
 #include "Utilities/ScopedFixtureGameplayTags.h"
 #include "Utilities/SimpleQuestEditorUtils.h"
+#include "Components/QuestGiverComponent.h"
+#include "Quests/Types/QuestOutcomeTags.h"
 
 
-// The mapping guard is the one place a drifted source is refused instead of silently dropping rows, so its REFUSALS are the
-// behaviour worth pinning: a guard that stops refusing looks identical to a guard that has nothing to refuse. Each failing
-// case is paired with a passing one — green is only trustworthy once the detector has gone red on a known-bad input.
 
 namespace
 {
@@ -293,7 +292,7 @@ bool FQuestResolver_ClassMapCollision::RunTest(const FString& Parameters)
 
 	TMap<FString, UClass*> ByValue;
 	TArray<FText> Errors;
-	TestFalse(TEXT("Collision refused"), BuildDiscriminatorClassMap(*M, ByValue, Errors));
+	TestFalse(TEXT("Values that normalize alike build a class map"), BuildDiscriminatorClassMap(*M, ByValue, Errors));
 	TestTrue(TEXT("Reported why"), Errors.Num() > 0);
 	return true;
 }
@@ -309,7 +308,7 @@ bool FQuestResolver_ClassMapUnresolvable::RunTest(const FString& Parameters)
 
 	TMap<FString, UClass*> ByValue;
 	TArray<FText> Errors;
-	TestFalse(TEXT("Unresolvable class refused"), BuildDiscriminatorClassMap(*M, ByValue, Errors));
+	TestFalse(TEXT("A value with no class builds a class map"), BuildDiscriminatorClassMap(*M, ByValue, Errors));
 	TestTrue(TEXT("Reported why"), Errors.Num() > 0);
 	return true;
 }
@@ -341,7 +340,7 @@ bool FQuestResolver_GuardUnmappedValue::RunTest(const FString& Parameters)
 
 	TArray<FText> Errors;
 	const bool bOk = ValidateMappingAgainstSource(*M, { TEXT("type") }, { TEXT("objective"), TEXT("cinematic") }, Errors);
-	TestFalse(TEXT("Unmapped source value refused"), bOk);
+	TestFalse(TEXT("A source with an unmapped value validates"), bOk);
 	TestTrue(TEXT("Reported why"), Errors.Num() > 0);
 	return true;
 }
@@ -356,7 +355,7 @@ bool FQuestResolver_GuardMissingColumn::RunTest(const FString& Parameters)
 
 	TArray<FText> Errors;
 	const bool bOk = ValidateMappingAgainstSource(*M, { TEXT("type"), TEXT("label") }, { TEXT("objective") }, Errors);
-	TestFalse(TEXT("Absent bound column refused"), bOk);
+	TestFalse(TEXT("A mapping bound to an absent column validates"), bOk);
 	TestTrue(TEXT("Reported why"), Errors.Num() > 0);
 	return true;
 }
@@ -372,7 +371,7 @@ bool FQuestResolver_GuardNoneRequire::RunTest(const FString& Parameters)
 
 	TArray<FText> Errors;
 	const bool bOk = ValidateMappingAgainstSource(*M, { TEXT("type") }, { TEXT("objective") }, Errors);
-	TestFalse(TEXT("None + Require refused"), bOk);
+	TestFalse(TEXT("An unmapped Require binding validates"), bOk);
 	TestTrue(TEXT("Reported why"), Errors.Num() > 0);
 	return true;
 }
@@ -499,7 +498,7 @@ bool FQuestResolver_TagCellRejectsForeignStruct::RunTest(const FString& Paramete
 	// could refuse a value, dirty the package and count it as a change that happened - and the assertions below could
 	// not tell that apart from a clean refusal, because both leave the bytes alone.
 	const bool bWrote = RestoreQuestCell(GuidProp, ValuePtr, Cell);
-	TestFalse(TEXT("A refused restore reports that it did not write"), bWrote);
+	TestFalse(TEXT("A refused restore reports that it wrote"), bWrote);
 
 	// Nothing may be written beyond the destination property's own footprint.
 	bool bSlackClean = true;
@@ -684,7 +683,7 @@ bool FQuestResolver_BlankColumnIsDeclared::RunTest(const FString& Parameters)
 			if (V) { TestTrue(TEXT("That cell is Empty-kinded"), V->Kind == EQuestDataValueKind::Empty); }
 
 			// The other half, and the reason this is not just "always add a cell": silence must stay silence.
-			TestFalse(TEXT("An undeclared column produces no cell"), Blank->Cells.Contains(TEXT("Description")));
+			TestFalse(TEXT("An undeclared column produces a cell"), Blank->Cells.Contains(TEXT("Description")));
 		}
 	}
 
@@ -741,9 +740,9 @@ bool FQuestResolver_BlankGateColumnsAreSilent::RunTest(const FString& Parameters
 	{
 		for (const FQuestDataRow& Row : Table.Value.Rows)
 		{
-			TestFalse(*FString::Printf(TEXT("unlock_after stripped from '%s'"), *Row.Key), Row.Cells.Contains(TEXT("unlock_after")));
-			TestFalse(*FString::Printf(TEXT("unlock_any stripped from '%s'"), *Row.Key), Row.Cells.Contains(TEXT("unlock_any")));
-			TestFalse(*FString::Printf(TEXT("unlock_unless stripped from '%s'"), *Row.Key), Row.Cells.Contains(TEXT("unlock_unless")));
+			TestFalse(*FString::Printf(TEXT("row '%s' still has an unlock_after cell"), *Row.Key), Row.Cells.Contains(TEXT("unlock_after")));
+			TestFalse(*FString::Printf(TEXT("row '%s' still has an unlock_any cell"), *Row.Key), Row.Cells.Contains(TEXT("unlock_any")));
+			TestFalse(*FString::Printf(TEXT("row '%s' still has an unlock_unless cell"), *Row.Key), Row.Cells.Contains(TEXT("unlock_unless")));
 		}
 	}
 
@@ -784,7 +783,7 @@ bool FQuestResolver_KeyHeaderSurvivesAWrite::RunTest(const FString& Parameters)
 		// Two different questions about one header, and the answer to each must not contaminate the other: the name is
 		// recorded, and it stays OUT of the bindable columns because a key cannot bind to a property.
 		TestEqual(TEXT("The key column's name survives the parse"), Content->KeyColumn, FString(TEXT("quest_id")));
-		TestFalse(TEXT("...and does not join the bindable columns"), Content->Columns.Contains(TEXT("quest_id")));
+		TestFalse(TEXT("The key column joins the bindable columns"), Content->Columns.Contains(TEXT("quest_id")));
 	}
 	else
 	{
@@ -880,7 +879,7 @@ bool FQuestResolver_NodeKeyIndexRefusesAmbiguity::RunTest(const FString& Paramet
 	BuildQuestNodeKeyIndex(SourceKeyByGuid, { GuidA, GuidB }, GuidByKey, Ambiguous);
 
 	TestTrue(TEXT("The contested key is reported"), Ambiguous.Contains(TEXT("kill_boss")));
-	TestFalse(TEXT("The contested key resolves to nobody"), GuidByKey.Contains(TEXT("kill_boss")));
+	TestFalse(TEXT("The contested key resolves to a node"), GuidByKey.Contains(TEXT("kill_boss")));
 	// The GUIDs are still unambiguous, so a GUID-keyed source can still address either node precisely.
 	TestEqual(TEXT("Each node still answers to its own GUID"), GuidByKey.FindRef(GuidA), GuidA);
 	TestEqual(TEXT("...both of them"), GuidByKey.FindRef(GuidB), GuidB);
@@ -1129,7 +1128,7 @@ bool FQuestResolver_PlanRefusesUndeliverableRows::RunTest(const FString& Paramet
 
 	TestEqual(TEXT("Neither undeliverable row is promised as a create"), Plan.CountOf(EQuestNodePlanAction::Create), 0);
 	TestEqual(TEXT("Both are refused instead"), Plan.Refusals.Num(), 2);
-	TestFalse(TEXT("A plan carrying refusals is not a no-op"), Plan.IsNoOp());
+	TestFalse(TEXT("A plan carrying refusals is a no-op"), Plan.IsNoOp());
 	return true;
 }
 
@@ -1254,11 +1253,9 @@ namespace
 	// A real questline graph, in the transient package — the same four steps the asset factory performs. Cheap enough that
 	// the mutating half of in-place can be unit-tested rather than only exercised by hand against a disposable asset, which
 	// matters most for the operations that DESTROY.
-	UQuestlineGraph* MakeTestQuestlineGraph(UPackage* Package = nullptr)
+	UQuestlineGraph* MakeTransientQuestlineGraph()
 	{
-		UQuestlineGraph* Graph = Package
-			? NewObject<UQuestlineGraph>(Package, TEXT("QL_Shape"), RF_Public | RF_Standalone | RF_Transactional)
-			: NewObject<UQuestlineGraph>(GetTransientPackage());
+		UQuestlineGraph* Graph = NewObject<UQuestlineGraph>(GetTransientPackage());
 		Graph->QuestlineEdGraph = NewObject<UEdGraph>(Graph, NAME_None, RF_Transactional);
 		Graph->QuestlineEdGraph->Schema = UQuestlineGraphSchema::StaticClass();
 		Graph->QuestlineEdGraph->GetSchema()->CreateDefaultNodesForGraph(*Graph->QuestlineEdGraph);
@@ -1271,7 +1268,7 @@ bool FQuestResolver_ApplyRefusesUntrustworthyPlan::RunTest(const FString& Parame
 {
 	// A refusal or a contested key says the planner could not describe the source — not that one row is unusual. Applying
 	// the parts it DID describe would be acting on a description already known to be incomplete, so apply declines wholesale.
-	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
 	TestNotNull(TEXT("Transient questline graph built"), Graph->QuestlineEdGraph.Get());
 
 	FQuestInPlacePlan Plan;
@@ -1294,7 +1291,7 @@ bool FQuestResolver_ApplyCreatesDeclaredNodes::RunTest(const FString& Parameters
 	// actually put a node in the graph, at the level the row names, with its properties restored — and then the same source
 	// planned again must have nothing left to create. That last part is the fixpoint, and it is what distinguishes "a node
 	// was spawned" from "a node was spawned that the planner still does not recognise as the row's node".
-	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
 	const int32 NodesBefore = Graph->QuestlineEdGraph->Nodes.Num();
 
 	FQuestDataBundle Bundle;
@@ -1326,7 +1323,7 @@ bool FQuestResolver_ApplyWiresDeclaredEdges::RunTest(const FString& Parameters)
 	// Wiring is the relationship half of a questline, and until now apply could build every node a source declared and leave
 	// them all disconnected. The fixpoint is the real assertion: after applying, the same source must report no wiring delta,
 	// which means the link that was made is the link the comparison recognises — not merely that MakeLinkTo was called.
-	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
+	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
 	const UQuestlineNodeBase* Entry = nullptr;
 	for (UEdGraphNode* N : Graph->QuestlineEdGraph->Nodes) { if ((Entry = Cast<UQuestlineNodeBase>(N)) != nullptr) break; }
 	TestNotNull(TEXT("The schema's default entry node is present"), Entry);
@@ -1362,14 +1359,1349 @@ bool FQuestResolver_ApplyWiresDeclaredEdges::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_RejectsUnsafeGraphApply, "SimpleQuest.Resolver.Apply.RejectsUnsafeGraph",
-	TestFlags)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyDeletesOrphansOnlyWhenAsked, "SimpleQuest.Resolver.Apply.DeletesOrphans", TestFlags)
+bool FQuestResolver_ApplyDeletesOrphansOnlyWhenAsked::RunTest(const FString& Parameters)
+{
+	// The only operation in this arc that DESTROYS, so it is opt-in twice over: the plan reports an orphan regardless, and
+	// apply removes one only when explicitly permitted. The schema's default entry node is a genuine orphan here — it exists,
+	// no source mentions it, and it sits in a level the source DOES declare, which is exactly the case the scoping rule
+	// admits. A node outside the declared levels would not be an orphan at all.
+	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	const int32 NodesBefore = Graph->QuestlineEdGraph->Nodes.Num();
+	TestEqual(TEXT("The harness starts with the schema's default node"), NodesBefore, 1);
 
+	FQuestDataBundle Bundle;
+	FQuestDataTable Content;
+	AddRow(Content, TEXT("n_step"), { { TEXT("graph"), TEXT("root") }, { TEXT("class"), TEXT("QuestlineNode_Step") } });
+	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
+
+	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
+	for (const FQuestDataRow& Row : Bundle.TablesByType[TEXT("content")].Rows) { NodeRowsByKey.Add(Row.Key, &Row); }
+
+	FQuestInPlacePlan Plan;
+	PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Plan);
+	TestEqual(TEXT("The unmentioned node plans as an orphan"), Plan.CountOf(EQuestNodePlanAction::Orphan), 1);
+
+	// Not permitted: the orphan is reported and left exactly where it is.
+	{
+		FQuestApplyResult Result;
+		FQuestApplyOptions Options;   // bDeleteOrphanedNodes stays false
+		ApplyQuestPlan(*Graph, Plan, Bundle, NodeRowsByKey, Result, Options);
+		TestEqual(TEXT("Nothing is deleted without permission"), Result.EntitiesDeleted, 0);
+		TestTrue(TEXT("The orphan is still in the graph"), Graph->QuestlineEdGraph->Nodes.Num() >= NodesBefore);
+	}
+
+	// Permitted: it goes, and re-planning no longer sees an orphan.
+	{
+		FQuestInPlacePlan Fresh;
+		PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Fresh);
+		FQuestApplyResult Result;
+		FQuestApplyOptions Options;
+		Options.bDeleteOrphanedNodes = true;
+		ApplyQuestPlan(*Graph, Fresh, Bundle, NodeRowsByKey, Result, Options);
+		TestEqual(TEXT("The orphan is deleted when asked"), Result.EntitiesDeleted, 1);
+		FQuestInPlacePlan Replanned;
+		PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Replanned);
+		TestEqual(TEXT("Re-planning reports no orphan"), Replanned.CountOf(EQuestNodePlanAction::Orphan), 0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyIsOneUndoStep, "SimpleQuest.Resolver.Apply.UndoRevertsWholeApply", TestFlags)
+bool FQuestResolver_ApplyIsOneUndoStep::RunTest(const FString& Parameters)
+{
+	/**
+	 * "One undo reverses an entire apply" is a promise the resolver makes and, until this test, nothing checked. Every other
+	 * apply test runs with no transaction open, so GUndo is null and every Modify() inside ApplyQuestPlan is a no-op - the whole
+	 * lot could be deleted and the suite would stay green.
+	 * TWO conditions gate SaveToTransactionBuffer, not one: an open transaction AND RF_Transactional on the object. A test
+	 * that opens a transaction over objects lacking the flag proves nothing, so this leans on MakeTransientQuestlineGraph
+	 * setting it on the inner UEdGraph and on SpawnQuestNodeFromRow setting it on every node it creates.
+	 */
+	if (!GEditor)
+	{
+		AddError(TEXT("No GEditor - this test needs the editor transaction buffer"));
+		return false;
+	}
+
+	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	const int32 NodesBefore = Graph->QuestlineEdGraph->Nodes.Num();
+
+	FQuestDataBundle Bundle;
+	FQuestDataTable Content;
+	AddRow(Content, TEXT("n_undo"), { { TEXT("graph"), TEXT("root") }, { TEXT("class"), TEXT("QuestlineNode_Step") } });
+	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
+
+	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
+	for (const FQuestDataRow& Row : Bundle.TablesByType[TEXT("content")].Rows) { NodeRowsByKey.Add(Row.Key, &Row); }
+
+	FQuestInPlacePlan Plan;
+	PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Plan);
+	TestEqual(TEXT("The row plans as a create"), Plan.CountOf(EQuestNodePlanAction::Create), 1);
+
+	// ApplyQuestPlan deliberately does not own the transaction - its caller does - so the test has to BE the caller.
+	GEditor->BeginTransaction(NSLOCTEXT("QuestResolverTests", "ApplyUndoTest", "Apply Quest Import"));
+	FQuestApplyResult Result;
+	ApplyQuestPlan(*Graph, Plan, Bundle, NodeRowsByKey, Result, FQuestApplyOptions());
+	GEditor->EndTransaction();
+
+	TestEqual(TEXT("One node was created"), Result.EntitiesCreated, 1);
+	TestEqual(TEXT("...and it is in the graph"), Graph->QuestlineEdGraph->Nodes.Num(), NodesBefore + 1);
+
+	// The assertion that earns the test. UEdGraph::AddNode does NOT Modify() - it appends and notifies - so the Level->Modify()
+	// inside the create pass is the only thing recording the node array. Remove it and this line is what goes red.
+	GEditor->UndoTransaction();
+	TestEqual(TEXT("Undo reversed the create"), Graph->QuestlineEdGraph->Nodes.Num(), NodesBefore);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_PasteClearsImportProvenance, "SimpleQuest.Resolver.Identity.PasteClearsProvenance", TestFlags)
+bool FQuestResolver_PasteClearsImportProvenance::RunTest(const FString& Parameters)
+{
+	// Pasting a node inside a graph is the ENTIRE duplicate-identity failure mode. The GUID is already regenerated, but the
+	// studio key the node was imported under is not — so the copy still claims to be the source row's node, and one row
+	// resolves to two nodes. The planner refuses that collision rather than picking a winner by hash order, which is correct
+	// but leaves a designer holding a plan they cannot act on until they fix it by hand. Better not to create it.
+	UQuestlineNode_Step* Node = NewObject<UQuestlineNode_Step>(GetTransientPackage());
+	Node->ImportSourceKey = TEXT("kill_boss");
+	const FGuid BeforeGuid = Node->QuestGuid;
+
+	Node->PostPasteNode();
+
+	TestTrue(TEXT("Paste mints a fresh identity"), Node->QuestGuid != BeforeGuid);
+	TestTrue(TEXT("Paste clears the import provenance"), Node->ImportSourceKey.IsEmpty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_UndoRestoresAMovedNode, "SimpleQuest.Resolver.Apply.UndoRestoresMovedNode", TestFlags)
+bool FQuestResolver_UndoRestoresAMovedNode::RunTest(const FString& Parameters)
+{
+	/**
+	 * A move is a REPARENT, so undoing one has to put the node back in the graph it came FROM - not merely take it out of
+	 * the one it went to. Those two outcomes are indistinguishable to a test that only counts the destination, and the
+	 * failure between them is real: a half-reverted move leaves the node parented to the container but absent from both
+	 * node arrays, belonging to no graph at all. Asserting membership on BOTH sides is the only way to tell them apart,
+	 * and it is the assertion UndoRevertsWholeApply structurally cannot make, because a create has no source graph.
+	 */
+	if (!GEditor)
+	{
+		AddError(TEXT("No GEditor - this test needs the editor transaction buffer"));
+		return false;
+	}
+
+	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UEdGraph* Root = Graph->QuestlineEdGraph;
+
+	// Built directly rather than through an import, so the move is the ONLY thing under test - a create landing in the
+	// same run would make a failure ambiguous between the two passes.
+	UQuestlineNode_Quest* Container = NewObject<UQuestlineNode_Quest>(Root, NAME_None, RF_Transactional);
+	Container->QuestGuid = FGuid::NewGuid();
+	Root->AddNode(Container);
+	Container->PostPlacedNewNode();   // this is what builds the inner graph
+
+	UQuestlineNode_Step* Step = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
+	Step->QuestGuid = FGuid::NewGuid();
+	Root->AddNode(Step);
+	Step->PostPlacedNewNode();
+
+	UEdGraph* Inner = Container->GetInnerGraph();
+	TestNotNull(TEXT("The container built an inner graph"), Inner);
+	if (!Inner) { return false; }
+
+	const FString ContainerKey = Container->QuestGuid.ToString(EGuidFormats::Digits);
+	const FString StepKey      = Step->QuestGuid.ToString(EGuidFormats::Digits);
+
+	FQuestDataBundle Bundle;
+	FQuestDataTable Content;
+	AddRow(Content, *ContainerKey, { { TEXT("graph"), TEXT("root") },  { TEXT("class"), TEXT("QuestlineNode_Quest") } });
+	AddRow(Content, *StepKey,      { { TEXT("graph"), *ContainerKey }, { TEXT("class"), TEXT("QuestlineNode_Step") } });
+	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
+
+	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
+	for (const FQuestDataRow& Row : Bundle.TablesByType[TEXT("content")].Rows) { NodeRowsByKey.Add(Row.Key, &Row); }
+
+	FQuestInPlacePlan Plan;
+	PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Plan);
+	TestEqual(TEXT("Nothing is refused - the source declares no wiring to cross a boundary"), Plan.Refusals.Num(), 0);
+
+	const FQuestNodePlanEntry* Entry = Plan.Entries.FindByPredicate(
+		[&StepKey](const FQuestNodePlanEntry& E){ return E.Key == StepKey; });
+	TestNotNull(TEXT("The Step is planned"), Entry);
+	if (!Entry) { return false; }
+	TestTrue(TEXT("...as a move"), Entry->bMoved);
+
+	GEditor->BeginTransaction(NSLOCTEXT("QuestResolverTests", "MoveUndoTest", "Apply Quest Import"));
+	FQuestApplyResult Result;
+	ApplyQuestPlan(*Graph, Plan, Bundle, NodeRowsByKey, Result, FQuestApplyOptions());
+	GEditor->EndTransaction();
+
+	TestEqual(TEXT("One node moved"), Result.NodesMoved, 1);
+	TestTrue(TEXT("The Step is in the container"), Inner->Nodes.Contains(Step));
+	TestFalse(TEXT("The moved Step is still in the graph it left"), Root->Nodes.Contains(Step));
+
+	GEditor->UndoTransaction();
+
+	// BOTH sides, deliberately. "Gone from the container" is equally true of a node that ended up nowhere.
+	TestTrue(TEXT("Undo returned the Step to the graph it came from"), Root->Nodes.Contains(Step));
+	TestFalse(TEXT("After undo, the Step is still in the container"), Inner->Nodes.Contains(Step));
+	return true;
+}
+
+// THE ENDPOINT -> BUNDLE SEAM, EXERCISED FOR REAL. Every other test in this file hand-builds its FQuestDataBundle, so the
+// suite pins bundle -> plan -> apply and takes the READER on faith. A divergence there — a different key spelling, a cell
+// degraded to a string, a missing self row — passes all 37 while the system is wrong. This is the only test that can
+// contradict the shape the others assume, and it is the arm reverse-apply will be built on top of.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_DataTableReadProducesTypedBundle,
+	"SimpleQuest.Resolver.DataTableReadProducesTypedBundle", TestFlags)
+bool FQuestResolver_DataTableReadProducesTypedBundle::RunTest(const FString& Parameters)
+{
+	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_ResolverReadProbe"));
+	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	Table->AddToRoot();   // the soft pointer below resolves through the live object; don't let GC race the assertions
+
+	FQuestResolverTestRow Boss;
+	Boss.type   = TEXT("step");
+	Boss.label  = TEXT("Kill the boss");
+	Boss.amount = 5;
+	Table->AddRow(TEXT("kill_boss"), Boss);
+
+	// Left at struct defaults deliberately. A DataTable row HAS a value for every field — absence is not expressible —
+	// so these must arrive as cells that are PRESENT with Kind::Empty, never as missing cells.
+	FQuestResolverTestRow Talk;
+	Talk.type  = TEXT("step");
+	Talk.label = TEXT("Talk to the smith");
+	Table->AddRow(TEXT("talk_smith"), Talk);
+
+	FQuestDataEndpoint Endpoint;
+	Endpoint.Kind  = EQuestEndpointKind::DataTable;
+	Endpoint.Table = TSoftObjectPtr<UDataTable>(Table);
+
+	FQuestDataBundle Bundle;
+	FString Error;
+	const bool bRead = ReadEndpointBundle(Endpoint, Bundle, Error);
+	if (!TestTrue(TEXT("A loadable table with rows reads"), bRead))
+	{
+		AddError(FString::Printf(TEXT("ReadEndpointBundle failed: %s"), *Error));
+		Table->RemoveFromRoot();
+		return false;
+	}
+
+	const FQuestDataTable* Content = Bundle.TablesByType.Find(TEXT("content"));
+	const FQuestDataTable* Self    = Bundle.TablesByType.Find(TEXT("questline_graph"));
+	TestNotNull(TEXT("The flat content table is stemmed 'content'"), Content);
+	TestNotNull(TEXT("A self-row table is synthesized"), Self);
+	TestTrue(TEXT("bSelfRowSynthesized marks that identity as ours, not the author's"), Bundle.bSelfRowSynthesized);
+	if (!Content || !Self) { Table->RemoveFromRoot(); return false; }
+
+	// Columns are the row struct's AUTHORED field names — the spelling reverse-apply must write back.
+	TestEqual(TEXT("One column per row-struct field"), Content->Columns.Num(), 4);
+	TestTrue(TEXT("Columns carry authored names"),
+		Content->Columns.Contains(TEXT("type"))   && Content->Columns.Contains(TEXT("label")) &&
+		Content->Columns.Contains(TEXT("amount")) && Content->Columns.Contains(TEXT("outcome")));
+
+	// Row.Key is the row NAME. This is the convention a CLAIM is expressed in, so reverse-apply addresses rows the same way.
+	const FQuestDataRow* BossRow = Content->Rows.FindByPredicate([](const FQuestDataRow& R){ return R.Key == TEXT("kill_boss"); });
+	const FQuestDataRow* TalkRow = Content->Rows.FindByPredicate([](const FQuestDataRow& R){ return R.Key == TEXT("talk_smith"); });
+	TestNotNull(TEXT("Row.Key is the row NAME"), BossRow);
+	TestNotNull(TEXT("Every row is read"), TalkRow);
+
+	if (BossRow)
+	{
+		const FQuestDataValue* Label  = BossRow->Cells.Find(TEXT("label"));
+		const FQuestDataValue* Amount = BossRow->Cells.Find(TEXT("amount"));
+		if (TestNotNull(TEXT("A string column produces a cell"), Label))
+		{
+			TestEqual(TEXT("A string field is Kind::String"), (int32)Label->Kind, (int32)EQuestDataValueKind::String);
+			TestEqual(TEXT("...carrying its value"), Label->StringForm, FString(TEXT("Kill the boss")));
+		}
+		// TYPED, not degraded. This arm has the FProperty in hand, so a number must NOT arrive as a String the way a
+		// text provider would deliver it — that difference is the whole reason the DataTable arm is not a format provider.
+		if (TestNotNull(TEXT("A numeric column produces a cell"), Amount))
+		{
+			TestEqual(TEXT("A numeric field is Kind::Number, not String"), (int32)Amount->Kind, (int32)EQuestDataValueKind::Number);
+			TestEqual(TEXT("...carrying its value"), Amount->StringForm, FString(TEXT("5")));
+		}
+	}
+
+	if (TalkRow)
+	{
+		const FQuestDataValue* Amount  = TalkRow->Cells.Find(TEXT("amount"));
+		const FQuestDataValue* Outcome = TalkRow->Cells.Find(TEXT("outcome"));
+		if (TestNotNull(TEXT("An at-default numeric field is still PRESENT as a cell"), Amount))
+		{
+			TestEqual(TEXT("...with Kind::Empty"), (int32)Amount->Kind, (int32)EQuestDataValueKind::Empty);
+		}
+		if (TestNotNull(TEXT("An unset tag field is present too"), Outcome))
+		{
+			TestEqual(TEXT("...and Empty"), (int32)Outcome->Kind, (int32)EQuestDataValueKind::Empty);
+		}
+	}
+
+	// The synthesized identity is the sanitized ASSET NAME — the analogue of the folder name a file source is read from.
+	if (Self->Rows.Num() == 1)
+	{
+		const FString Expected = FSimpleQuestEditorUtilities::SanitizeQuestlineTagSegment(Table->GetName());
+		TestEqual(TEXT("Self-row key is the sanitized asset name"), Self->Rows[0].Key, Expected);
+		TestEqual(TEXT("Self row declares the graph class"), Self->Rows[0].Get(TEXT("class")), FString(TEXT("QuestlineGraph")));
+		TestEqual(TEXT("Self row carries QuestlineID"), Self->Rows[0].Get(TEXT("QuestlineID")), Expected);
+	}
+	else
+	{
+		AddError(FString::Printf(TEXT("Expected exactly one synthesized self row, got %d"), Self->Rows.Num()));
+	}
+
+	// THE PAIRED KNOWN-BAD, matching this file's stated discipline: green is only trustworthy once the reader has gone red.
+	// An empty table must REFUSE rather than yield an empty bundle, which a planner would read as "delete everything".
+	UDataTable* EmptyTable = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_ResolverReadProbeEmpty"));
+	EmptyTable->RowStruct = FQuestResolverTestRow::StaticStruct();
+	EmptyTable->AddToRoot();
+
+	FQuestDataEndpoint EmptyEndpoint;
+	EmptyEndpoint.Kind  = EQuestEndpointKind::DataTable;
+	EmptyEndpoint.Table = TSoftObjectPtr<UDataTable>(EmptyTable);
+
+	FQuestDataBundle EmptyBundle;
+	FString EmptyError;
+	TestFalse(TEXT("Reading a table with no rows succeeds"), ReadEndpointBundle(EmptyEndpoint, EmptyBundle, EmptyError));
+	TestTrue(TEXT("...with a stated reason"), !EmptyError.IsEmpty());
+
+	EmptyTable->RemoveFromRoot();
+	Table->RemoveFromRoot();
+	return true;
+}
+
+// THE OUTBOUND PLANNER'S DISPOSITIONS. Territory here is not a policy the test configures - it is the incoming key set,
+// because reverse mapping keys every row by the node's claim. So this also pins the claim model itself: a row nothing
+// claims must be COUNTED and never entered, which is what stops a graph describing two rows from proposing anything
+// about the rest of a studio's table.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowPlanClaimsOnlyWhatItKeys,
+	"SimpleQuest.Resolver.RowPlanClaimsOnlyWhatItKeys", TestFlags)
+bool FQuestResolver_RowPlanClaimsOnlyWhatItKeys::RunTest(const FString& Parameters)
+{
+	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanProbe"));
+	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	Table->AddToRoot();
+
+	FQuestResolverTestRow Boss;
+	Boss.type  = TEXT("step");
+	Boss.label = TEXT("Slay the boss");
+	Table->AddRow(TEXT("kill_boss"), Boss);
+
+	FQuestResolverTestRow Patrol;
+	Patrol.type  = TEXT("step");
+	Patrol.label = TEXT("Walk the wall");
+	Table->AddRow(TEXT("patrol"), Patrol);
+
+	// Belongs to the studio. No node claims it, so the plan must not mention it beyond the count.
+	FQuestResolverTestRow Theirs;
+	Theirs.type  = TEXT("step");
+	Theirs.label = TEXT("Not ours");
+	Table->AddRow(TEXT("studio_only"), Theirs);
+
+	FQuestDataBundle Bundle;
+	FQuestDataTable Content;
+	AddRow(Content, TEXT("kill_boss"),  { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Kill the boss") } });
+	AddRow(Content, TEXT("patrol"),     { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Walk the wall") } });
+	AddRow(Content, TEXT("talk_smith"), { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Talk to the smith") } });
+	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
+
+	UQuestImportMapping* Mapping = MakeMapping();   // discriminator "type"; no bindings, so nothing can be unwritable
+
+	FQuestInPlacePlan Plan;
+	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
+
+	TestEqual(TEXT("The plan states which way it points"), (int32)Plan.Direction, (int32)EQuestPlanDirection::IntoTable);
+	TestTrue(TEXT("Nothing is refused"), Plan.Refusals.IsEmpty());
+	TestEqual(TEXT("One entry per claimed row, and only those"), Plan.Entries.Num(), 3);
+
+	// A row in the table that no node claims: counted, never entered. This is the whole territory rule in one assertion.
+	TestEqual(TEXT("An unclaimed row is counted"), Plan.UnclaimedRowCount, 1);
+	TestFalse(TEXT("The unclaimed row has a plan entry"),
+		Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("studio_only"); }));
+
+	const FQuestNodePlanEntry* Boss2   = Plan.Entries.FindByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("kill_boss"); });
+	const FQuestNodePlanEntry* Patrol2 = Plan.Entries.FindByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("patrol"); });
+	const FQuestNodePlanEntry* Smith   = Plan.Entries.FindByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("talk_smith"); });
+
+	if (TestNotNull(TEXT("A claimed row the table already has is an Update"), Boss2))
+	{
+		TestEqual(TEXT("...Update"), (int32)Boss2->Action, (int32)EQuestNodePlanAction::Update);
+		TestEqual(TEXT("...with exactly the differing cell"), Boss2->Changes.Num(), 1);
+		if (Boss2->Changes.Num() == 1)
+		{
+			TestEqual(TEXT("...naming the column"), Boss2->Changes[0].Property, FString(TEXT("label")));
+			TestEqual(TEXT("...showing what the table holds"), Boss2->Changes[0].CurrentText, FString(TEXT("Slay the boss")));
+		}
+	}
+	// A cell the graph and the table agree on is not a change. Without this, every apply would rewrite every row and
+	// "already matches" could never be said honestly.
+	if (TestNotNull(TEXT("A row that already agrees still plans"), Patrol2))
+	{
+		TestEqual(TEXT("...as an Update"), (int32)Patrol2->Action, (int32)EQuestNodePlanAction::Update);
+		TestEqual(TEXT("...carrying no changes"), Patrol2->Changes.Num(), 0);
+	}
+	if (TestNotNull(TEXT("A claimed row the table lacks is a Create"), Smith))
+	{
+		TestEqual(TEXT("...Create"), (int32)Smith->Action, (int32)EQuestNodePlanAction::Create);
+	}
+
+	// Columns the bundle never mentions are untouched: amount and outcome are absent from every row above, and the
+	// declare-versus-silence contract says a source that omits a property is not asserting anything about it.
+	TestTrue(TEXT("An omitted column produces no change anywhere"),
+		!Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& E)
+		{
+			return E.Changes.ContainsByPredicate([](const FQuestPropertyChange& C)
+			{
+				return C.Property == TEXT("amount") || C.Property == TEXT("outcome");
+			});
+		}));
+
+	Table->RemoveFromRoot();
+	return true;
+}
+
+// THE REFUSALS, because a planner that has stopped refusing looks exactly like one with nothing to refuse. Each case
+// here is a way an outbound write could quietly lose data in an asset we do not own.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowPlanRefusesUnwritableAndAmbiguous,
+	"SimpleQuest.Resolver.RowPlanRefusesUnwritableAndAmbiguous", TestFlags)
+bool FQuestResolver_RowPlanRefusesUnwritableAndAmbiguous::RunTest(const FString& Parameters)
+{
+	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanRefuseProbe"));
+	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	Table->AddToRoot();
+
+	FQuestResolverTestRow Boss;
+	Boss.type = TEXT("step");
+	Table->AddRow(TEXT("kill_boss"), Boss);
+
+	// A column the RECIPE binds that the destination has no field for. Inbound this is a warning - the graph ignores it.
+	// Outbound it is data loss into someone else's table, so it must refuse.
+	UQuestImportMapping* Mapping = MakeMapping();
+	AddBinding(*Mapping, TEXT("reward_gold"), TEXT("Amount"));
+
+	FQuestDataBundle Bundle;
+	FQuestDataTable Content;
+	AddRow(Content, TEXT("kill_boss"), { { TEXT("type"), TEXT("step") }, { TEXT("reward_gold"), TEXT("50") } });
+	// Two rows answering to one key: neither is planned, and neither claimant is picked by iteration order.
+	AddRow(Content, TEXT("twin"), { { TEXT("type"), TEXT("step") } });
+	AddRow(Content, TEXT("twin"), { { TEXT("type"), TEXT("step") } });
+	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
+
+	FQuestInPlacePlan Plan;
+	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
+
+	TestTrue(TEXT("A bound column with no destination field is refused"),
+		Plan.Refusals.ContainsByPredicate([](const FString& R){ return R.Contains(TEXT("reward_gold")); }));
+	TestTrue(TEXT("A duplicated key is reported ambiguous"), Plan.AmbiguousKeys.Contains(TEXT("twin")));
+	TestFalse(TEXT("A claimant of the duplicated key is planned"),
+		Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("twin"); }));
+
+	// A table with no row struct has no layout to write into at all - refused before any row is examined.
+	UDataTable* NoStruct = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanNoStruct"));
+	NoStruct->AddToRoot();
+	FQuestInPlacePlan StructlessPlan;
+	PlanQuestRowsIntoTable(Bundle, *NoStruct, *Mapping, StructlessPlan);
+	TestFalse(TEXT("A table with no row struct plans with no refusals"), StructlessPlan.Refusals.IsEmpty());
+	TestEqual(TEXT("...before planning anything"), StructlessPlan.Entries.Num(), 0);
+
+	// And the bundle-shape guard: no flat content table means reverse mapping never ran.
+	FQuestDataBundle Unmapped;
+	FQuestInPlacePlan UnmappedPlan;
+	PlanQuestRowsIntoTable(Unmapped, *Table, *Mapping, UnmappedPlan);
+	TestFalse(TEXT("A bundle with no content table plans with no refusals"), UnmappedPlan.Refusals.IsEmpty());
+
+	NoStruct->RemoveFromRoot();
+	Table->RemoveFromRoot();
+	return true;
+}
+
+// THE DISPATCH - which 67 green tests say nothing about, because nothing reached it. "Destination ownership picks the
+// verb" is the rule this entire direction rests on, and an operation that quietly took the FOLDER path with a table
+// endpoint would be indistinguishable from one that worked, right up until it wrote a marker into someone's content dir.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ExportPlansRatherThanWritesIntoATable,
+	"SimpleQuest.Resolver.ExportPlansRatherThanWritesIntoATable", TestFlags)
+bool FQuestResolver_ExportPlansRatherThanWritesIntoATable::RunTest(const FString& Parameters)
+{
+	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+
+	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_ExportDispatchProbe"));
+	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	Table->AddToRoot();
+
+	FQuestResolverTestRow Theirs;
+	Theirs.type  = TEXT("step");
+	Theirs.label = TEXT("Not ours");
+	Table->AddRow(TEXT("studio_only"), Theirs);
+
+	FQuestExportRequest Request;
+	Request.Graph          = Graph;
+	Request.Endpoint.Kind  = EQuestEndpointKind::DataTable;
+	Request.Endpoint.Table = TSoftObjectPtr<UDataTable>(Table);
+
+	// WITHOUT a recipe. A canonical export writes OUR vocabulary, which is not a destination column set - refused up
+	// front rather than discovered one unmatched column at a time.
+	{
+		FQuestExportOutcome Out;
+		TestFalse(TEXT("A table destination with no Mapping succeeds"), QuestExport_Run(Request, Out));
+		TestFalse(TEXT("The refused run reports that it exported"), Out.bExported);
+		TestFalse(TEXT("The refused run reports that it planned"), Out.bPlanned);
+		TestTrue(TEXT("...with a reason naming the Mapping"), Out.Error.Contains(TEXT("Mapping")));
+	}
+
+	// WITH one. The same call now PLANS, and must not fall through to folders, ownership markers and staged replacement.
+	{
+		Request.Mapping = MakeMapping();
+
+		FQuestExportOutcome Out;
+		TestTrue(TEXT("A table destination with a Mapping succeeds"), QuestExport_Run(Request, Out));
+		TestTrue(TEXT("...error-free"), Out.Error.IsEmpty());
+		TestTrue(TEXT("...having PLANNED"), Out.bPlanned);
+		TestFalse(TEXT("The table run reports that it exported"), Out.bExported);
+		TestEqual(TEXT("The plan states its direction"), (int32)Out.RowPlan.Direction, (int32)EQuestPlanDirection::IntoTable);
+
+		// Filed under the QUESTLINE. The broker holds one record per questline and the panel finds by the asset it is
+		// open on, so a plan keyed to the table is a plan nothing ever looks for.
+		TestEqual(TEXT("The plan is filed under the questline"), Out.RowPlan.TargetAssetPath, Graph->GetPathName());
+
+		// And still says which table it would write into. The two paths are easy to conflate precisely because one of them
+		// is absent by default, so assert them as a PAIR - a destination silently equal to the questline passes neither.
+		TestEqual(TEXT("...while naming the table it writes into"), Out.RowPlan.DestinationAssetPath, Table->GetPathName());
+
+		// The studio's row is theirs. Counted, never entered - the territory rule, reached through the real operation
+		// rather than by calling the planner directly.
+		TestTrue(TEXT("An unclaimed row is counted"), Out.RowPlan.UnclaimedRowCount >= 1);
+		TestFalse(TEXT("The unclaimed row has a plan entry"), Out.RowPlan.Entries.ContainsByPredicate(
+			[](const FQuestNodePlanEntry& E){ return E.Key == TEXT("studio_only"); }));
+
+		// Proof the folder arm never ran: OutDir is assigned below the dispatch, so it can only be set if we fell through.
+		TestTrue(TEXT("No export folder was resolved"), Out.OutDir.IsEmpty());
+		TestEqual(TEXT("No files were written"), Out.FilesWritten, 0);
+	}
+
+	Table->RemoveFromRoot();
+	return true;
+}
+
+// APPLY WRITES WHAT THE PLAN NAMES AND NOTHING ELSE. The declare-versus-silence contract reaching into an asset we do
+// not own: a field the source never mentioned must survive untouched, and a created row must hold the STRUCT's defaults
+// rather than whatever the allocation contained.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyWritesOnlyWhatThePlanNames,
+	"SimpleQuest.Resolver.RowApplyWritesOnlyWhatThePlanNames", TestFlags)
+bool FQuestResolver_RowApplyWritesOnlyWhatThePlanNames::RunTest(const FString& Parameters)
+{
+	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowApplyProbe"), RF_Transactional);
+	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	Table->AddToRoot();
+
+	FQuestResolverTestRow Boss;
+	Boss.type   = TEXT("step");
+	Boss.label  = TEXT("Slay the boss");
+	Boss.amount = 7;                       // never mentioned by the source below - must survive
+	Table->AddRow(TEXT("kill_boss"), Boss);
+
+	FQuestDataBundle Bundle;
+	FQuestDataTable Content;
+	AddRow(Content, TEXT("kill_boss"),  { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Kill the boss") } });
+	AddRow(Content, TEXT("talk_smith"), { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Talk to the smith") } });
+	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
+
+	UQuestImportMapping* Mapping = MakeMapping();
+
+	FQuestInPlacePlan Plan;
+	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
+
+	TMap<FString, const FQuestDataRow*> RowsByKey;
+	for (const FQuestDataRow& R : Bundle.TablesByType[TEXT("content")].Rows) { RowsByKey.Add(R.Key, &R); }
+
+	FQuestApplyResult Result;
+	ApplyQuestRowPlan(*Table, Plan, RowsByKey, Result);
+
+	TestFalse(TEXT("The apply refuses a clean plan"), Result.bRefused);
+	TestEqual(TEXT("One row was created"), Result.EntitiesCreated, 1);
+	TestTrue(TEXT("Something was written"), Result.ChangedAnything());
+
+	FQuestResolverTestRow* Updated = Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"), TEXT("test"), false);
+	if (TestNotNull(TEXT("The updated row is still there"), Updated))
+	{
+		TestEqual(TEXT("The named cell was written"), Updated->label, FString(TEXT("Kill the boss")));
+		// The whole point. A source that says nothing about a field is not asserting that it should be cleared.
+		TestEqual(TEXT("A field the source never mentioned is untouched"), Updated->amount, 7);
+	}
+
+	FQuestResolverTestRow* Created = Table->FindRow<FQuestResolverTestRow>(TEXT("talk_smith"), TEXT("test"), false);
+	if (TestNotNull(TEXT("The created row exists"), Created))
+	{
+		TestEqual(TEXT("...carrying what the source gave it"), Created->label, FString(TEXT("Talk to the smith")));
+		// Seeded from FStructOnScope, so an unmentioned field holds the struct default rather than allocation garbage.
+		TestEqual(TEXT("...and struct defaults for everything else"), Created->amount, 0);
+	}
+
+	Table->RemoveFromRoot();
+	return true;
+}
+
+
+// UNDO RESTORES THE TABLE. This exists for exactly one line of the applier: Modify() BEFORE the write rather than after.
+// The transaction buffer snapshots at the moment Modify is called, so the wrong order records the already-changed state
+// and undo silently restores nothing - which is the live defect in ApplyTagRenamesToLoadedAssets. No other assertion in
+// this file would notice a regression putting it back.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyUndoRestoresTheTable,
+	"SimpleQuest.Resolver.RowApplyUndoRestoresTheTable", TestFlags)
+bool FQuestResolver_RowApplyUndoRestoresTheTable::RunTest(const FString& Parameters)
+{
+	if (!GEditor) { AddError(TEXT("No GEditor - this test cannot verify undo, rather than passing vacuously.")); return false; }
+
+	// RF_Transactional is load-bearing: without it Modify() records nothing and every assertion below would pass for
+	// the wrong reason. MakeTransientQuestlineGraph flags its EdGraph the same way.
+	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowApplyUndoProbe"), RF_Transactional);
+	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	Table->AddToRoot();
+
+	FQuestResolverTestRow Boss;
+	Boss.type  = TEXT("step");
+	Boss.label = TEXT("Slay the boss");
+	Table->AddRow(TEXT("kill_boss"), Boss);
+
+	FQuestDataBundle Bundle;
+	FQuestDataTable Content;
+	AddRow(Content, TEXT("kill_boss"), { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Kill the boss") } });
+	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
+
+	UQuestImportMapping* Mapping = MakeMapping();
+	FQuestInPlacePlan Plan;
+	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
+
+	TMap<FString, const FQuestDataRow*> RowsByKey;
+	for (const FQuestDataRow& R : Bundle.TablesByType[TEXT("content")].Rows) { RowsByKey.Add(R.Key, &R); }
+
+	{
+		// The CALLER owns the transaction - the applier deliberately opens none, so this mirrors what the toolkit does.
+		FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestTests", "RowApplyUndo", "Write rows"));
+		FQuestApplyResult Result;
+		ApplyQuestRowPlan(*Table, Plan, RowsByKey, Result);
+		TestTrue(TEXT("The apply wrote something"), Result.ChangedAnything());
+	}
+
+	// Asserted BEFORE the undo so the test cannot pass by nothing having happened in the first place.
+	FQuestResolverTestRow* AfterApply = Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"), TEXT("test"), false);
+	if (!TestNotNull(TEXT("The row survives the apply"), AfterApply)) { Table->RemoveFromRoot(); return false; }
+	TestEqual(TEXT("The apply changed the value"), AfterApply->label, FString(TEXT("Kill the boss")));
+
+	TestTrue(TEXT("The transaction can be undone"), GEditor->UndoTransaction());
+
+	// FindRow again rather than reusing the pointer: undo restores the row map wholesale, so the old allocation is gone.
+	FQuestResolverTestRow* AfterUndo = Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"), TEXT("test"), false);
+	if (TestNotNull(TEXT("The row is back after undo"), AfterUndo))
+	{
+		TestEqual(TEXT("Undo restored the original value"), AfterUndo->label, FString(TEXT("Slay the boss")));
+	}
+
+	Table->RemoveFromRoot();
+	return true;
+}
+
+
+// A PLAN CARRYING REFUSALS WRITES NOTHING AT ALL. Half-applying a description already known to be incomplete is the one
+// outcome that leaves a studio's table in a state no one planned.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyRefusesWholesale,
+	"SimpleQuest.Resolver.RowApplyRefusesWholesale", TestFlags)
+bool FQuestResolver_RowApplyRefusesWholesale::RunTest(const FString& Parameters)
+{
+	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowApplyRefuseProbe"), RF_Transactional);
+	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
+	Table->AddToRoot();
+
+	FQuestResolverTestRow Boss;
+	Boss.type  = TEXT("step");
+	Boss.label = TEXT("Slay the boss");
+	Table->AddRow(TEXT("kill_boss"), Boss);
+
+	// A bound column the destination has no field for - the planner refuses, so the apply must decline everything,
+	// including the perfectly writable 'label' change sitting in the same plan.
+	UQuestImportMapping* Mapping = MakeMapping();
+	AddBinding(*Mapping, TEXT("reward_gold"), TEXT("Amount"));
+
+	FQuestDataBundle Bundle;
+	FQuestDataTable Content;
+	AddRow(Content, TEXT("kill_boss"), { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Kill the boss") },
+										 { TEXT("reward_gold"), TEXT("50") } });
+	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
+
+	FQuestInPlacePlan Plan;
+	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
+	TestFalse(TEXT("The plan has no refusals"), Plan.Refusals.IsEmpty());
+
+	TMap<FString, const FQuestDataRow*> RowsByKey;
+	for (const FQuestDataRow& R : Bundle.TablesByType[TEXT("content")].Rows) { RowsByKey.Add(R.Key, &R); }
+
+	FQuestApplyResult Result;
+	ApplyQuestRowPlan(*Table, Plan, RowsByKey, Result);
+
+	TestTrue(TEXT("The apply refuses"), Result.bRefused);
+	TestFalse(TEXT("The refused apply changed something"), Result.ChangedAnything());
+
+	FQuestResolverTestRow* Untouched = Table->FindRow<FQuestResolverTestRow>(TEXT("kill_boss"), TEXT("test"), false);
+	if (TestNotNull(TEXT("The row is still there"), Untouched))
+	{
+		TestEqual(TEXT("...exactly as it was"), Untouched->label, FString(TEXT("Slay the boss")));
+	}
+
+	Table->RemoveFromRoot();
+	return true;
+}
+
+// THE AUTHORED-NAME PATH, which every other test in this file is structurally incapable of reaching. FQuestResolverTestRow
+// is NATIVE, and for a C++ struct GetAuthoredNameForField and GetFName are identical - so a resolver that looked columns
+// up by the wrong one passed the entire suite and was caught only by a hand-run against the single UserDefinedStruct
+// fixture in the repo. That fixture is untracked and cannot be regenerated. This is its replacement.
+//
+// A Blueprint-authored struct mangles member names with a GUID suffix ("label_2_A1B2..."), while every bundle column
+// carries the AUTHORED name. The failure mode is silent: a miss reads as "this column matches no property", which is a
+// legitimate thing to say about a column that genuinely has none - so the differ compared NOTHING and reported no
+// changes, which looks exactly like agreement.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ColumnsResolveByAuthoredNameOnBlueprintStructs,
+	"SimpleQuest.Resolver.ColumnsResolveByAuthoredNameOnBlueprintStructs", TestFlags)
+bool FQuestResolver_ColumnsResolveByAuthoredNameOnBlueprintStructs::RunTest(const FString& Parameters)
+{
+	UUserDefinedStruct* Struct = FStructureEditorUtils::CreateUserDefinedStruct(
+		GetTransientPackage(), TEXT("S_ResolverAuthoredNameProbe"), RF_Transient);
+	if (!TestNotNull(TEXT("A Blueprint struct can be created"), Struct)) { return false; }
+	Struct->AddToRoot();
+
+	FEdGraphPinType StringType;
+	StringType.PinCategory = UEdGraphSchema_K2::PC_String;
+	TestTrue(TEXT("A string member can be added"), FStructureEditorUtils::AddVariable(Struct, StringType));
+
+	// Found by TYPE rather than by name, so this depends on nothing about how UE names a fresh member.
+	FStrProperty* StringProp = nullptr;
+	for (TFieldIterator<FProperty> It(Struct); It; ++It)
+	{
+		if (FStrProperty* S = CastField<FStrProperty>(*It)) { StringProp = S; break; }
+	}
+	if (!TestNotNull(TEXT("The string member is reflected"), StringProp)) { Struct->RemoveFromRoot(); return false; }
+
+	const FString Authored = Struct->GetAuthoredNameForField(StringProp);
+
+	// THE FIXTURE'S OWN PRECONDITION, asserted rather than assumed. If UE ever stops mangling, every assertion below
+	// would still pass while testing nothing at all - which is precisely the failure this test exists to prevent.
+	if (!TestNotEqual(TEXT("A Blueprint struct's property name differs from its authored name"),
+		StringProp->GetName(), Authored))
+	{
+		AddError(TEXT("This fixture no longer exhibits the divergence it was built to cover - the test is inert, not passing."));
+		Struct->RemoveFromRoot();
+		return false;
+	}
+
+	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_AuthoredNameProbe"), RF_Transactional);
+	Table->RowStruct = Struct;
+	Table->AddToRoot();
+
+	{
+		FStructOnScope Seed(Struct);
+		StringProp->SetPropertyValue(StringProp->ContainerPtrToValuePtr<void>(Seed.GetStructMemory()), TEXT("before"));
+		Table->AddRow(TEXT("r_one"), Seed.GetStructMemory(), Struct);
+	}
+
+	// The bundle names its column the way a SOURCE does - the authored name. Resolving that against the struct is the
+	// whole behaviour under test.
+	FQuestDataBundle Bundle;
+	FQuestDataTable Content;
+	FQuestDataRow Row;
+	Row.Key = TEXT("r_one");
+	Row.Cells.Add(Authored, FQuestDataValue::MakeString(TEXT("after")));
+	Content.Columns.Add(Authored);
+	Content.Rows.Add(MoveTemp(Row));
+	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
+
+	UQuestImportMapping* Mapping = MakeMapping();
+
+	FQuestInPlacePlan Plan;
+	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
+
+	TestTrue(TEXT("Nothing is refused"), Plan.Refusals.IsEmpty());
+	// The bug's signature was a WARNING here plus zero changes. Both halves are asserted: an unmatched column would
+	// warn, and comparing nothing would report no change.
+	TestTrue(TEXT("No column is reported unmatched"), Plan.Warnings.IsEmpty());
+	if (TestEqual(TEXT("The row is planned"), Plan.Entries.Num(), 1))
+	{
+		TestEqual(TEXT("...as an Update"), (int32)Plan.Entries[0].Action, (int32)EQuestNodePlanAction::Update);
+		if (TestEqual(TEXT("...with the differing cell detected"), Plan.Entries[0].Changes.Num(), 1))
+		{
+			TestEqual(TEXT("...named by its AUTHORED name"), Plan.Entries[0].Changes[0].Property, Authored);
+			TestEqual(TEXT("...showing what the table holds"), Plan.Entries[0].Changes[0].CurrentText, FString(TEXT("before")));
+		}
+	}
+
+	// And the applier resolves the same way - it had the identical bug in both of its loops.
+	TMap<FString, const FQuestDataRow*> RowsByKey;
+	for (const FQuestDataRow& R : Bundle.TablesByType[TEXT("content")].Rows) { RowsByKey.Add(R.Key, &R); }
+
+	FQuestApplyResult Result;
+	ApplyQuestRowPlan(*Table, Plan, RowsByKey, Result);
+	TestEqual(TEXT("The write lands"), Result.PropertiesWritten, 1);
+
+	if (uint8* const* Written = Table->GetRowMap().Find(TEXT("r_one")))
+	{
+		TestEqual(TEXT("...into the mangled property behind the authored name"),
+			StringProp->GetPropertyValue(StringProp->ContainerPtrToValuePtr<void>(*Written)), FString(TEXT("after")));
+	}
+
+	Table->RemoveFromRoot();
+	Struct->RemoveFromRoot();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_EdgeQualifierResolvesToPin, "SimpleQuest.Resolver.Plan.EdgeQualifierResolvesToPin", TestFlags)
+bool FQuestResolver_EdgeQualifierResolvesToPin::RunTest(const FString& Parameters)
+{
+	/**
+	 * A qualifier is a SELECTOR, not a value. A source authors "activates()" meaning "this node's primary forward pin",
+	 * while an edge read back off the graph carries that pin's actual name - so a clean re-import used to report every
+	 * wire-bound edge as both a removal and an addition. The two must resolve to the same pin before being compared.
+	 * The live edge is built from the pin the node ACTUALLY has rather than from a literal: hard-coding the name would
+	 * make this test agree with a future rename instead of noticing it.
+	 */
+	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UEdGraph* Root = Graph->QuestlineEdGraph;
+
+	UQuestlineNode_Step* From = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
+	From->QuestGuid = FGuid::NewGuid();
+	Root->AddNode(From);
+	From->PostPlacedNewNode();
+	From->AllocateDefaultPins();
+
+	UQuestlineNode_Step* To = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
+	To->QuestGuid = FGuid::NewGuid();
+	Root->AddNode(To);
+	To->PostPlacedNewNode();
+	To->AllocateDefaultPins();
+
+	const UEdGraphPin* Forward = nullptr;
+	for (const UEdGraphPin* Pin : From->Pins)
+	{
+		if (Pin && Pin->Direction == EGPD_Output && Pin->PinType.PinCategory == TEXT("QuestActivation")) { Forward = Pin; break; }
+	}
+	TestNotNull(TEXT("A content node has a forward activation pin"), Forward);
+	if (!Forward) { return false; }
+
+	const FString FromKey = From->QuestGuid.ToString(EGuidFormats::Digits);
+	const FString ToKey   = To->QuestGuid.ToString(EGuidFormats::Digits);
+
+	TMap<FString, FString> GuidByKey;
+	GuidByKey.Add(FromKey, FromKey);
+	GuidByKey.Add(ToKey, ToKey);
+
+	TMap<FString, const UQuestlineNodeBase*> NodeByGuid;
+	NodeByGuid.Add(FromKey, From);
+	NodeByGuid.Add(ToKey, To);
+
+	const TArray<FQuestDataEdge> Live = { { FromKey, FString::Printf(TEXT("activates(%s)"), *Forward->PinName.ToString()), ToKey } };
+
+	TArray<FQuestDataEdge> Added, Removed;
+	const TArray<FQuestDataEdge> Unqualified = { { FromKey, TEXT("activates()"), ToKey } };
+	CompareQuestEdges(Unqualified, Live, GuidByKey, NodeByGuid, Added, Removed);
+	TestEqual(TEXT("An unqualified selector matches the pin it selects, not a literal empty name"), Added.Num(), 0);
+	TestEqual(TEXT("...and reports no removal either"), Removed.Num(), 0);
+
+	// THE DETECTOR HAS TO FAIL ON KNOWN-BAD or the clean result above proves only that the differ went quiet. A wire
+	// that genuinely moved must still report, through the same resolution path that just made an unchanged one silent.
+	Added.Reset(); Removed.Reset();
+	const TArray<FQuestDataEdge> Rewired = { { FromKey, TEXT("activates()"), TEXT("somewhere_else") } };
+	CompareQuestEdges(Rewired, Live, GuidByKey, NodeByGuid, Added, Removed);
+	TestEqual(TEXT("A real rewire is still one addition"), Added.Num(), 1);
+	TestEqual(TEXT("...and one removal"), Removed.Num(), 1);
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_EdgeQualifierMatchesOutcomeLabel, "SimpleQuest.Resolver.Plan.EdgeQualifierMatchesOutcomeLabel", TestFlags)
+bool FQuestResolver_EdgeQualifierMatchesOutcomeLabel::RunTest(const FString& Parameters)
+{
+	/**
+	 * An outcome pin's NAME is the full gameplay tag, but a studio authors - and the mapping panel offers - the
+	 * namespace-stripped label. The differ has to see those as the same wire or a clean re-import reports every
+	 * outcome edge as a removal and an addition.
+	 * The pin is created directly rather than through a Step: outcome pins are discovered from an objective
+	 * BLUEPRINT's K2 nodes, so a real Step needs a content asset, while what the resolver actually reads is just a
+	 * QuestOutcome output pin whose FName is a tag. This builds that exact shape with no asset in the way.
+	 */
+	UQuestlineGraph* Graph = MakeTransientQuestlineGraph();
+	UEdGraph* Root = Graph->QuestlineEdGraph;
+
+	UQuestlineNode_Step* From = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
+	From->QuestGuid = FGuid::NewGuid();
+	Root->AddNode(From);
+	From->PostPlacedNewNode();
+	From->AllocateDefaultPins();
+
+	UQuestlineNode_Step* To = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
+	To->QuestGuid = FGuid::NewGuid();
+	Root->AddNode(To);
+	To->PostPlacedNewNode();
+	To->AllocateDefaultPins();
+
+	const FName OutcomeTag(TEXT("SimpleQuest.Outcome.Solved"));
+	const UEdGraphPin* OutcomePin = From->CreatePin(EGPD_Output, TEXT("QuestOutcome"), OutcomeTag);
+	TestNotNull(TEXT("The outcome pin was created"), OutcomePin);
+	if (!OutcomePin) { return false; }
+
+	// The authored form, derived the way the mapping panel derives it. The inequality below is not decoration: if the
+	// label ever equalled the pin name, this test would silently be exercising the EXACT-NAME branch and proving
+	// nothing about the case it exists for.
+	const FString AuthoredLabel = FSimpleQuestEditorUtilities::GetOutcomeLabel(OutcomeTag).ToString();
+	TestNotEqual(TEXT("The authored label really does differ from the pin name"), AuthoredLabel, OutcomeTag.ToString());
+
+	const FString FromKey = From->QuestGuid.ToString(EGuidFormats::Digits);
+	const FString ToKey   = To->QuestGuid.ToString(EGuidFormats::Digits);
+
+	TMap<FString, FString> GuidByKey;
+	GuidByKey.Add(FromKey, FromKey);
+	GuidByKey.Add(ToKey, ToKey);
+
+	TMap<FString, const UQuestlineNodeBase*> NodeByGuid;
+	NodeByGuid.Add(FromKey, From);
+	NodeByGuid.Add(ToKey, To);
+
+	const TArray<FQuestDataEdge> Live     = { { FromKey, FString::Printf(TEXT("outcome(%s)"), *OutcomeTag.ToString()), ToKey } };
+	const TArray<FQuestDataEdge> Authored = { { FromKey, FString::Printf(TEXT("outcome(%s)"), *AuthoredLabel),        ToKey } };
+
+	TArray<FQuestDataEdge> Added, Removed;
+	CompareQuestEdges(Authored, Live, GuidByKey, NodeByGuid, Added, Removed);
+	TestEqual(TEXT("A label-form outcome edge matches the full-tag pin it names"), Added.Num(), 0);
+	TestEqual(TEXT("...and reports no removal either"), Removed.Num(), 0);
+
+	// Known-bad: a label naming no pin on this node must NOT quietly match. Without this the test passes just as well
+	// against a differ that resolved everything to nothing.
+	Added.Reset(); Removed.Reset();
+	const TArray<FQuestDataEdge> Wrong = { { FromKey, TEXT("outcome(Nonexistent)"), ToKey } };
+	CompareQuestEdges(Wrong, Live, GuidByKey, NodeByGuid, Added, Removed);
+	TestEqual(TEXT("An outcome naming no pin is still an addition"), Added.Num(), 1);
+	TestEqual(TEXT("...and the real edge is still a removal"), Removed.Num(), 1);
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_MixedClassChildrenKeepIndexOrder, "SimpleQuest.Resolver.Reattach.MixedClassChildrenKeepIndexOrder", TestFlags)
+bool FQuestResolver_MixedClassChildrenKeepIndexOrder::RunTest(const FString& Parameters)
+{
+	/**
+	 * Every instanced-child fixture in this suite until now used exactly ONE element, so the ordering path was never
+	 * exercised at all. Reward order is GRANT ORDER - the codebase's own note calls it the one compiled ordering that
+	 * is semantics rather than noise - so a rebuild that returns the right children in the wrong sequence is a real
+	 * defect that nothing here could see.
+	 * The rows are declared OUT OF ORDER and spread across three per-class tables, which is exactly how they land on
+	 * disk: a child row is filed under its own class's stem, so a three-element mixed array is three files. If the
+	 * rebuild followed row-encounter order rather than the bracket index, this test fails.
+	 */
+	UQuestlineNode_Reward* Owner = NewObject<UQuestlineNode_Reward>(GetTransientPackage());
+
+	FQuestDataBundle Bundle;
+	{
+		FQuestDataTable Loot;
+		AddRow(Loot, TEXT("n_reward/Rewards[2]"), { { TEXT("class"), TEXT("LootTableReward") }, { TEXT("RollCount"), TEXT("7") } });
+		Bundle.TablesByType.Add(TEXT("loot_table_reward"), MoveTemp(Loot));
+
+		FQuestDataTable Xp;
+		AddRow(Xp, TEXT("n_reward/Rewards[0]"), { { TEXT("class"), TEXT("XPReward") }, { TEXT("Amount"), TEXT("11") } });
+		Bundle.TablesByType.Add(TEXT("xp_reward"), MoveTemp(Xp));
+
+		FQuestDataTable Amount;
+		AddRow(Amount, TEXT("n_reward/Rewards[1]"), { { TEXT("class"), TEXT("AmountReward") }, { TEXT("Amount"), TEXT("22") } });
+		Bundle.TablesByType.Add(TEXT("amount_reward"), MoveTemp(Amount));
+	}
+
+	TSet<FString> Consumed;
+	TArray<FString> Warnings;
+	ReattachQuestInstancedChildren(Owner, TEXT("n_reward"), Bundle, Consumed, Warnings);
+
+	TestEqual(TEXT("All three declared children were rebuilt"), Owner->Rewards.Num(), 3);
+	if (Owner->Rewards.Num() != 3) { return false; }
+
+	// Class AND value at each slot: class alone would pass if two same-class children swapped.
+	const UXPReward* First = Cast<UXPReward>(Owner->Rewards[0].Get());
+	const UAmountReward* Second = Cast<UAmountReward>(Owner->Rewards[1].Get());
+	const ULootTableReward* Third = Cast<ULootTableReward>(Owner->Rewards[2].Get());
+
+	TestNotNull(TEXT("Index 0 is the XP reward declared as [0]"), First);
+	TestNotNull(TEXT("Index 1 is the amount reward declared as [1]"), Second);
+	TestNotNull(TEXT("Index 2 is the loot reward declared as [2]"), Third);
+	if (First)  { TestEqual(TEXT("...carrying its own restored value"), ReadIntProperty(First,  TEXT("Amount")),     11); }
+	if (Second) { TestEqual(TEXT("...carrying its own restored value"), ReadIntProperty(Second, TEXT("Amount")), 22); }
+	if (Third)  { TestEqual(TEXT("...carrying its own restored value"), ReadIntProperty(Third,  TEXT("RollCount")),   7); }
+
+	TestEqual(TEXT("Every child row was consumed"), Consumed.Num(), 3);
+	TestEqual(TEXT("No warnings on a well-formed rebuild"), Warnings.Num(), 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ChildIndicesSortNumerically, "SimpleQuest.Resolver.Reattach.ChildIndicesSortNumerically", TestFlags)
+bool FQuestResolver_ChildIndicesSortNumerically::RunTest(const FString& Parameters)
+{
+	/**
+	 * TWELVE elements, because the bug only appears past ten. Child keys are text, and sorted as text "[10]" lands
+	 * before "[1]" - ']' is 0x5D, '0' is 0x30 - so a lexicographic order puts the whole teens block in the middle of
+	 * the single digits. The reattach parses the bracket to an int and sorts numerically; this is the test that can
+	 * tell those two apart, and no existing fixture has more than one element to tell them apart WITH.
+	 * Declared shuffled so the sort has to do work rather than accidentally agreeing with insertion order.
+	 */
+	UQuestlineNode_Reward* Owner = NewObject<UQuestlineNode_Reward>(GetTransientPackage());
+
+	static constexpr int32 Count = 12;
+	const int32 DeclareOrder[Count] = { 10, 3, 11, 0, 7, 1, 9, 4, 2, 8, 5, 6 };
+
+	FQuestDataBundle Bundle;
+	FQuestDataTable Xp;
+	for (int32 i = 0; i < Count; ++i)
+	{
+		// Amount == the element's own index, so a wrong ORDER is visible as a wrong VALUE at that slot.
+		const FString Key    = FString::Printf(TEXT("n_reward/Rewards[%d]"), DeclareOrder[i]);
+		const FString Amount = FString::FromInt(DeclareOrder[i]);
+		AddRow(Xp, *Key, { { TEXT("class"), TEXT("XPReward") }, { TEXT("Amount"), *Amount } });
+	}
+	Bundle.TablesByType.Add(TEXT("xp_reward"), MoveTemp(Xp));
+
+	TSet<FString> Consumed;
+	TArray<FString> Warnings;
+	ReattachQuestInstancedChildren(Owner, TEXT("n_reward"), Bundle, Consumed, Warnings);
+
+	TestEqual(TEXT("All twelve children were rebuilt"), Owner->Rewards.Num(), Count);
+	if (Owner->Rewards.Num() != Count) { return false; }
+
+	for (int32 i = 0; i < Count; ++i)
+	{
+		const UXPReward* At = Cast<UXPReward>(Owner->Rewards[i].Get());
+		if (!At) { AddError(FString::Printf(TEXT("Slot %d is not an XPReward"), i)); continue; }
+		TestEqual(*FString::Printf(TEXT("Slot %d holds the child declared as [%d]"), i, i), ReadIntProperty(At, TEXT("Amount")), i);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RefusesDuplicateChildKey, "SimpleQuest.Resolver.Validate.RefusesDuplicateChildKey", TestFlags)
+bool FQuestResolver_RefusesDuplicateChildKey::RunTest(const FString& Parameters)
+{
+	/**
+	 * THE KNOWN-BAD FOR THE DUPLICATE-KEY GUARD. Child keys carry an array index minted from the live array length, so
+	 * two branches each appending one reward both mint Rewards[1] - and because a child row is filed under its own
+	 * CLASS, those two rows land in different files with no textual overlap for a merge to conflict on. The merge is
+	 * clean and the corpus is wrong.
+	 * Left unguarded the import does not fail: FindQuestChildRow returns the first key match while walking a TMap, so
+	 * one reward is built TWICE and the other never, with the array length coincidentally correct.
+	 */
+	FQuestDataBundle Bundle;
+
+	FQuestDataTable Self;
+	AddRow(Self, TEXT("TestLine"), { { TEXT("class"), TEXT("QuestlineGraph") } });
+	Bundle.TablesByType.Add(TEXT("questline_graph"), MoveTemp(Self));
+
+	// The SAME key in two per-class tables - the exact shape two independent appends produce.
+	FQuestDataTable Xp;
+	AddRow(Xp, TEXT("n_reward/Rewards[1]"), { { TEXT("class"), TEXT("XPReward") } });
+	Bundle.TablesByType.Add(TEXT("xp_reward"), MoveTemp(Xp));
+
+	FQuestDataTable Amount;
+	AddRow(Amount, TEXT("n_reward/Rewards[1]"), { { TEXT("class"), TEXT("AmountReward") } });
+	Bundle.TablesByType.Add(TEXT("amount_reward"), MoveTemp(Amount));
+
+	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
+	TSet<FString> AllRowKeys;
+	FString Error;
+	const bool bValid = QuestBundle_Validate(Bundle, NodeRowsByKey, AllRowKeys, Error);
+
+	TestFalse(TEXT("Two rows claiming one key validate"), bValid);
+	TestTrue(TEXT("...and the refusal names the offending key"), Error.Contains(TEXT("n_reward/Rewards[1]")));
+	return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ExportMarkerCarriesItsRecipe, "SimpleQuest.Resolver.Export.MarkerCarriesRecipe", TestFlags)
+bool FQuestResolver_ExportMarkerCarriesItsRecipe::RunTest(const FString& Parameters)
+{
+	// The marker is a COMMITTED file that a reader arriving with nothing but the folder has to understand - a build server,
+	// a batch validator, a teammate's checkout. It had no coverage at all until this, which is a poor state for a format
+	// that lives in other people's repositories and is about to gain a field.
+	const FString Dir = FPaths::ProjectIntermediateDir() / TEXT("QuestResolverTests") / TEXT("ExportMarker");
+	IFileManager::Get().DeleteDirectory(*Dir, /*RequireExists*/ false, /*Tree*/ true);
+	IFileManager::Get().MakeDirectory(*Dir, /*Tree*/ true);
+
+	// ROUND TRIP - everything written comes back, the recipe included.
+	FQuestExportMarker Written;
+	Written.Format      = TEXT("TSV");
+	Written.SourceAsset = TEXT("/Game/Quests/QL_Thing.QL_Thing");
+	Written.Mapping     = TEXT("/Game/Quests/DA_Recipe.DA_Recipe");
+	Written.Files       = { TEXT("content.tsv"), TEXT("edges.tsv") };
+	TestTrue(TEXT("Marker written"), WriteQuestExportMarker(Dir, Written));
+
+	FQuestExportMarker ReadBack;
+	TestTrue(TEXT("Marker read"), ReadQuestExportMarker(Dir, ReadBack));
+	TestEqual(TEXT("The format survives"),      ReadBack.Format,       Written.Format);
+	TestEqual(TEXT("The source asset survives"), ReadBack.SourceAsset, Written.SourceAsset);
+	TestEqual(TEXT("The Mapping survives"),       ReadBack.Mapping,     Written.Mapping);
+	TestEqual(TEXT("The file list survives"),    ReadBack.Files.Num(), Written.Files.Num());
+	TestTrue(TEXT("An export claims its folder"), ReadBack.bOwned);
+
+	// A HAND-PLACED marker: provenance without ownership. This is the case the field exists for - a corpus we did not
+	// write, describing itself so a reader can find it, while refusing to be overwritten.
+	FQuestExportMarker Disclaimed = Written;
+	Disclaimed.bOwned = false;
+	TestTrue(TEXT("Disclaimed marker written"), WriteQuestExportMarker(Dir, Disclaimed));
+	FQuestExportMarker DisclaimedBack;
+	TestTrue(TEXT("Disclaimed marker read"), ReadQuestExportMarker(Dir, DisclaimedBack));
+	TestFalse(TEXT("A disclaimed folder reads back as owned"), DisclaimedBack.bOwned);
+	TestEqual(TEXT("...while still naming its questline"), DisclaimedBack.SourceAsset, Written.SourceAsset);
+	TestEqual(TEXT("...and its Mapping"),                   DisclaimedBack.Mapping,     Written.Mapping);
+
+	// A CANONICAL export names no recipe, and blank has to come back blank rather than be guessed at.
+	FQuestExportMarker Canonical;
+	Canonical.Format      = TEXT("TSV");
+	Canonical.SourceAsset = TEXT("/Game/Quests/QL_Thing.QL_Thing");
+	TestTrue(TEXT("Canonical marker written"), WriteQuestExportMarker(Dir, Canonical));
+	FQuestExportMarker CanonicalBack;
+	TestTrue(TEXT("Canonical marker read"), ReadQuestExportMarker(Dir, CanonicalBack));
+	TestTrue(TEXT("A canonical export names no Mapping"), CanonicalBack.Mapping.IsEmpty());
+
+	// A MARKER WRITTEN BEFORE RECIPES WERE RECORDED still reads, and reads as canonical. That is the compatibility promise
+	// the field was added under, so it is asserted rather than assumed - and it is the arm that would break somebody's
+	// existing corpus rather than merely disappoint them.
+	const FString Legacy =
+		TEXT("# a comment line, which carries no equals sign\n")
+		TEXT("Format=TSV\n")
+		TEXT("SourceAsset=/Game/Quests/QL_Old.QL_Old\n")
+		TEXT("File=content.tsv\n");
+	TestTrue(TEXT("Legacy marker written"), FFileHelper::SaveStringToFile(Legacy, *(Dir / GQuestExportMarkerName),
+		FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM));
+	FQuestExportMarker LegacyBack;
+	TestTrue(TEXT("Legacy marker read"), ReadQuestExportMarker(Dir, LegacyBack));
+	TestEqual(TEXT("...with its source asset intact"), LegacyBack.SourceAsset, FString(TEXT("/Game/Quests/QL_Old.QL_Old")));
+	TestEqual(TEXT("...and its file list intact"),     LegacyBack.Files.Num(), 1);
+	TestTrue(TEXT("...and no Mapping, which reads as canonical"), LegacyBack.Mapping.IsEmpty());
+	// The compatibility half of the ownership default: a marker predating the field was written by our export, so an
+	// absent Owned line must read as OURS. Defaulting the other way would make every existing export folder refuse itself.
+	TestTrue(TEXT("...and is still ours to replace"), LegacyBack.bOwned);
+
+	// Left in place when something failed, so the file can be opened rather than reconstructed from assertions.
+	if (!HasAnyErrors())
+	{
+		IFileManager::Get().DeleteDirectory(*Dir, /*RequireExists*/ false, /*Tree*/ true);
+	}
+	return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_PlanJsonIsDeterministic, "SimpleQuest.Resolver.Report.PlanJsonIsDeterministic", TestFlags)
+bool FQuestResolver_PlanJsonIsDeterministic::RunTest(const FString& Parameters)
+{
+	// The artifact's entire value is that a build server can diff this commit's run against the last one, so a field that
+	// moves between runs turns every diff into noise. RENDERING THE SAME PLAN TWICE WOULD NOT TEST THAT - one TMap iterated
+	// twice inside one process usually yields the same order, so an unsorted map passes that version of the test happily.
+	// This builds the same CONTENT twice with every collection filled in the OPPOSITE ORDER, which is what a different
+	// discovery order, a different map history or a different machine actually hands the renderer.
+	auto MakeEntry = [](const FString& Key, const FString& Label, bool bReversed)
+	{
+		FQuestNodePlanEntry Entry;
+		Entry.Key              = Key;
+		Entry.Action           = EQuestNodePlanAction::Update;
+		Entry.Guid             = Key + TEXT("-guid");
+		Entry.ClassName        = TEXT("QuestlineNode_Step");
+		Entry.CurrentClassName = TEXT("QuestlineNode_Step");
+		Entry.GraphCell        = TEXT("root");
+		Entry.CurrentGraphCell = TEXT("root");
+		Entry.Label            = Label;
+
+		FQuestPropertyChange First;
+		First.Property     = TEXT("Alpha");
+		First.Kind         = EQuestPropertyChangeKind::Edit;
+		First.CurrentText  = TEXT("1");
+		First.IncomingText = TEXT("2");
+
+		FQuestPropertyChange Second;
+		Second.Property     = TEXT("Beta");
+		Second.Kind         = EQuestPropertyChangeKind::ChildAdded;
+		Second.IncomingText = TEXT("new");
+
+		if (bReversed) { Entry.Changes = { Second, First }; }
+		else           { Entry.Changes = { First, Second }; }
+		return Entry;
+	};
+
+	auto MakeItems = [&MakeEntry](bool bReversed)
+	{
+		FQuestInPlacePlan Plan;
+		Plan.Direction          = EQuestPlanDirection::IntoGraph;
+		Plan.TargetAssetPath    = TEXT("/Game/Q/QL_Thing.QL_Thing");
+		Plan.UntouchedNodeCount = 2;
+
+		const FQuestNodePlanEntry Alpha = MakeEntry(TEXT("n_alpha"), TEXT("Alpha Node"), bReversed);
+		const FQuestNodePlanEntry Beta  = MakeEntry(TEXT("n_beta"),  TEXT("Beta Node"),  bReversed);
+		if (bReversed) { Plan.Entries = { Beta, Alpha }; } else { Plan.Entries = { Alpha, Beta }; }
+
+		const FQuestDataEdge EdgeOne { TEXT("n_alpha"), TEXT("activates()"), TEXT("n_beta")  };
+		const FQuestDataEdge EdgeTwo { TEXT("n_beta"),  TEXT("activates()"), TEXT("n_alpha") };
+		if (bReversed) { Plan.AddedEdges = { EdgeTwo, EdgeOne }; Plan.RemovedEdges = { EdgeOne, EdgeTwo }; }
+		else           { Plan.AddedEdges = { EdgeOne, EdgeTwo }; Plan.RemovedEdges = { EdgeTwo, EdgeOne }; }
+
+		if (bReversed)
+		{
+			Plan.Refusals      = { TEXT("refusal two"), TEXT("refusal one") };
+			Plan.Warnings      = { TEXT("warning two"), TEXT("warning one") };
+			Plan.AmbiguousKeys = { TEXT("k_two"), TEXT("k_one") };
+			Plan.LabelByKey.Add(TEXT("n_beta"),  TEXT("Beta Node"));
+			Plan.LabelByKey.Add(TEXT("n_alpha"), TEXT("Alpha Node"));
+		}
+		else
+		{
+			Plan.Refusals      = { TEXT("refusal one"), TEXT("refusal two") };
+			Plan.Warnings      = { TEXT("warning one"), TEXT("warning two") };
+			Plan.AmbiguousKeys = { TEXT("k_one"), TEXT("k_two") };
+			Plan.LabelByKey.Add(TEXT("n_alpha"), TEXT("Alpha Node"));
+			Plan.LabelByKey.Add(TEXT("n_beta"),  TEXT("Beta Node"));
+		}
+
+		// A SECOND plan, so the run-level sort is exercised too. Discovery walks a directory, and directory enumeration
+		// order is not something a committed artifact may inherit.
+		FQuestInPlacePlan Other = Plan;
+		Other.TargetAssetPath = TEXT("/Game/Q/QL_Other.QL_Other");
+
+		FQuestPlanRunItem ItemA;
+		ItemA.Questline = Plan.TargetAssetPath;
+		ItemA.bPlanned  = true;
+		ItemA.Plan = Plan;
+		ItemA.Source.Folder   = TEXT("thing");
+		ItemA.Source.Format   = TEXT("TSV");
+		ItemA.Source.RowCount = 7;
+
+		FQuestPlanRunItem ItemB;
+		ItemB.Questline = Other.TargetAssetPath;
+		ItemB.bPlanned  = true;
+		ItemB.Plan = Other;
+		ItemB.Source.Folder   = TEXT("other");
+		ItemB.Source.Format   = TEXT("TSV");
+		ItemB.Source.RowCount = 3;
+
+		// A corpus whose asset does not exist yet: validated, never compared, and carrying NO plan. It goes in the fixture
+		// because a status that is never rendered is a status whose ordering was never exercised - and because its empty
+		// plan is exactly the shape that would read as "clean" if the status derivation ever lost its middle branch.
+		FQuestPlanRunItem ItemC;
+		ItemC.Questline = TEXT("/Game/Q/QL_Uncreated.QL_Uncreated");
+		ItemC.bPlanned  = false;
+		ItemC.Source.Folder   = TEXT("uncreated");
+		ItemC.Source.Format   = TEXT("TSV");
+		ItemC.Source.RowCount = 11;
+
+		TArray<FQuestPlanRunItem> Items;
+		if (bReversed) { Items = { ItemA, ItemC, ItemB }; } else { Items = { ItemB, ItemA, ItemC }; }
+		return Items;
+	};
+
+	const FString Forward = BuildQuestPlanRunJson(MakeItems(/*bReversed*/ false), TEXT("Data/Quests"), TEXT("refusals"));
+	const FString Reverse = BuildQuestPlanRunJson(MakeItems(/*bReversed*/ true),  TEXT("Data/Quests"), TEXT("refusals"));
+
+	// Guard against the DEGENERATE PASS: two empty strings are equal, and so are two renders that dropped everything they
+	// were given. An equality test with nothing on either side of it is the easiest green in the world to write by accident.
+	TestTrue(TEXT("The render is non-trivial"),        Forward.Len() > 200);
+	TestTrue(TEXT("...and states its schema version"), Forward.Contains(TEXT("\"schemaVersion\"")));
+	TestTrue(TEXT("...and carries both entries"),      Forward.Contains(TEXT("n_alpha")) && Forward.Contains(TEXT("n_beta")));
+	TestTrue(TEXT("...and quarantines its labels"),    Forward.Contains(TEXT("labelByKey")));
+	TestTrue(TEXT("...and all three plans"),           Forward.Contains(TEXT("QL_Thing")) && Forward.Contains(TEXT("QL_Other"))
+													   && Forward.Contains(TEXT("QL_Uncreated")));
+
+	// The status the empty plan must NOT get. An uncreated corpus and a perfectly-matching asset both render zero entries
+	// and zero counts, so this is the one assertion standing between them.
+	TestTrue(TEXT("An uncreated corpus reports validated"), Forward.Contains(TEXT("\"status\": \"validated\"")));
+	TestTrue(TEXT("...and its row count survives"),         Forward.Contains(TEXT("\"rowCount\": 11")));
+
+	if (Forward != Reverse)
+	{
+		// Inequality between two multi-KB strings is unreadable, and the one thing worth knowing is WHICH field moved.
+		int32 At = 0;
+		while (At < Forward.Len() && At < Reverse.Len() && Forward[At] == Reverse[At]) { ++At; }
+		const int32 From = FMath::Max(0, At - 80);
+		AddInfo(FString::Printf(TEXT("first difference at offset %d"), At));
+		AddInfo(FString::Printf(TEXT("  forward: %s"), *Forward.Mid(From, 200)));
+		AddInfo(FString::Printf(TEXT("  reverse: %s"), *Reverse.Mid(From, 200)));
+	}
+	TestEqual(TEXT("Both renders are the same length"),       Forward.Len(), Reverse.Len());
+	TestTrue(TEXT("Insertion order never reaches the file"),  Forward == Reverse);
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_EnumeratedColumnsUseAuthoredNames,
+	"SimpleQuest.Resolver.EnumeratedColumnsUseAuthoredNames", TestFlags)
+bool FQuestResolver_EnumeratedColumnsUseAuthoredNames::RunTest(const FString& Parameters)
+{
+	// The PLANNER matching authored names is covered next door. This covers the other end of the same fact: what the
+	// column ENUMERATOR offers a designer to pick from. The two must agree, because a picker that offers a name the
+	// planner cannot resolve produces a recipe that refuses every row of the struct it was built against.
+	UUserDefinedStruct* Struct = FStructureEditorUtils::CreateUserDefinedStruct(
+		GetTransientPackage(), TEXT("S_ResolverEnumeratedNameProbe"), RF_Transient);
+	if (!TestNotNull(TEXT("A Blueprint struct can be created"), Struct)) { return false; }
+	Struct->AddToRoot();
+
+	FEdGraphPinType StringType;
+	StringType.PinCategory = UEdGraphSchema_K2::PC_String;
+	TestTrue(TEXT("A string member can be added"), FStructureEditorUtils::AddVariable(Struct, StringType));
+
+	FStrProperty* StringProp = nullptr;
+	for (TFieldIterator<FProperty> It(Struct); It; ++It)
+	{
+		if (FStrProperty* S = CastField<FStrProperty>(*It)) { StringProp = S; break; }
+	}
+	if (!TestNotNull(TEXT("The string member is reflected"), StringProp)) { Struct->RemoveFromRoot(); return false; }
+
+	const FString Authored = Struct->GetAuthoredNameForField(StringProp);
+	const FString Internal = StringProp->GetName();
+
+	// THE FIXTURE'S OWN PRECONDITION, asserted rather than assumed - the same guard the planner-side test carries. If UE
+	// ever stops mangling, the assertions below would all pass while distinguishing nothing.
+	if (!TestNotEqual(TEXT("A Blueprint struct's property name differs from its authored name"), Internal, Authored))
+	{
+		AddError(TEXT("This fixture no longer exhibits the divergence it was built to cover - the test is inert, not passing."));
+		Struct->RemoveFromRoot();
+		return false;
+	}
+
+	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_EnumeratedNameProbe"), RF_Transactional);
+	Table->RowStruct = Struct;
+	Table->AddToRoot();
+
+	const FQuestSourceColumns Columns = EnumerateDataTableColumns(TSoftObjectPtr<UDataTable>(Table));
+
+	TestTrue(TEXT("The table reads"), Columns.bReadable);
+	TestTrue(TEXT("The enumerator offers the AUTHORED name"), Columns.Columns.Contains(FName(*Authored)));
+	// The half that would still pass on the old behaviour if only the line above were checked, since a picker could
+	// legitimately offer both.
+	TestFalse(TEXT("The enumerator offers the internal name"), Columns.Columns.Contains(FName(*Internal)));
+
+	Table->RemoveFromRoot();
+	Struct->RemoveFromRoot();
+	return true;
+}
+
+namespace
+{
+	UQuestlineGraph* MakeTestQuestlineGraph(UPackage* Package = nullptr)
+	{
+		UQuestlineGraph* Graph = Package
+			? NewObject<UQuestlineGraph>(Package, TEXT("QL_Shape"), RF_Public | RF_Standalone | RF_Transactional)
+			: NewObject<UQuestlineGraph>(GetTransientPackage());
+		Graph->QuestlineEdGraph = NewObject<UEdGraph>(Graph, NAME_None, RF_Transactional);
+		Graph->QuestlineEdGraph->Schema = UQuestlineGraphSchema::StaticClass();
+		Graph->QuestlineEdGraph->GetSchema()->CreateDefaultNodesForGraph(*Graph->QuestlineEdGraph);
+		return Graph;
+	}
+}
+
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_RejectsUnsafeGraphApply, "SimpleQuest.Resolver.Apply.RejectsUnsafeGraph", TestFlags)
 void FQuestResolver_RejectsUnsafeGraphApply::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("MissingContainerOutcome"), TEXT("RerouteRoleConflict"),
-		TEXT("MoveAcrossUndeclaredLevel"), TEXT("ReplaceEntryWithoutDeletion"),
-		TEXT("NestedExitHidesExternalWire"), TEXT("NestedExitRestoresExternalWire")};
+	Names = Commands = {
+		TEXT("MissingContainerOutcome"),
+		TEXT("MoveAcrossUndeclaredLevel"),
+		TEXT("NestedExitHidesExternalWire"),
+		TEXT("NestedExitRestoresExternalWire"),
+		TEXT("ReplaceEntryWithoutDeletion"),
+		TEXT("RerouteRoleConflict")
+	};
 }
 
 bool FQuestResolver_RejectsUnsafeGraphApply::RunTest(const FString& Scenario)
@@ -1552,8 +2884,12 @@ static const T* ReadBack(const T& Source)
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_ConditionShape, "SimpleQuest.Resolver.Apply.ConditionShape", TestFlags)
 void FQuestResolver_ConditionShape::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = { TEXT("And"), TEXT("Or") };
+	Names = Commands = {
+		TEXT("And"),
+		TEXT("Or")
+	};
 }
+
 bool FQuestResolver_ConditionShape::RunTest(const FString& Kind)
 {
 	const FString ID = TEXT("ConditionShape_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
@@ -1737,7 +3073,10 @@ bool FQuestResolver_ApplyReportsIdentity::RunTest(const FString&)
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_PreserveRewardMembership, "SimpleQuest.Resolver.Apply.PreserveRewardMembership", TestFlags)
 void FQuestResolver_PreserveRewardMembership::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("TSV"), TEXT("JSON")};
+	Names = Commands = {
+		TEXT("JSON"),
+		TEXT("TSV")
+	};
 }
 
 bool FQuestResolver_PreserveRewardMembership::RunTest(const FString& Format)
@@ -1842,7 +3181,10 @@ bool FQuestResolver_PreserveRewardMembership::RunTest(const FString& Format)
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_ApplyReviewedBlueprintReward, "SimpleQuest.Resolver.Apply.ReviewedBlueprintReward", TestFlags)
 void FQuestResolver_ApplyReviewedBlueprintReward::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("JSON"), TEXT("TSV")};
+	Names = Commands = {
+		TEXT("JSON"),
+		TEXT("TSV")
+	};
 }
 
 bool FQuestResolver_ApplyReviewedBlueprintReward::RunTest(const FString& Format)
@@ -1941,7 +3283,12 @@ bool FQuestResolver_ApplyReviewedBlueprintReward::RunTest(const FString& Format)
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_ApplyReviewedRootReward, "SimpleQuest.Resolver.Apply.ReviewedRootReward", TestFlags)
 void FQuestResolver_ApplyReviewedRootReward::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("JSON"), TEXT("TSV"), TEXT("MemoryJSON"), TEXT("MemoryTSV")};
+	Names = Commands = {
+		TEXT("JSON"),
+		TEXT("MemoryJSON"),
+		TEXT("MemoryTSV"),
+		TEXT("TSV")
+	};
 }
 
 bool FQuestResolver_ApplyReviewedRootReward::RunTest(const FString& Scenario)
@@ -2054,20 +3401,26 @@ bool FQuestResolver_ApplyReviewedRootReward::RunTest(const FString& Scenario)
 		&& TestTrue(TEXT("Redo removes only B"), GEditor->RedoTransaction() && Matches(1));
 }
 
-IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestObserverRenamePreservesSubscriptions,
-	"SimpleQuest.Resolver.Apply.ObserverRenamePreservesSubscriptions", TestFlags)
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestObserverRenamePreservesSubscriptions, "SimpleQuest.Resolver.Apply.ObserverRenamePreservesSubscriptions", TestFlags)
 void FQuestObserverRenamePreservesSubscriptions::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("LoadedBlueprint"), TEXT("UnloadedBlueprint"), TEXT("LoadedFactObserver"),
-		TEXT("UnloadedFactObserver"), TEXT("MixedObserver"), TEXT("IndependentObserversUndoRedo"),
-		TEXT("IndependentColdFactObservers"), TEXT("IndependentColdMixedObservers"), TEXT("IndependentColdMixedChain"),
-		TEXT("IndependentSCSGiverFirst"), TEXT("IndependentSCSGiverLast"),
-		TEXT("IndependentColdSCSGiverFirst"), TEXT("IndependentColdSCSGiverLast")};
-#if PLATFORM_WINDOWS
-	Names.Add(TEXT("IndependentDeferredMixed"));
-	Names.Add(TEXT("IndependentDeferredMixedRemovedSource"));
-	Commands = Names;
-#endif
+	Names = Commands = {
+		TEXT("IndependentColdFactObservers"),
+		TEXT("IndependentColdMixedChain"),
+		TEXT("IndependentColdMixedObservers"),
+		TEXT("IndependentColdSCSGiverFirst"),
+		TEXT("IndependentColdSCSGiverLast"),
+		TEXT("IndependentDeferredMixed"),
+		TEXT("IndependentDeferredMixedRemovedSource"),
+		TEXT("IndependentObserversUndoRedo"),
+		TEXT("IndependentSCSGiverFirst"),
+		TEXT("IndependentSCSGiverLast"),
+		TEXT("LoadedBlueprint"),
+		TEXT("LoadedFactObserver"),
+		TEXT("MixedObserver"),
+		TEXT("UnloadedBlueprint"),
+		TEXT("UnloadedFactObserver")
+	};
 }
 
 bool FQuestObserverRenamePreservesSubscriptions::RunTest(const FString& Scenario)
@@ -2509,7 +3862,6 @@ bool FQuestRedirectTerminal::RunTest(const FString&)
 	return TestTrue(TEXT("Neither attempt changes the existing redirects"), FFileHelper::LoadFileToString(Result, *Ini) && Result == Chain);
 }
 
-IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_GroupedTagRenameUndo, "SimpleQuest.Resolver.Apply.GroupedTagRenameUndo", TestFlags)
 namespace QuestRenameUndo
 {
 enum class EConsumer { Late, Resident, Manual };
@@ -2539,10 +3891,20 @@ constexpr FGroup Groups[] =
 };
 }
 
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_GroupedTagRenameUndo, "SimpleQuest.Resolver.Apply.GroupedTagRenameUndo", TestFlags)
 void FQuestResolver_GroupedTagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	for (const auto& Case : QuestRenameUndo::Groups) Commands.Add(Case.Name);
-	Names = Commands;
+	Names = Commands = {
+		TEXT("ChainTSV"),
+		TEXT("DeferredTSV"),
+		TEXT("LateJSON"),
+		TEXT("ManualTSV"),
+		TEXT("ResidentTSV"),
+		TEXT("RetryChainTSV"),
+		TEXT("RetryTwoTSV"),
+		TEXT("SeparateTSV"),
+		TEXT("TwoPendingTSV")
+	};
 }
 
 bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
@@ -2756,7 +4118,6 @@ bool FQuestResolver_GroupedTagRenameUndo::RunTest(const FString& Scenario)
 		&& !HasAnyErrors();
 }
 
-IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_TagRenameUndo, "SimpleQuest.Resolver.Apply.TagRenameUndo", TestFlags)
 namespace QuestRenameUndo
 {
 // The label is only a stable automation ID. Describe the operation, its consumer and the
@@ -2867,10 +4228,41 @@ static bool ReadRestartFixture(FAutomationTestBase& Check, const FString& SaveRo
 		&& (bIntermediate ? After.Contains(Sources[0]) && FParse::Value(*After.Mid(After.Find(Sources[0])),
 			TEXT("NewTagName="), Target) && FName(*Target) == Keys[1] : !After.Contains(Sources[0])));
 }
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_TagRenameUndo, "SimpleQuest.Resolver.Apply.TagRenameUndo", TestFlags)
 void FQuestResolver_TagRenameUndo::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	for (const auto& Test : QuestRenameUndo::Cases) Commands.Add(Test.Name);
-	Names = Commands;
+	Names = Commands = {
+		TEXT("Immediate"),
+		TEXT("LateLoadedPackage"),
+		TEXT("LateLoadedThenSaved"),
+		TEXT("LateLoadedThroughRenameChain"),
+		TEXT("LateOpenedAfterRetryThenSaved"),
+		TEXT("LateOpenedBetweenRenamesThenSaved"),
+		TEXT("LateSourceWhileUndone"),
+		TEXT("ManualEditBeforeRenameThenSaved"),
+		TEXT("OpenWhileUndone"),
+		TEXT("ReadDeniedDuringRedo"),
+		TEXT("ReadDeniedDuringUndo"),
+		TEXT("ReadOnlyDuringUndo"),
+		TEXT("RetryBeforeNextRename"),
+		TEXT("RetryDirectOwnerBehindUndoJSON"),
+		TEXT("RetryDirectOwnerOpenBetweenJSON"),
+		TEXT("RetryDirectOwnerOpenBetweenSavedBeforeRetryTSV"),
+		TEXT("RetryDirectOwnerTSV"),
+		TEXT("RetryExplicitOrderFreshDestinationTSV"),
+		TEXT("RetryExplicitOrderJSON"),
+		TEXT("RetryExplicitOrderPartialIniJSON"),
+		TEXT("RetryPreservesContainerAfterIndependentEdit"),
+		TEXT("RetryPreservesUndoneAmountJSON"),
+		TEXT("RetryThenUndo"),
+		TEXT("RetryWithIndependentRowRename"),
+		TEXT("SavedIntermediateUndoAfterRestart"),
+		TEXT("SavedUndoAfterRestart"),
+		TEXT("UndoRedoWhileReadDenied"),
+		TEXT("UndoThenRetry"),
+		TEXT("UntouchedManualEdit"),
+		TEXT("UntouchedManualEditThenSaved")
+	};
 }
 
 bool FQuestResolver_TagRenameUndo::RunTest(const FString& Scenario)
@@ -3809,7 +5201,11 @@ bool FQuestResolver_ApplyRejectsTwoKeysForNode::RunTest(const FString&)
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestResolver_ValidateMoveDestination, "SimpleQuest.Resolver.Apply.ValidateMoveDestination", TestFlags)
 void FQuestResolver_ValidateMoveDestination::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("NonContainer"), TEXT("OrphanDestination"), TEXT("CreatedDestination")};
+	Names = Commands = {
+		TEXT("CreatedDestination"),
+		TEXT("NonContainer"),
+		TEXT("OrphanDestination")
+	};
 }
 
 bool FQuestResolver_ValidateMoveDestination::RunTest(const FString& Scenario)
@@ -3878,633 +5274,6 @@ bool FQuestResolver_ValidateMoveDestination::RunTest(const FString& Scenario)
 		&& Containers[0]->GetInnerGraph()->Nodes.Contains(Step));
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyDeletesOrphansOnlyWhenAsked, "SimpleQuest.Resolver.Apply.DeletesOrphans", TestFlags)
-bool FQuestResolver_ApplyDeletesOrphansOnlyWhenAsked::RunTest(const FString& Parameters)
-{
-	// The only operation in this arc that DESTROYS, so it is opt-in twice over: the plan reports an orphan regardless, and
-	// apply removes one only when explicitly permitted. The schema's default entry node is a genuine orphan here — it exists,
-	// no source mentions it, and it sits in a level the source DOES declare, which is exactly the case the scoping rule
-	// admits. A node outside the declared levels would not be an orphan at all.
-	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
-	const int32 NodesBefore = Graph->QuestlineEdGraph->Nodes.Num();
-	TestEqual(TEXT("The harness starts with the schema's default node"), NodesBefore, 1);
-
-	FQuestDataBundle Bundle;
-	FQuestDataTable Content;
-	AddRow(Content, TEXT("n_step"), { { TEXT("graph"), TEXT("root") }, { TEXT("class"), TEXT("QuestlineNode_Step") } });
-	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
-
-	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
-	for (const FQuestDataRow& Row : Bundle.TablesByType[TEXT("content")].Rows) { NodeRowsByKey.Add(Row.Key, &Row); }
-
-	FQuestInPlacePlan Plan;
-	PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Plan);
-	TestEqual(TEXT("The unmentioned node plans as an orphan"), Plan.CountOf(EQuestNodePlanAction::Orphan), 1);
-
-	// Not permitted: the orphan is reported and left exactly where it is.
-	{
-		FQuestApplyResult Result;
-		FQuestApplyOptions Options;   // bDeleteOrphanedNodes stays false
-		ApplyQuestPlan(*Graph, Plan, Bundle, NodeRowsByKey, Result, Options);
-		TestEqual(TEXT("Nothing is deleted without permission"), Result.EntitiesDeleted, 0);
-		TestTrue(TEXT("The orphan is still in the graph"), Graph->QuestlineEdGraph->Nodes.Num() >= NodesBefore);
-	}
-
-	// Permitted: it goes, and re-planning no longer sees an orphan.
-	{
-		FQuestInPlacePlan Fresh;
-		PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Fresh);
-		FQuestApplyResult Result;
-		FQuestApplyOptions Options;
-		Options.bDeleteOrphanedNodes = true;
-		ApplyQuestPlan(*Graph, Fresh, Bundle, NodeRowsByKey, Result, Options);
-		TestEqual(TEXT("The orphan is deleted when asked"), Result.EntitiesDeleted, 1);
-		FQuestInPlacePlan Replanned;
-		PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Replanned);
-		TestEqual(TEXT("Re-planning reports no orphan"), Replanned.CountOf(EQuestNodePlanAction::Orphan), 0);
-	}
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ApplyIsOneUndoStep, "SimpleQuest.Resolver.Apply.UndoRevertsWholeApply", TestFlags)
-bool FQuestResolver_ApplyIsOneUndoStep::RunTest(const FString& Parameters)
-{
-	/**
-	 * "One undo reverses an entire apply" is a promise the resolver makes and, until this test, nothing checked. Every other
-	 * apply test runs with no transaction open, so GUndo is null and every Modify() inside ApplyQuestPlan is a no-op - the whole
-	 * lot could be deleted and the suite would stay green.
-	 * TWO conditions gate SaveToTransactionBuffer, not one: an open transaction AND RF_Transactional on the object. A test
-	 * that opens a transaction over objects lacking the flag proves nothing, so this leans on MakeTransientQuestlineGraph
-	 * setting it on the inner UEdGraph and on SpawnQuestNodeFromRow setting it on every node it creates.
-	 */
-	if (!GEditor)
-	{
-		AddError(TEXT("No GEditor - this test needs the editor transaction buffer"));
-		return false;
-	}
-
-	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
-	const int32 NodesBefore = Graph->QuestlineEdGraph->Nodes.Num();
-
-	FQuestDataBundle Bundle;
-	FQuestDataTable Content;
-	AddRow(Content, TEXT("n_undo"), { { TEXT("graph"), TEXT("root") }, { TEXT("class"), TEXT("QuestlineNode_Step") } });
-	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
-
-	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
-	for (const FQuestDataRow& Row : Bundle.TablesByType[TEXT("content")].Rows) { NodeRowsByKey.Add(Row.Key, &Row); }
-
-	FQuestInPlacePlan Plan;
-	PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Plan);
-	TestEqual(TEXT("The row plans as a create"), Plan.CountOf(EQuestNodePlanAction::Create), 1);
-
-	// ApplyQuestPlan deliberately does not own the transaction - its caller does - so the test has to BE the caller.
-	GEditor->BeginTransaction(NSLOCTEXT("QuestResolverTests", "ApplyUndoTest", "Apply Quest Import"));
-	FQuestApplyResult Result;
-	ApplyQuestPlan(*Graph, Plan, Bundle, NodeRowsByKey, Result, FQuestApplyOptions());
-	GEditor->EndTransaction();
-
-	TestEqual(TEXT("One node was created"), Result.EntitiesCreated, 1);
-	TestEqual(TEXT("...and it is in the graph"), Graph->QuestlineEdGraph->Nodes.Num(), NodesBefore + 1);
-
-	// The assertion that earns the test. UEdGraph::AddNode does NOT Modify() - it appends and notifies - so the Level->Modify()
-	// inside the create pass is the only thing recording the node array. Remove it and this line is what goes red.
-	GEditor->UndoTransaction();
-	TestEqual(TEXT("Undo reversed the create"), Graph->QuestlineEdGraph->Nodes.Num(), NodesBefore);
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_PasteClearsImportProvenance, "SimpleQuest.Resolver.Identity.PasteClearsProvenance", TestFlags)
-bool FQuestResolver_PasteClearsImportProvenance::RunTest(const FString& Parameters)
-{
-	// Pasting a node inside a graph is the ENTIRE duplicate-identity failure mode. The GUID is already regenerated, but the
-	// studio key the node was imported under is not — so the copy still claims to be the source row's node, and one row
-	// resolves to two nodes. The planner refuses that collision rather than picking a winner by hash order, which is correct
-	// but leaves a designer holding a plan they cannot act on until they fix it by hand. Better not to create it.
-	UQuestlineNode_Step* Node = NewObject<UQuestlineNode_Step>(GetTransientPackage());
-	Node->ImportSourceKey = TEXT("kill_boss");
-	const FGuid BeforeGuid = Node->QuestGuid;
-
-	Node->PostPasteNode();
-
-	TestTrue(TEXT("Paste mints a fresh identity"), Node->QuestGuid != BeforeGuid);
-	TestTrue(TEXT("Paste clears the import provenance"), Node->ImportSourceKey.IsEmpty());
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_UndoRestoresAMovedNode, "SimpleQuest.Resolver.Apply.UndoRestoresMovedNode", TestFlags)
-bool FQuestResolver_UndoRestoresAMovedNode::RunTest(const FString& Parameters)
-{
-	/**
-	 * A move is a REPARENT, so undoing one has to put the node back in the graph it came FROM - not merely take it out of
-	 * the one it went to. Those two outcomes are indistinguishable to a test that only counts the destination, and the
-	 * failure between them is real: a half-reverted move leaves the node parented to the container but absent from both
-	 * node arrays, belonging to no graph at all. Asserting membership on BOTH sides is the only way to tell them apart,
-	 * and it is the assertion UndoRevertsWholeApply structurally cannot make, because a create has no source graph.
-	 */
-	if (!GEditor)
-	{
-		AddError(TEXT("No GEditor - this test needs the editor transaction buffer"));
-		return false;
-	}
-
-	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
-	UEdGraph* Root = Graph->QuestlineEdGraph;
-
-	// Built directly rather than through an import, so the move is the ONLY thing under test - a create landing in the
-	// same run would make a failure ambiguous between the two passes.
-	UQuestlineNode_Quest* Container = NewObject<UQuestlineNode_Quest>(Root, NAME_None, RF_Transactional);
-	Container->QuestGuid = FGuid::NewGuid();
-	Root->AddNode(Container);
-	Container->PostPlacedNewNode();   // this is what builds the inner graph
-
-	UQuestlineNode_Step* Step = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
-	Step->QuestGuid = FGuid::NewGuid();
-	Root->AddNode(Step);
-	Step->PostPlacedNewNode();
-
-	UEdGraph* Inner = Container->GetInnerGraph();
-	TestNotNull(TEXT("The container built an inner graph"), Inner);
-	if (!Inner) { return false; }
-
-	const FString ContainerKey = Container->QuestGuid.ToString(EGuidFormats::Digits);
-	const FString StepKey      = Step->QuestGuid.ToString(EGuidFormats::Digits);
-
-	FQuestDataBundle Bundle;
-	FQuestDataTable Content;
-	AddRow(Content, *ContainerKey, { { TEXT("graph"), TEXT("root") },  { TEXT("class"), TEXT("QuestlineNode_Quest") } });
-	AddRow(Content, *StepKey,      { { TEXT("graph"), *ContainerKey }, { TEXT("class"), TEXT("QuestlineNode_Step") } });
-	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
-
-	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
-	for (const FQuestDataRow& Row : Bundle.TablesByType[TEXT("content")].Rows) { NodeRowsByKey.Add(Row.Key, &Row); }
-
-	FQuestInPlacePlan Plan;
-	PlanQuestInPlace(*Graph, Bundle, NodeRowsByKey, {}, Plan);
-	TestEqual(TEXT("Nothing is refused - the source declares no wiring to cross a boundary"), Plan.Refusals.Num(), 0);
-
-	const FQuestNodePlanEntry* Entry = Plan.Entries.FindByPredicate(
-		[&StepKey](const FQuestNodePlanEntry& E){ return E.Key == StepKey; });
-	TestNotNull(TEXT("The Step is planned"), Entry);
-	if (!Entry) { return false; }
-	TestTrue(TEXT("...as a move"), Entry->bMoved);
-
-	GEditor->BeginTransaction(NSLOCTEXT("QuestResolverTests", "MoveUndoTest", "Apply Quest Import"));
-	FQuestApplyResult Result;
-	ApplyQuestPlan(*Graph, Plan, Bundle, NodeRowsByKey, Result, FQuestApplyOptions());
-	GEditor->EndTransaction();
-
-	TestEqual(TEXT("One node moved"), Result.NodesMoved, 1);
-	TestTrue(TEXT("The Step is in the container"), Inner->Nodes.Contains(Step));
-	TestFalse(TEXT("...and gone from the graph it left"), Root->Nodes.Contains(Step));
-
-	GEditor->UndoTransaction();
-
-	// BOTH sides, deliberately. "Gone from the container" is equally true of a node that ended up nowhere.
-	TestTrue(TEXT("Undo returned the Step to the graph it came from"), Root->Nodes.Contains(Step));
-	TestFalse(TEXT("...and took it back out of the container"), Inner->Nodes.Contains(Step));
-	return true;
-}
-
-// THE ENDPOINT -> BUNDLE SEAM, EXERCISED FOR REAL. Every other test in this file hand-builds its FQuestDataBundle, so the
-// suite pins bundle -> plan -> apply and takes the READER on faith. A divergence there — a different key spelling, a cell
-// degraded to a string, a missing self row — passes all 37 while the system is wrong. This is the only test that can
-// contradict the shape the others assume, and it is the arm reverse-apply will be built on top of.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_DataTableReadProducesTypedBundle,
-	"SimpleQuest.Resolver.DataTableReadProducesTypedBundle", TestFlags)
-bool FQuestResolver_DataTableReadProducesTypedBundle::RunTest(const FString& Parameters)
-{
-	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_ResolverReadProbe"));
-	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
-	Table->AddToRoot();   // the soft pointer below resolves through the live object; don't let GC race the assertions
-
-	FQuestResolverTestRow Boss;
-	Boss.type   = TEXT("step");
-	Boss.label  = TEXT("Kill the boss");
-	Boss.amount = 5;
-	Table->AddRow(TEXT("kill_boss"), Boss);
-
-	// Left at struct defaults deliberately. A DataTable row HAS a value for every field — absence is not expressible —
-	// so these must arrive as cells that are PRESENT with Kind::Empty, never as missing cells.
-	FQuestResolverTestRow Talk;
-	Talk.type  = TEXT("step");
-	Talk.label = TEXT("Talk to the smith");
-	Table->AddRow(TEXT("talk_smith"), Talk);
-
-	FQuestDataEndpoint Endpoint;
-	Endpoint.Kind  = EQuestEndpointKind::DataTable;
-	Endpoint.Table = TSoftObjectPtr<UDataTable>(Table);
-
-	FQuestDataBundle Bundle;
-	FString Error;
-	const bool bRead = ReadEndpointBundle(Endpoint, Bundle, Error);
-	if (!TestTrue(TEXT("A loadable table with rows reads"), bRead))
-	{
-		AddError(FString::Printf(TEXT("ReadEndpointBundle failed: %s"), *Error));
-		Table->RemoveFromRoot();
-		return false;
-	}
-
-	const FQuestDataTable* Content = Bundle.TablesByType.Find(TEXT("content"));
-	const FQuestDataTable* Self    = Bundle.TablesByType.Find(TEXT("questline_graph"));
-	TestNotNull(TEXT("The flat content table is stemmed 'content'"), Content);
-	TestNotNull(TEXT("A self-row table is synthesized"), Self);
-	TestTrue(TEXT("bSelfRowSynthesized marks that identity as ours, not the author's"), Bundle.bSelfRowSynthesized);
-	if (!Content || !Self) { Table->RemoveFromRoot(); return false; }
-
-	// Columns are the row struct's AUTHORED field names — the spelling reverse-apply must write back.
-	TestEqual(TEXT("One column per row-struct field"), Content->Columns.Num(), 4);
-	TestTrue(TEXT("Columns carry authored names"),
-		Content->Columns.Contains(TEXT("type"))   && Content->Columns.Contains(TEXT("label")) &&
-		Content->Columns.Contains(TEXT("amount")) && Content->Columns.Contains(TEXT("outcome")));
-
-	// Row.Key is the row NAME. This is the convention a CLAIM is expressed in, so reverse-apply addresses rows the same way.
-	const FQuestDataRow* BossRow = Content->Rows.FindByPredicate([](const FQuestDataRow& R){ return R.Key == TEXT("kill_boss"); });
-	const FQuestDataRow* TalkRow = Content->Rows.FindByPredicate([](const FQuestDataRow& R){ return R.Key == TEXT("talk_smith"); });
-	TestNotNull(TEXT("Row.Key is the row NAME"), BossRow);
-	TestNotNull(TEXT("Every row is read"), TalkRow);
-
-	if (BossRow)
-	{
-		const FQuestDataValue* Label  = BossRow->Cells.Find(TEXT("label"));
-		const FQuestDataValue* Amount = BossRow->Cells.Find(TEXT("amount"));
-		if (TestNotNull(TEXT("A string column produces a cell"), Label))
-		{
-			TestEqual(TEXT("A string field is Kind::String"), (int32)Label->Kind, (int32)EQuestDataValueKind::String);
-			TestEqual(TEXT("...carrying its value"), Label->StringForm, FString(TEXT("Kill the boss")));
-		}
-		// TYPED, not degraded. This arm has the FProperty in hand, so a number must NOT arrive as a String the way a
-		// text provider would deliver it — that difference is the whole reason the DataTable arm is not a format provider.
-		if (TestNotNull(TEXT("A numeric column produces a cell"), Amount))
-		{
-			TestEqual(TEXT("A numeric field is Kind::Number, not String"), (int32)Amount->Kind, (int32)EQuestDataValueKind::Number);
-			TestEqual(TEXT("...carrying its value"), Amount->StringForm, FString(TEXT("5")));
-		}
-	}
-
-	if (TalkRow)
-	{
-		const FQuestDataValue* Amount  = TalkRow->Cells.Find(TEXT("amount"));
-		const FQuestDataValue* Outcome = TalkRow->Cells.Find(TEXT("outcome"));
-		if (TestNotNull(TEXT("An at-default numeric field is still PRESENT as a cell"), Amount))
-		{
-			TestEqual(TEXT("...with Kind::Empty"), (int32)Amount->Kind, (int32)EQuestDataValueKind::Empty);
-		}
-		if (TestNotNull(TEXT("An unset tag field is present too"), Outcome))
-		{
-			TestEqual(TEXT("...and Empty"), (int32)Outcome->Kind, (int32)EQuestDataValueKind::Empty);
-		}
-	}
-
-	// The synthesized identity is the sanitized ASSET NAME — the analogue of the folder name a file source is read from.
-	if (Self->Rows.Num() == 1)
-	{
-		const FString Expected = FSimpleQuestEditorUtilities::SanitizeQuestlineTagSegment(Table->GetName());
-		TestEqual(TEXT("Self-row key is the sanitized asset name"), Self->Rows[0].Key, Expected);
-		TestEqual(TEXT("Self row declares the graph class"), Self->Rows[0].Get(TEXT("class")), FString(TEXT("QuestlineGraph")));
-		TestEqual(TEXT("Self row carries QuestlineID"), Self->Rows[0].Get(TEXT("QuestlineID")), Expected);
-	}
-	else
-	{
-		AddError(FString::Printf(TEXT("Expected exactly one synthesized self row, got %d"), Self->Rows.Num()));
-	}
-
-	// THE PAIRED KNOWN-BAD, matching this file's stated discipline: green is only trustworthy once the reader has gone red.
-	// An empty table must REFUSE rather than yield an empty bundle, which a planner would read as "delete everything".
-	UDataTable* EmptyTable = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_ResolverReadProbeEmpty"));
-	EmptyTable->RowStruct = FQuestResolverTestRow::StaticStruct();
-	EmptyTable->AddToRoot();
-
-	FQuestDataEndpoint EmptyEndpoint;
-	EmptyEndpoint.Kind  = EQuestEndpointKind::DataTable;
-	EmptyEndpoint.Table = TSoftObjectPtr<UDataTable>(EmptyTable);
-
-	FQuestDataBundle EmptyBundle;
-	FString EmptyError;
-	TestFalse(TEXT("A table with no rows is refused"), ReadEndpointBundle(EmptyEndpoint, EmptyBundle, EmptyError));
-	TestTrue(TEXT("...with a stated reason"), !EmptyError.IsEmpty());
-
-	EmptyTable->RemoveFromRoot();
-	Table->RemoveFromRoot();
-	return true;
-}
-
-// THE OUTBOUND PLANNER'S DISPOSITIONS. Territory here is not a policy the test configures - it is the incoming key set,
-// because reverse mapping keys every row by the node's claim. So this also pins the claim model itself: a row nothing
-// claims must be COUNTED and never entered, which is what stops a graph describing two rows from proposing anything
-// about the rest of a studio's table.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowPlanClaimsOnlyWhatItKeys,
-	"SimpleQuest.Resolver.RowPlanClaimsOnlyWhatItKeys", TestFlags)
-bool FQuestResolver_RowPlanClaimsOnlyWhatItKeys::RunTest(const FString& Parameters)
-{
-	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanProbe"));
-	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
-	Table->AddToRoot();
-
-	FQuestResolverTestRow Boss;
-	Boss.type  = TEXT("step");
-	Boss.label = TEXT("Slay the boss");
-	Table->AddRow(TEXT("kill_boss"), Boss);
-
-	FQuestResolverTestRow Patrol;
-	Patrol.type  = TEXT("step");
-	Patrol.label = TEXT("Walk the wall");
-	Table->AddRow(TEXT("patrol"), Patrol);
-
-	// Belongs to the studio. No node claims it, so the plan must not mention it beyond the count.
-	FQuestResolverTestRow Theirs;
-	Theirs.type  = TEXT("step");
-	Theirs.label = TEXT("Not ours");
-	Table->AddRow(TEXT("studio_only"), Theirs);
-
-	FQuestDataBundle Bundle;
-	FQuestDataTable Content;
-	AddRow(Content, TEXT("kill_boss"),  { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Kill the boss") } });
-	AddRow(Content, TEXT("patrol"),     { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Walk the wall") } });
-	AddRow(Content, TEXT("talk_smith"), { { TEXT("type"), TEXT("step") }, { TEXT("label"), TEXT("Talk to the smith") } });
-	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
-
-	UQuestImportMapping* Mapping = MakeMapping();   // discriminator "type"; no bindings, so nothing can be unwritable
-
-	FQuestInPlacePlan Plan;
-	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
-
-	TestEqual(TEXT("The plan states which way it points"), (int32)Plan.Direction, (int32)EQuestPlanDirection::IntoTable);
-	TestTrue(TEXT("Nothing is refused"), Plan.Refusals.IsEmpty());
-	TestEqual(TEXT("One entry per claimed row, and only those"), Plan.Entries.Num(), 3);
-
-	// A row in the table that no node claims: counted, never entered. This is the whole territory rule in one assertion.
-	TestEqual(TEXT("An unclaimed row is counted"), Plan.UnclaimedRowCount, 1);
-	TestFalse(TEXT("...and never entered"),
-		Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("studio_only"); }));
-
-	const FQuestNodePlanEntry* Boss2   = Plan.Entries.FindByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("kill_boss"); });
-	const FQuestNodePlanEntry* Patrol2 = Plan.Entries.FindByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("patrol"); });
-	const FQuestNodePlanEntry* Smith   = Plan.Entries.FindByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("talk_smith"); });
-
-	if (TestNotNull(TEXT("A claimed row the table already has is an Update"), Boss2))
-	{
-		TestEqual(TEXT("...Update"), (int32)Boss2->Action, (int32)EQuestNodePlanAction::Update);
-		TestEqual(TEXT("...with exactly the differing cell"), Boss2->Changes.Num(), 1);
-		if (Boss2->Changes.Num() == 1)
-		{
-			TestEqual(TEXT("...naming the column"), Boss2->Changes[0].Property, FString(TEXT("label")));
-			TestEqual(TEXT("...showing what the table holds"), Boss2->Changes[0].CurrentText, FString(TEXT("Slay the boss")));
-		}
-	}
-	// A cell the graph and the table agree on is not a change. Without this, every apply would rewrite every row and
-	// "already matches" could never be said honestly.
-	if (TestNotNull(TEXT("A row that already agrees still plans"), Patrol2))
-	{
-		TestEqual(TEXT("...as an Update"), (int32)Patrol2->Action, (int32)EQuestNodePlanAction::Update);
-		TestEqual(TEXT("...carrying no changes"), Patrol2->Changes.Num(), 0);
-	}
-	if (TestNotNull(TEXT("A claimed row the table lacks is a Create"), Smith))
-	{
-		TestEqual(TEXT("...Create"), (int32)Smith->Action, (int32)EQuestNodePlanAction::Create);
-	}
-
-	// Columns the bundle never mentions are untouched: amount and outcome are absent from every row above, and the
-	// declare-versus-silence contract says a source that omits a property is not asserting anything about it.
-	TestTrue(TEXT("An omitted column produces no change anywhere"),
-		!Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& E)
-		{
-			return E.Changes.ContainsByPredicate([](const FQuestPropertyChange& C)
-			{
-				return C.Property == TEXT("amount") || C.Property == TEXT("outcome");
-			});
-		}));
-
-	Table->RemoveFromRoot();
-	return true;
-}
-
-// THE REFUSALS, because a planner that has stopped refusing looks exactly like one with nothing to refuse. Each case
-// here is a way an outbound write could quietly lose data in an asset we do not own.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowPlanRefusesUnwritableAndAmbiguous,
-	"SimpleQuest.Resolver.RowPlanRefusesUnwritableAndAmbiguous", TestFlags)
-bool FQuestResolver_RowPlanRefusesUnwritableAndAmbiguous::RunTest(const FString& Parameters)
-{
-	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanRefuseProbe"));
-	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
-	Table->AddToRoot();
-
-	FQuestResolverTestRow Boss;
-	Boss.type = TEXT("step");
-	Table->AddRow(TEXT("kill_boss"), Boss);
-
-	// A column the RECIPE binds that the destination has no field for. Inbound this is a warning - the graph ignores it.
-	// Outbound it is data loss into someone else's table, so it must refuse.
-	UQuestImportMapping* Mapping = MakeMapping();
-	AddBinding(*Mapping, TEXT("reward_gold"), TEXT("Amount"));
-
-	FQuestDataBundle Bundle;
-	FQuestDataTable Content;
-	AddRow(Content, TEXT("kill_boss"), { { TEXT("type"), TEXT("step") }, { TEXT("reward_gold"), TEXT("50") } });
-	// Two rows answering to one key: neither is planned, and neither claimant is picked by iteration order.
-	AddRow(Content, TEXT("twin"), { { TEXT("type"), TEXT("step") } });
-	AddRow(Content, TEXT("twin"), { { TEXT("type"), TEXT("step") } });
-	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
-
-	FQuestInPlacePlan Plan;
-	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
-
-	TestTrue(TEXT("A bound column with no destination field is refused"),
-		Plan.Refusals.ContainsByPredicate([](const FString& R){ return R.Contains(TEXT("reward_gold")); }));
-	TestTrue(TEXT("A duplicated key is reported ambiguous"), Plan.AmbiguousKeys.Contains(TEXT("twin")));
-	TestFalse(TEXT("...and neither claimant is planned"),
-		Plan.Entries.ContainsByPredicate([](const FQuestNodePlanEntry& E){ return E.Key == TEXT("twin"); }));
-
-	// Ambiguity on the receiving side is equally destructive: iteration order must not choose an owner.
-	Boss.label = TEXT("kill_boss");
-	Table->AddRow(TEXT("FirstOwner"), Boss);
-	Table->AddRow(TEXT("SecondOwner"), Boss);
-	auto* Keyed = MakeMapping();
-	Keyed->KeyColumn = TEXT("label");
-	FQuestDataBundle Clean;
-	AddRow(Clean.TablesByType.Add(TEXT("content")), TEXT("kill_boss"), {{TEXT("type"), TEXT("step")}});
-	FQuestInPlacePlan KeyPlan;
-	PlanQuestRowsIntoTable(Clean, *Table, *Keyed, KeyPlan);
-	TestTrue(TEXT("A duplicated destination key refuses publication without choosing a row"),
-		KeyPlan.AmbiguousKeys.Contains(TEXT("kill_boss")) && !KeyPlan.Refusals.IsEmpty()
-		&& !KeyPlan.Entries.ContainsByPredicate([](const auto& Entry) { return Entry.Key == TEXT("kill_boss"); }));
-
-	// Equal destination row names can originate from different source strings, even in an empty table.
-	auto* EmptyTable = NewObject<UDataTable>();
-	EmptyTable->RowStruct = Table->RowStruct;
-	FQuestDataBundle Colliding;
-	auto& CaseRows = Colliding.TablesByType.Add(TEXT("content"));
-	for (const TCHAR* Key : {TEXT("boss"), TEXT("Boss")}) AddRow(CaseRows, Key, {{TEXT("type"), TEXT("step")}});
-	for (auto* Recipe : {Mapping, Keyed})
-	{
-		FQuestInPlacePlan CasePlan;
-		PlanQuestRowsIntoTable(Colliding, *EmptyTable, *Recipe, CasePlan);
-		TestTrue(TEXT("An FName collision cannot publish either row"),
-			!CasePlan.Refusals.IsEmpty() && !CasePlan.Entries.ContainsByPredicate(
-				[](const auto& Entry) { return Entry.DestinationRowName == FName(TEXT("boss")); }));
-	}
-
-	// The physical row names deliberately coincide with the OTHER row's semantic identity.
-	auto* Source = NewObject<UDataTable>();
-	Source->RowStruct = FQuestKeyedTestRow::StaticStruct();
-	FQuestKeyedTestRow Record;
-	Record.type = TEXT("step");
-	Record.id = TEXT("B");
-	Record.amount = 3;
-	Source->AddRow(TEXT("A"), Record);
-	Record.id = TEXT("A");
-	Record.amount = 5;
-	Source->AddRow(TEXT("B"), Record);
-	auto* Recipe = MakeMapping();
-	Recipe->KeyColumn = TEXT("id");
-	AddKind(*Recipe, UQuestlineNode_Step::StaticClass(), {TEXT("step")});
-	AddBinding(*Recipe, TEXT("amount"), TEXT("NumberOfElements"));
-	FQuestDataEndpoint Endpoint;
-	Endpoint.Kind = EQuestEndpointKind::DataTable;
-	Endpoint.Table = TSoftObjectPtr<UDataTable>(Source);
-	const FString ExternalId = TEXT("12345678-1234-1234-1234-123456789012");
-	Record.id = FName(*ExternalId);
-	Record.amount = 8;
-	Source->AddRow(TEXT("External"), Record);
-	auto ReadSource = [&](FQuestDataBundle& Imported, TMap<FString, const FQuestDataRow*>& Nodes, FString& Error)
-	{
-		TSet<FString> AllKeys;
-		TArray<FString> Warnings;
-		return QuestImport_ReadAndValidate(Endpoint, Recipe, Imported, Nodes, AllKeys, Warnings, Error);
-	};
-	FQuestDataBundle Imported;
-	TMap<FString, const FQuestDataRow*> Nodes;
-	FString Error;
-	if (ReadSource(Imported, Nodes, Error))
-	{
-		auto* Graph = MakeTestQuestlineGraph();
-		ClearQuestGraphDefaults(Graph->QuestlineEdGraph);
-		TMap<FString, UEdGraphNode*> ByKey;
-		TSet<FString> Consumed;
-		TArray<FString> Warnings;
-		ImportQuestGraphLevel(Graph->QuestlineEdGraph, TEXT("root"), Imported, Nodes, ByKey, Consumed, Warnings);
-		TestEqual(TEXT("Each semantic key builds one Step"), ByKey.Num(), 3);
-		FQuestExportRequest Request;
-		Request.Graph = Graph;
-		Request.Endpoint = Endpoint;
-		Request.Mapping = Recipe;
-		FQuestExportOutcome Out;
-		if (!QuestExport_Run(Request, Out)) AddError(Out.Error);
-		TestTrue(TEXT("Export must propose exactly the original physical rows without changing any amount"),
-			Out.bPlanned && Out.RowPlan.Refusals.IsEmpty() && Out.RowPlan.Entries.Num() == 3
-			&& !Out.RowPlan.Entries.ContainsByPredicate([](const auto& Entry)
-				{ return Entry.Action != EQuestNodePlanAction::Update || !Entry.Changes.IsEmpty(); }));
-		TestTrue(TEXT("A GUID-shaped studio key survives node creation and export with its original spelling"),
-			Out.RowPlan.Entries.ContainsByPredicate([&](const auto& Entry)
-				{ return Entry.Key == ExternalId && Entry.DestinationRowName == TEXT("External"); }));
-	}
-	else AddError(Error);
-	Record.id = TEXT("Boss");
-	Source->AddRow(TEXT("Row_7"), Record);
-	FQuestDataBundle Lower;
-	AddRow(Lower.TablesByType.Add(TEXT("content")), TEXT("boss"), {{TEXT("type"), TEXT("step")}});
-	FQuestInPlacePlan NamePlan;
-	PlanQuestRowsIntoTable(Lower, *Source, *Recipe, NamePlan);
-	TestTrue(TEXT("FName identity resolves a case variant to its existing row"),
-		NamePlan.Entries.Num() == 1 && NamePlan.Entries[0].DestinationRowName == TEXT("Row_7") && NamePlan.UnclaimedRowCount == 3);
-
-	Record.id = TEXT("Chapter/Bonus");
-	Source->AddRow(TEXT("Reserved"), Record);
-	Imported = {};
-	Nodes.Reset();
-	Error.Reset();
-	TestTrue(TEXT("A semantic key using the child separator is diagnosed before building a partial graph"),
-		!ReadSource(Imported, Nodes, Error) && Error.Contains(TEXT("Chapter/Bonus")) && Nodes.IsEmpty());
-
-	// A table with no row struct has no layout to write into at all - refused before any row is examined.
-	UDataTable* NoStruct = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_RowPlanNoStruct"));
-	NoStruct->AddToRoot();
-	FQuestInPlacePlan StructlessPlan;
-	PlanQuestRowsIntoTable(Bundle, *NoStruct, *Mapping, StructlessPlan);
-	TestFalse(TEXT("A table with no row struct is refused"), StructlessPlan.Refusals.IsEmpty());
-	TestEqual(TEXT("...before planning anything"), StructlessPlan.Entries.Num(), 0);
-
-	// And the bundle-shape guard: no flat content table means reverse mapping never ran.
-	FQuestDataBundle Unmapped;
-	FQuestInPlacePlan UnmappedPlan;
-	PlanQuestRowsIntoTable(Unmapped, *Table, *Mapping, UnmappedPlan);
-	TestFalse(TEXT("A bundle with no content table is refused"), UnmappedPlan.Refusals.IsEmpty());
-
-	NoStruct->RemoveFromRoot();
-	Table->RemoveFromRoot();
-	return true;
-}
-
-// THE DISPATCH - which 67 green tests say nothing about, because nothing reached it. "Destination ownership picks the
-// verb" is the rule this entire direction rests on, and an operation that quietly took the FOLDER path with a table
-// endpoint would be indistinguishable from one that worked, right up until it wrote a marker into someone's content dir.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ExportPlansRatherThanWritesIntoATable,
-	"SimpleQuest.Resolver.ExportPlansRatherThanWritesIntoATable", TestFlags)
-bool FQuestResolver_ExportPlansRatherThanWritesIntoATable::RunTest(const FString& Parameters)
-{
-	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
-
-	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_ExportDispatchProbe"));
-	Table->RowStruct = FQuestResolverTestRow::StaticStruct();
-	Table->AddToRoot();
-
-	FQuestResolverTestRow Theirs;
-	Theirs.type  = TEXT("step");
-	Theirs.label = TEXT("Not ours");
-	Table->AddRow(TEXT("studio_only"), Theirs);
-
-	FQuestExportRequest Request;
-	Request.Graph          = Graph;
-	Request.Endpoint.Kind  = EQuestEndpointKind::DataTable;
-	Request.Endpoint.Table = TSoftObjectPtr<UDataTable>(Table);
-
-	// WITHOUT a recipe. A canonical export writes OUR vocabulary, which is not a destination column set - refused up
-	// front rather than discovered one unmatched column at a time.
-	{
-		FQuestExportOutcome Out;
-		TestFalse(TEXT("A table destination with no Mapping is refused"), QuestExport_Run(Request, Out));
-		TestFalse(TEXT("...nothing exported"), Out.bExported);
-		TestFalse(TEXT("...and nothing planned"), Out.bPlanned);
-		TestTrue(TEXT("...with a reason naming the Mapping"), Out.Error.Contains(TEXT("Mapping")));
-	}
-
-	// WITH one. The same call now PLANS, and must not fall through to folders, ownership markers and staged replacement.
-	{
-		Request.Mapping = MakeMapping();
-
-		FQuestExportOutcome Out;
-		TestTrue(TEXT("A table destination with a Mapping succeeds"), QuestExport_Run(Request, Out));
-		TestTrue(TEXT("...error-free"), Out.Error.IsEmpty());
-		TestTrue(TEXT("...having PLANNED"), Out.bPlanned);
-		TestFalse(TEXT("...and explicitly NOT exported"), Out.bExported);
-		TestEqual(TEXT("The plan states its direction"), (int32)Out.RowPlan.Direction, (int32)EQuestPlanDirection::IntoTable);
-
-		// Filed under the QUESTLINE. The broker holds one record per questline and the panel finds by the asset it is
-		// open on, so a plan keyed to the table is a plan nothing ever looks for.
-		TestEqual(TEXT("The plan is filed under the questline"), Out.RowPlan.TargetAssetPath, Graph->GetPathName());
-
-		// And still says which table it would write into. The two paths are easy to conflate precisely because one of them
-		// is absent by default, so assert them as a PAIR - a destination silently equal to the questline passes neither.
-		TestEqual(TEXT("...while naming the table it writes into"), Out.RowPlan.DestinationAssetPath, Table->GetPathName());
-
-		// The studio's row is theirs. Counted, never entered - the territory rule, reached through the real operation
-		// rather than by calling the planner directly.
-		TestTrue(TEXT("An unclaimed row is counted"), Out.RowPlan.UnclaimedRowCount >= 1);
-		TestFalse(TEXT("...and never entered"), Out.RowPlan.Entries.ContainsByPredicate(
-			[](const FQuestNodePlanEntry& E){ return E.Key == TEXT("studio_only"); }));
-
-		// Proof the folder arm never ran: OutDir is assigned below the dispatch, so it can only be set if we fell through.
-		TestTrue(TEXT("No export folder was resolved"), Out.OutDir.IsEmpty());
-		TestEqual(TEXT("No files were written"), Out.FilesWritten, 0);
-	}
-
-	Table->RemoveFromRoot();
-	return true;
-}
-
-// APPLY WRITES WHAT THE PLAN NAMES AND NOTHING ELSE. The declare-versus-silence contract reaching into an asset we do
-// not own: a field the source never mentioned must survive untouched, and a created row must hold the STRUCT's defaults
-// rather than whatever the allocation contained.
 namespace QuestTestFixtures
 {
 struct FRowWrite
@@ -4541,8 +5310,16 @@ struct FRowWrite
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(FQuestRowPublication, "SimpleQuest.Resolver.RowPublish", TestFlags)
 void FQuestRowPublication::GetTests(TArray<FString>& Names, TArray<FString>& Commands) const
 {
-	Names = Commands = {TEXT("Mixed"), TEXT("Edit"), TEXT("Delete"), TEXT("Conflict"), TEXT("Field"), TEXT("UpdateOnly")};
+	Names = Commands = {
+		TEXT("Conflict"),
+		TEXT("Delete"),
+		TEXT("Edit"),
+		TEXT("Field"),
+		TEXT("Mixed"),
+		TEXT("UpdateOnly")
+	};
 }
+
 bool FQuestRowPublication::RunTest(const FString& Mode)
 {
 	QuestTestFixtures::FRowWrite Rows;
@@ -4745,682 +5522,6 @@ bool FQuestRemovedWire::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyWritesOnlyWhatThePlanNames,
-	"SimpleQuest.Resolver.RowApplyWritesOnlyWhatThePlanNames", TestFlags)
-bool FQuestResolver_RowApplyWritesOnlyWhatThePlanNames::RunTest(const FString&)
-{
-	QuestTestFixtures::FRowWrite Rows;
-	AddRow(Rows.Content(), TEXT("talk_smith"), {{TEXT("type"), TEXT("step")}, {TEXT("label"), TEXT("Talk to the smith")}});
-	Rows.Write();
-	TestFalse(TEXT("A clean plan is not refused"), Rows.Result.bRefused);
-	TestEqual(TEXT("One row was created"), Rows.Result.EntitiesCreated, 1);
-	TestTrue(TEXT("Something was written"), Rows.Result.ChangedAnything());
-	const auto* Updated = Rows.Find();
-	const auto* Created = Rows.Find(TEXT("talk_smith"));
-	if (!TestNotNull(TEXT("The updated row is still there"), Updated) ||
-		!TestNotNull(TEXT("The created row exists"), Created)) return false;
-	TestEqual(TEXT("The named cell was written"), Updated->label, FString(TEXT("Kill the boss")));
-	TestEqual(TEXT("A field the source never mentioned is untouched"), Updated->amount, 7);
-	TestEqual(TEXT("The created label matches the source"), Created->label, FString(TEXT("Talk to the smith")));
-	TestEqual(TEXT("The new row keeps defaults"), Created->amount, 0);
-	return true;
-}
-
-
-// UNDO RESTORES THE TABLE. This exists for exactly one line of the applier: Modify() BEFORE the write rather than after.
-// The transaction buffer snapshots at the moment Modify is called, so the wrong order records the already-changed state
-// and undo silently restores nothing - which is the live defect in ApplyTagRenamesToLoadedAssets. No other assertion in
-// this file would notice a regression putting it back.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyUndoRestoresTheTable,
-	"SimpleQuest.Resolver.RowApplyUndoRestoresTheTable", TestFlags)
-bool FQuestResolver_RowApplyUndoRestoresTheTable::RunTest(const FString&)
-{
-	if (!TestNotNull(TEXT("Editor for Undo"), GEditor)) return false;
-	QuestTestFixtures::FRowWrite Rows(0);
-	Rows.Prepare();
-	if (!TestNotNull(TEXT("Preview keeps the row"), Rows.Find())) return false;
-	TestEqual(TEXT("Preview cannot mutate the table"), Rows.Find()->label, FString(TEXT("Slay the boss")));
-	{
-		FScopedTransaction Transaction(NSLOCTEXT("SimpleQuestTests", "RowApplyUndo", "Write rows"));
-		Rows.Apply();
-	}
-	TestTrue(TEXT("The apply wrote something"), Rows.Result.ChangedAnything());
-	if (!TestNotNull(TEXT("Row survives apply"), Rows.Find())) return false;
-	TestEqual(TEXT("The apply changed the value"), Rows.Find()->label, FString(TEXT("Kill the boss")));
-	TestTrue(TEXT("The transaction can be undone"), GEditor->UndoTransaction());
-	if (!TestNotNull(TEXT("The row is back after undo"), Rows.Find())) return false;
-	TestEqual(TEXT("Undo restored the original value"), Rows.Find()->label, FString(TEXT("Slay the boss")));
-	return true;
-}
-
-
-// A PLAN CARRYING REFUSALS WRITES NOTHING AT ALL. Half-applying a description already known to be incomplete is the one
-// outcome that leaves a studio's table in a state no one planned.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RowApplyRefusesWholesale,
-	"SimpleQuest.Resolver.RowApplyRefusesWholesale", TestFlags)
-bool FQuestResolver_RowApplyRefusesWholesale::RunTest(const FString&)
-{
-	QuestTestFixtures::FRowWrite Rows(0);
-	AddBinding(*Rows.Mapping, TEXT("reward_gold"), TEXT("Amount"));
-	Rows.Content().Columns.Add(TEXT("reward_gold"));
-	Rows.Content().Rows[0].Cells.Add(TEXT("reward_gold"), FQuestDataValue::MakeString(TEXT("50")));
-	Rows.Prepare();
-	TestFalse(TEXT("The planner did refuse"), Rows.Plan.Refusals.IsEmpty());
-	Rows.Apply();
-	TestTrue(TEXT("The apply refuses"), Rows.Result.bRefused);
-	TestFalse(TEXT("There was no write"), Rows.Result.ChangedAnything());
-	if (!TestNotNull(TEXT("The row is still there"), Rows.Find())) return false;
-	TestEqual(TEXT("The other change was not applied"), Rows.Find()->label, FString(TEXT("Slay the boss")));
-	return true;
-}
-
-// THE AUTHORED-NAME PATH, which every other test in this file is structurally incapable of reaching. FQuestResolverTestRow
-// is NATIVE, and for a C++ struct GetAuthoredNameForField and GetFName are identical - so a resolver that looked columns
-// up by the wrong one passed the entire suite and was caught only by a hand-run against the single UserDefinedStruct
-// fixture in the repo. That fixture is untracked and cannot be regenerated. This is its replacement.
-//
-// A Blueprint-authored struct mangles member names with a GUID suffix ("label_2_A1B2..."), while every bundle column
-// carries the AUTHORED name. The failure mode is silent: a miss reads as "this column matches no property", which is a
-// legitimate thing to say about a column that genuinely has none - so the differ compared NOTHING and reported no
-// changes, which looks exactly like agreement.
-namespace
-{
-	struct FResolverStringField
-	{
-		TStrongObjectPtr<UUserDefinedStruct> Struct;
-		FStrProperty* Field = nullptr;
-		FString Authored;
-	};
-
-	FResolverStringField MakeResolverStringField(FAutomationTestBase& Verify, FName Name)
-	{
-		FResolverStringField Result;
-		Result.Struct.Reset(FStructureEditorUtils::CreateUserDefinedStruct(GetTransientPackage(), Name, RF_Transient));
-		auto* Struct = Result.Struct.Get();
-		if (!Verify.TestNotNull(TEXT("A Blueprint struct can be created"), Struct)) return {};
-		FEdGraphPinType StringType;
-		StringType.PinCategory = UEdGraphSchema_K2::PC_String;
-		if (!Verify.TestTrue(TEXT("A string member can be added"), FStructureEditorUtils::AddVariable(Struct, StringType))) return {};
-		for (TFieldIterator<FProperty> It(Struct); It; ++It)
-		{
-			if (auto* Field = CastField<FStrProperty>(*It)) { Result.Field = Field; break; }
-		}
-		if (!Verify.TestNotNull(TEXT("The string member is reflected"), Result.Field)) return {};
-		Result.Authored = Struct->GetAuthoredNameForField(Result.Field);
-		if (!Verify.TestNotEqual(TEXT("A Blueprint struct's property name differs from its authored name"),
-			Result.Field->GetName(), Result.Authored)) return {};
-		return Result;
-	}
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ColumnsResolveByAuthoredNameOnBlueprintStructs,
-	"SimpleQuest.Resolver.ColumnsResolveByAuthoredNameOnBlueprintStructs", TestFlags)
-bool FQuestResolver_ColumnsResolveByAuthoredNameOnBlueprintStructs::RunTest(const FString& Parameters)
-{
-	const auto Fixture = MakeResolverStringField(*this, TEXT("S_ResolverAuthoredNameProbe"));
-	if (!Fixture.Field) return false;
-	auto* Struct = Fixture.Struct.Get();
-	auto* StringProp = Fixture.Field;
-	const FString Authored = Fixture.Authored;
-	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_AuthoredNameProbe"), RF_Transactional);
-	Table->RowStruct = Struct;
-	Table->AddToRoot();
-
-	{
-		FStructOnScope Seed(Struct);
-		StringProp->SetPropertyValue(StringProp->ContainerPtrToValuePtr<void>(Seed.GetStructMemory()), TEXT("before"));
-		Table->AddRow(TEXT("r_one"), Seed.GetStructMemory(), Struct);
-	}
-
-	// The bundle names its column the way a SOURCE does - the authored name. Resolving that against the struct is the
-	// whole behaviour under test.
-	FQuestDataBundle Bundle;
-	FQuestDataTable Content;
-	FQuestDataRow Row;
-	Row.Key = TEXT("r_one");
-	Row.Cells.Add(Authored, FQuestDataValue::MakeString(TEXT("after")));
-	Content.Columns.Add(Authored);
-	Content.Rows.Add(MoveTemp(Row));
-	Bundle.TablesByType.Add(TEXT("content"), MoveTemp(Content));
-
-	UQuestImportMapping* Mapping = MakeMapping();
-
-	FQuestInPlacePlan Plan;
-	PlanQuestRowsIntoTable(Bundle, *Table, *Mapping, Plan);
-
-	TestTrue(TEXT("Nothing is refused"), Plan.Refusals.IsEmpty());
-	// The bug's signature was a WARNING here plus zero changes. Both halves are asserted: an unmatched column would
-	// warn, and comparing nothing would report no change.
-	TestTrue(TEXT("No column is reported unmatched"), Plan.Warnings.IsEmpty());
-	if (TestEqual(TEXT("The row is planned"), Plan.Entries.Num(), 1))
-	{
-		TestEqual(TEXT("...as an Update"), (int32)Plan.Entries[0].Action, (int32)EQuestNodePlanAction::Update);
-		if (TestEqual(TEXT("...with the differing cell detected"), Plan.Entries[0].Changes.Num(), 1))
-		{
-			TestEqual(TEXT("...named by its AUTHORED name"), Plan.Entries[0].Changes[0].Property, Authored);
-			TestEqual(TEXT("...showing what the table holds"), Plan.Entries[0].Changes[0].CurrentText, FString(TEXT("before")));
-		}
-	}
-
-	// And the applier resolves the same way - it had the identical bug in both of its loops.
-	FQuestApplyResult Result;
-	ApplyQuestRowPlan(*Table, Plan, Result);
-	TestEqual(TEXT("The write lands"), Result.PropertiesWritten, 1);
-
-	if (uint8* const* Written = Table->GetRowMap().Find(TEXT("r_one")))
-	{
-		TestEqual(TEXT("...into the mangled property behind the authored name"),
-			StringProp->GetPropertyValue(StringProp->ContainerPtrToValuePtr<void>(*Written)), FString(TEXT("after")));
-	}
-
-	Table->RemoveFromRoot();
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_EdgeQualifierResolvesToPin, "SimpleQuest.Resolver.Plan.EdgeQualifierResolvesToPin", TestFlags)
-bool FQuestResolver_EdgeQualifierResolvesToPin::RunTest(const FString& Parameters)
-{
-	/**
-	 * A qualifier is a SELECTOR, not a value. A source authors "activates()" meaning "this node's primary forward pin",
-	 * while an edge read back off the graph carries that pin's actual name - so a clean re-import used to report every
-	 * wire-bound edge as both a removal and an addition. The two must resolve to the same pin before being compared.
-	 * The live edge is built from the pin the node ACTUALLY has rather than from a literal: hard-coding the name would
-	 * make this test agree with a future rename instead of noticing it.
-	 */
-	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
-	UEdGraph* Root = Graph->QuestlineEdGraph;
-
-	UQuestlineNode_Step* From = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
-	From->QuestGuid = FGuid::NewGuid();
-	Root->AddNode(From);
-	From->PostPlacedNewNode();
-	From->AllocateDefaultPins();
-
-	UQuestlineNode_Step* To = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
-	To->QuestGuid = FGuid::NewGuid();
-	Root->AddNode(To);
-	To->PostPlacedNewNode();
-	To->AllocateDefaultPins();
-
-	const UEdGraphPin* Forward = nullptr;
-	for (const UEdGraphPin* Pin : From->Pins)
-	{
-		if (Pin && Pin->Direction == EGPD_Output && Pin->PinType.PinCategory == TEXT("QuestActivation")) { Forward = Pin; break; }
-	}
-	TestNotNull(TEXT("A content node has a forward activation pin"), Forward);
-	if (!Forward) { return false; }
-
-	const FString FromKey = From->QuestGuid.ToString(EGuidFormats::Digits);
-	const FString ToKey   = To->QuestGuid.ToString(EGuidFormats::Digits);
-
-	TMap<FString, FString> GuidByKey;
-	GuidByKey.Add(FromKey, FromKey);
-	GuidByKey.Add(ToKey, ToKey);
-
-	TMap<FString, const UQuestlineNodeBase*> NodeByGuid;
-	NodeByGuid.Add(FromKey, From);
-	NodeByGuid.Add(ToKey, To);
-
-	const TArray<FQuestDataEdge> Live = { { FromKey, FString::Printf(TEXT("activates(%s)"), *Forward->PinName.ToString()), ToKey } };
-
-	TArray<FQuestDataEdge> Added, Removed;
-	const TArray<FQuestDataEdge> Unqualified = { { FromKey, TEXT("activates()"), ToKey } };
-	CompareQuestEdges(Unqualified, Live, GuidByKey, NodeByGuid, Added, Removed);
-	TestEqual(TEXT("An unqualified selector matches the pin it selects, not a literal empty name"), Added.Num(), 0);
-	TestEqual(TEXT("...and reports no removal either"), Removed.Num(), 0);
-
-	// THE DETECTOR HAS TO FAIL ON KNOWN-BAD or the clean result above proves only that the differ went quiet. A wire
-	// that genuinely moved must still report, through the same resolution path that just made an unchanged one silent.
-	Added.Reset(); Removed.Reset();
-	const TArray<FQuestDataEdge> Rewired = { { FromKey, TEXT("activates()"), TEXT("somewhere_else") } };
-	CompareQuestEdges(Rewired, Live, GuidByKey, NodeByGuid, Added, Removed);
-	TestEqual(TEXT("A real rewire is still one addition"), Added.Num(), 1);
-	TestEqual(TEXT("...and one removal"), Removed.Num(), 1);
-
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_EdgeQualifierMatchesOutcomeLabel, "SimpleQuest.Resolver.Plan.EdgeQualifierMatchesOutcomeLabel", TestFlags)
-bool FQuestResolver_EdgeQualifierMatchesOutcomeLabel::RunTest(const FString& Parameters)
-{
-	/**
-	 * An outcome pin's NAME is the full gameplay tag, but a studio authors - and the mapping panel offers - the
-	 * namespace-stripped label. The differ has to see those as the same wire or a clean re-import reports every
-	 * outcome edge as a removal and an addition.
-	 * The pin is created directly rather than through a Step: outcome pins are discovered from an objective
-	 * BLUEPRINT's K2 nodes, so a real Step needs a content asset, while what the resolver actually reads is just a
-	 * QuestOutcome output pin whose FName is a tag. This builds that exact shape with no asset in the way.
-	 */
-	UQuestlineGraph* Graph = MakeTestQuestlineGraph();
-	UEdGraph* Root = Graph->QuestlineEdGraph;
-
-	UQuestlineNode_Step* From = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
-	From->QuestGuid = FGuid::NewGuid();
-	Root->AddNode(From);
-	From->PostPlacedNewNode();
-	From->AllocateDefaultPins();
-
-	UQuestlineNode_Step* To = NewObject<UQuestlineNode_Step>(Root, NAME_None, RF_Transactional);
-	To->QuestGuid = FGuid::NewGuid();
-	Root->AddNode(To);
-	To->PostPlacedNewNode();
-	To->AllocateDefaultPins();
-
-	const FName OutcomeTag(TEXT("SimpleQuest.Outcome.Solved"));
-	const UEdGraphPin* OutcomePin = From->CreatePin(EGPD_Output, TEXT("QuestOutcome"), OutcomeTag);
-	TestNotNull(TEXT("The outcome pin was created"), OutcomePin);
-	if (!OutcomePin) { return false; }
-
-	// The authored form, derived the way the mapping panel derives it. The inequality below is not decoration: if the
-	// label ever equalled the pin name, this test would silently be exercising the EXACT-NAME branch and proving
-	// nothing about the case it exists for.
-	const FString AuthoredLabel = FSimpleQuestEditorUtilities::GetOutcomeLabel(OutcomeTag).ToString();
-	TestNotEqual(TEXT("The authored label really does differ from the pin name"), AuthoredLabel, OutcomeTag.ToString());
-
-	const FString FromKey = From->QuestGuid.ToString(EGuidFormats::Digits);
-	const FString ToKey   = To->QuestGuid.ToString(EGuidFormats::Digits);
-
-	TMap<FString, FString> GuidByKey;
-	GuidByKey.Add(FromKey, FromKey);
-	GuidByKey.Add(ToKey, ToKey);
-
-	TMap<FString, const UQuestlineNodeBase*> NodeByGuid;
-	NodeByGuid.Add(FromKey, From);
-	NodeByGuid.Add(ToKey, To);
-
-	const TArray<FQuestDataEdge> Live     = { { FromKey, FString::Printf(TEXT("outcome(%s)"), *OutcomeTag.ToString()), ToKey } };
-	const TArray<FQuestDataEdge> Authored = { { FromKey, FString::Printf(TEXT("outcome(%s)"), *AuthoredLabel),        ToKey } };
-
-	TArray<FQuestDataEdge> Added, Removed;
-	CompareQuestEdges(Authored, Live, GuidByKey, NodeByGuid, Added, Removed);
-	TestEqual(TEXT("A label-form outcome edge matches the full-tag pin it names"), Added.Num(), 0);
-	TestEqual(TEXT("...and reports no removal either"), Removed.Num(), 0);
-
-	// Known-bad: a label naming no pin on this node must NOT quietly match. Without this the test passes just as well
-	// against a differ that resolved everything to nothing.
-	Added.Reset(); Removed.Reset();
-	const TArray<FQuestDataEdge> Wrong = { { FromKey, TEXT("outcome(Nonexistent)"), ToKey } };
-	CompareQuestEdges(Wrong, Live, GuidByKey, NodeByGuid, Added, Removed);
-	TestEqual(TEXT("An outcome naming no pin is still an addition"), Added.Num(), 1);
-	TestEqual(TEXT("...and the real edge is still a removal"), Removed.Num(), 1);
-
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_MixedClassChildrenKeepIndexOrder, "SimpleQuest.Resolver.Reattach.MixedClassChildrenKeepIndexOrder", TestFlags)
-bool FQuestResolver_MixedClassChildrenKeepIndexOrder::RunTest(const FString& Parameters)
-{
-	/**
-	 * Every instanced-child fixture in this suite until now used exactly ONE element, so the ordering path was never
-	 * exercised at all. Reward order is GRANT ORDER - the codebase's own note calls it the one compiled ordering that
-	 * is semantics rather than noise - so a rebuild that returns the right children in the wrong sequence is a real
-	 * defect that nothing here could see.
-	 * The rows are declared OUT OF ORDER and spread across three per-class tables, which is exactly how they land on
-	 * disk: a child row is filed under its own class's stem, so a three-element mixed array is three files. If the
-	 * rebuild followed row-encounter order rather than the bracket index, this test fails.
-	 */
-	UQuestlineNode_Reward* Owner = NewObject<UQuestlineNode_Reward>(GetTransientPackage());
-
-	FQuestDataBundle Bundle;
-	{
-		FQuestDataTable Loot;
-		AddRow(Loot, TEXT("n_reward/Rewards[2]"), { { TEXT("class"), TEXT("LootTableReward") }, { TEXT("RollCount"), TEXT("7") } });
-		Bundle.TablesByType.Add(TEXT("loot_table_reward"), MoveTemp(Loot));
-
-		FQuestDataTable Xp;
-		AddRow(Xp, TEXT("n_reward/Rewards[0]"), { { TEXT("class"), TEXT("XPReward") }, { TEXT("Amount"), TEXT("11") } });
-		Bundle.TablesByType.Add(TEXT("xp_reward"), MoveTemp(Xp));
-
-		FQuestDataTable Amount;
-		AddRow(Amount, TEXT("n_reward/Rewards[1]"), { { TEXT("class"), TEXT("AmountReward") }, { TEXT("Amount"), TEXT("22") } });
-		Bundle.TablesByType.Add(TEXT("amount_reward"), MoveTemp(Amount));
-	}
-
-	TSet<FString> Consumed;
-	TArray<FString> Warnings;
-	ReattachQuestInstancedChildren(Owner, TEXT("n_reward"), Bundle, Consumed, Warnings);
-
-	TestEqual(TEXT("All three declared children were rebuilt"), Owner->Rewards.Num(), 3);
-	if (Owner->Rewards.Num() != 3) { return false; }
-
-	// Class AND value at each slot: class alone would pass if two same-class children swapped.
-	const UXPReward* First = Cast<UXPReward>(Owner->Rewards[0].Get());
-	const UAmountReward* Second = Cast<UAmountReward>(Owner->Rewards[1].Get());
-	const ULootTableReward* Third = Cast<ULootTableReward>(Owner->Rewards[2].Get());
-
-	TestNotNull(TEXT("Index 0 is the XP reward declared as [0]"), First);
-	TestNotNull(TEXT("Index 1 is the amount reward declared as [1]"), Second);
-	TestNotNull(TEXT("Index 2 is the loot reward declared as [2]"), Third);
-	if (First)  { TestEqual(TEXT("...carrying its own restored value"), ReadIntProperty(First,  TEXT("Amount")),     11); }
-	if (Second) { TestEqual(TEXT("...carrying its own restored value"), ReadIntProperty(Second, TEXT("Amount")), 22); }
-	if (Third)  { TestEqual(TEXT("...carrying its own restored value"), ReadIntProperty(Third,  TEXT("RollCount")),   7); }
-
-	TestEqual(TEXT("Every child row was consumed"), Consumed.Num(), 3);
-	TestEqual(TEXT("No warnings on a well-formed rebuild"), Warnings.Num(), 0);
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ChildIndicesSortNumerically, "SimpleQuest.Resolver.Reattach.ChildIndicesSortNumerically", TestFlags)
-bool FQuestResolver_ChildIndicesSortNumerically::RunTest(const FString& Parameters)
-{
-	/**
-	 * TWELVE elements, because the bug only appears past ten. Child keys are text, and sorted as text "[10]" lands
-	 * before "[1]" - ']' is 0x5D, '0' is 0x30 - so a lexicographic order puts the whole teens block in the middle of
-	 * the single digits. The reattach parses the bracket to an int and sorts numerically; this is the test that can
-	 * tell those two apart, and no existing fixture has more than one element to tell them apart WITH.
-	 * Declared shuffled so the sort has to do work rather than accidentally agreeing with insertion order.
-	 */
-	UQuestlineNode_Reward* Owner = NewObject<UQuestlineNode_Reward>(GetTransientPackage());
-
-	static constexpr int32 Count = 12;
-	const int32 DeclareOrder[Count] = { 10, 3, 11, 0, 7, 1, 9, 4, 2, 8, 5, 6 };
-
-	FQuestDataBundle Bundle;
-	FQuestDataTable Xp;
-	for (int32 i = 0; i < Count; ++i)
-	{
-		// Amount == the element's own index, so a wrong ORDER is visible as a wrong VALUE at that slot.
-		const FString Key    = FString::Printf(TEXT("n_reward/Rewards[%d]"), DeclareOrder[i]);
-		const FString Amount = FString::FromInt(DeclareOrder[i]);
-		AddRow(Xp, *Key, { { TEXT("class"), TEXT("XPReward") }, { TEXT("Amount"), *Amount } });
-	}
-	Bundle.TablesByType.Add(TEXT("xp_reward"), MoveTemp(Xp));
-
-	TSet<FString> Consumed;
-	TArray<FString> Warnings;
-	ReattachQuestInstancedChildren(Owner, TEXT("n_reward"), Bundle, Consumed, Warnings);
-
-	TestEqual(TEXT("All twelve children were rebuilt"), Owner->Rewards.Num(), Count);
-	if (Owner->Rewards.Num() != Count) { return false; }
-
-	for (int32 i = 0; i < Count; ++i)
-	{
-		const UXPReward* At = Cast<UXPReward>(Owner->Rewards[i].Get());
-		if (!At) { AddError(FString::Printf(TEXT("Slot %d is not an XPReward"), i)); continue; }
-		TestEqual(*FString::Printf(TEXT("Slot %d holds the child declared as [%d]"), i, i), ReadIntProperty(At, TEXT("Amount")), i);
-	}
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RefusesDuplicateChildKey, "SimpleQuest.Resolver.Validate.RefusesDuplicateChildKey", TestFlags)
-bool FQuestResolver_RefusesDuplicateChildKey::RunTest(const FString& Parameters)
-{
-	/**
-	 * THE KNOWN-BAD FOR THE DUPLICATE-KEY GUARD. Child keys carry an array index minted from the live array length, so
-	 * two branches each appending one reward both mint Rewards[1] - and because a child row is filed under its own
-	 * CLASS, those two rows land in different files with no textual overlap for a merge to conflict on. The merge is
-	 * clean and the corpus is wrong.
-	 * Left unguarded the import does not fail: FindQuestChildRow returns the first key match while walking a TMap, so
-	 * one reward is built TWICE and the other never, with the array length coincidentally correct.
-	 */
-	FQuestDataBundle Bundle;
-
-	FQuestDataTable Self;
-	AddRow(Self, TEXT("TestLine"), { { TEXT("class"), TEXT("QuestlineGraph") } });
-	Bundle.TablesByType.Add(TEXT("questline_graph"), MoveTemp(Self));
-
-	// The SAME key in two per-class tables - the exact shape two independent appends produce.
-	FQuestDataTable Xp;
-	AddRow(Xp, TEXT("n_reward/Rewards[1]"), { { TEXT("class"), TEXT("XPReward") } });
-	Bundle.TablesByType.Add(TEXT("xp_reward"), MoveTemp(Xp));
-
-	FQuestDataTable Amount;
-	AddRow(Amount, TEXT("n_reward/Rewards[1]"), { { TEXT("class"), TEXT("AmountReward") } });
-	Bundle.TablesByType.Add(TEXT("amount_reward"), MoveTemp(Amount));
-
-	TMap<FString, const FQuestDataRow*> NodeRowsByKey;
-	TSet<FString> AllRowKeys;
-	FString Error;
-	const bool bValid = QuestBundle_Validate(Bundle, NodeRowsByKey, AllRowKeys, Error);
-
-	TestFalse(TEXT("Two rows claiming one key is refused"), bValid);
-	TestTrue(TEXT("...and the refusal names the offending key"), Error.Contains(TEXT("n_reward/Rewards[1]")));
-	return true;
-}
-
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_ExportMarkerCarriesItsRecipe, "SimpleQuest.Resolver.Export.MarkerCarriesRecipe", TestFlags)
-bool FQuestResolver_ExportMarkerCarriesItsRecipe::RunTest(const FString& Parameters)
-{
-	// The marker is a COMMITTED file that a reader arriving with nothing but the folder has to understand - a build server,
-	// a batch validator, a teammate's checkout. It had no coverage at all until this, which is a poor state for a format
-	// that lives in other people's repositories and is about to gain a field.
-	const FString Dir = FPaths::ProjectIntermediateDir() / TEXT("QuestResolverTests") / TEXT("ExportMarker");
-	IFileManager::Get().DeleteDirectory(*Dir, /*RequireExists*/ false, /*Tree*/ true);
-	IFileManager::Get().MakeDirectory(*Dir, /*Tree*/ true);
-
-	// ROUND TRIP - everything written comes back, the recipe included.
-	FQuestExportMarker Written;
-	Written.Format      = TEXT("TSV");
-	Written.SourceAsset = TEXT("/Game/Quests/QL_Thing.QL_Thing");
-	Written.Mapping     = TEXT("/Game/Quests/DA_Recipe.DA_Recipe");
-	Written.Files       = { TEXT("content.tsv"), TEXT("edges.tsv") };
-	TestTrue(TEXT("Marker written"), WriteQuestExportMarker(Dir, Written));
-
-	FQuestExportMarker ReadBack;
-	TestTrue(TEXT("Marker read"), ReadQuestExportMarker(Dir, ReadBack));
-	TestEqual(TEXT("The format survives"),      ReadBack.Format,       Written.Format);
-	TestEqual(TEXT("The source asset survives"), ReadBack.SourceAsset, Written.SourceAsset);
-	TestEqual(TEXT("The Mapping survives"),       ReadBack.Mapping,     Written.Mapping);
-	TestEqual(TEXT("The file list survives"),    ReadBack.Files.Num(), Written.Files.Num());
-	TestTrue(TEXT("An export claims its folder"), ReadBack.bOwned);
-
-	// A HAND-PLACED marker: provenance without ownership. This is the case the field exists for - a corpus we did not
-	// write, describing itself so a reader can find it, while refusing to be overwritten.
-	FQuestExportMarker Disclaimed = Written;
-	Disclaimed.bOwned = false;
-	TestTrue(TEXT("Disclaimed marker written"), WriteQuestExportMarker(Dir, Disclaimed));
-	FQuestExportMarker DisclaimedBack;
-	TestTrue(TEXT("Disclaimed marker read"), ReadQuestExportMarker(Dir, DisclaimedBack));
-	TestFalse(TEXT("A disclaimed folder is not ours to replace"), DisclaimedBack.bOwned);
-	TestEqual(TEXT("...while still naming its questline"), DisclaimedBack.SourceAsset, Written.SourceAsset);
-	TestEqual(TEXT("...and its Mapping"),                   DisclaimedBack.Mapping,     Written.Mapping);
-
-	// A CANONICAL export names no recipe, and blank has to come back blank rather than be guessed at.
-	FQuestExportMarker Canonical;
-	Canonical.Format      = TEXT("TSV");
-	Canonical.SourceAsset = TEXT("/Game/Quests/QL_Thing.QL_Thing");
-	TestTrue(TEXT("Canonical marker written"), WriteQuestExportMarker(Dir, Canonical));
-	FQuestExportMarker CanonicalBack;
-	TestTrue(TEXT("Canonical marker read"), ReadQuestExportMarker(Dir, CanonicalBack));
-	TestTrue(TEXT("A canonical export names no Mapping"), CanonicalBack.Mapping.IsEmpty());
-
-	// A MARKER WRITTEN BEFORE RECIPES WERE RECORDED still reads, and reads as canonical. That is the compatibility promise
-	// the field was added under, so it is asserted rather than assumed - and it is the arm that would break somebody's
-	// existing corpus rather than merely disappoint them.
-	const FString Legacy =
-		TEXT("# a comment line, which carries no equals sign\n")
-		TEXT("Format=TSV\n")
-		TEXT("SourceAsset=/Game/Quests/QL_Old.QL_Old\n")
-		TEXT("File=content.tsv\n");
-	TestTrue(TEXT("Legacy marker written"), FFileHelper::SaveStringToFile(Legacy, *(Dir / GQuestExportMarkerName),
-		FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM));
-	FQuestExportMarker LegacyBack;
-	TestTrue(TEXT("Legacy marker read"), ReadQuestExportMarker(Dir, LegacyBack));
-	TestEqual(TEXT("...with its source asset intact"), LegacyBack.SourceAsset, FString(TEXT("/Game/Quests/QL_Old.QL_Old")));
-	TestEqual(TEXT("...and its file list intact"),     LegacyBack.Files.Num(), 1);
-	TestTrue(TEXT("...and no Mapping, which reads as canonical"), LegacyBack.Mapping.IsEmpty());
-	// The compatibility half of the ownership default: a marker predating the field was written by our export, so an
-	// absent Owned line must read as OURS. Defaulting the other way would make every existing export folder refuse itself.
-	TestTrue(TEXT("...and is still ours to replace"), LegacyBack.bOwned);
-
-	// Left in place when something failed, so the file can be opened rather than reconstructed from assertions.
-	if (!HasAnyErrors())
-	{
-		IFileManager::Get().DeleteDirectory(*Dir, /*RequireExists*/ false, /*Tree*/ true);
-	}
-	return true;
-}
-
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_PlanJsonIsDeterministic, "SimpleQuest.Resolver.Report.PlanJsonIsDeterministic", TestFlags)
-bool FQuestResolver_PlanJsonIsDeterministic::RunTest(const FString& Parameters)
-{
-	// The artifact's entire value is that a build server can diff this commit's run against the last one, so a field that
-	// moves between runs turns every diff into noise. RENDERING THE SAME PLAN TWICE WOULD NOT TEST THAT - one TMap iterated
-	// twice inside one process usually yields the same order, so an unsorted map passes that version of the test happily.
-	// This builds the same CONTENT twice with every collection filled in the OPPOSITE ORDER, which is what a different
-	// discovery order, a different map history or a different machine actually hands the renderer.
-	auto MakeEntry = [](const FString& Key, const FString& Label, bool bReversed)
-	{
-		FQuestNodePlanEntry Entry;
-		Entry.Key              = Key;
-		Entry.Action           = EQuestNodePlanAction::Update;
-		Entry.Guid             = Key + TEXT("-guid");
-		Entry.ClassName        = TEXT("QuestlineNode_Step");
-		Entry.CurrentClassName = TEXT("QuestlineNode_Step");
-		Entry.GraphCell        = TEXT("root");
-		Entry.CurrentGraphCell = TEXT("root");
-		Entry.Label            = Label;
-
-		FQuestPropertyChange First;
-		First.Property     = TEXT("Alpha");
-		First.Kind         = EQuestPropertyChangeKind::Edit;
-		First.CurrentText  = TEXT("1");
-		First.IncomingText = TEXT("2");
-
-		FQuestPropertyChange Second;
-		Second.Property     = TEXT("Beta");
-		Second.Kind         = EQuestPropertyChangeKind::ChildAdded;
-		Second.IncomingText = TEXT("new");
-
-		if (bReversed) { Entry.Changes = { Second, First }; }
-		else           { Entry.Changes = { First, Second }; }
-		return Entry;
-	};
-
-	auto MakeItems = [&MakeEntry](bool bReversed)
-	{
-		FQuestInPlacePlan Plan;
-		Plan.Direction          = EQuestPlanDirection::IntoGraph;
-		Plan.TargetAssetPath    = TEXT("/Game/Q/QL_Thing.QL_Thing");
-		Plan.UntouchedNodeCount = 2;
-
-		const FQuestNodePlanEntry Alpha = MakeEntry(TEXT("n_alpha"), TEXT("Alpha Node"), bReversed);
-		const FQuestNodePlanEntry Beta  = MakeEntry(TEXT("n_beta"),  TEXT("Beta Node"),  bReversed);
-		if (bReversed) { Plan.Entries = { Beta, Alpha }; } else { Plan.Entries = { Alpha, Beta }; }
-
-		const FQuestDataEdge EdgeOne { TEXT("n_alpha"), TEXT("activates()"), TEXT("n_beta")  };
-		const FQuestDataEdge EdgeTwo { TEXT("n_beta"),  TEXT("activates()"), TEXT("n_alpha") };
-		if (bReversed) { Plan.AddedEdges = { EdgeTwo, EdgeOne }; Plan.RemovedEdges = { EdgeOne, EdgeTwo }; }
-		else           { Plan.AddedEdges = { EdgeOne, EdgeTwo }; Plan.RemovedEdges = { EdgeTwo, EdgeOne }; }
-
-		if (bReversed)
-		{
-			Plan.Refusals      = { TEXT("refusal two"), TEXT("refusal one") };
-			Plan.Warnings      = { TEXT("warning two"), TEXT("warning one") };
-			Plan.AmbiguousKeys = { TEXT("k_two"), TEXT("k_one") };
-			Plan.LabelByKey.Add(TEXT("n_beta"),  TEXT("Beta Node"));
-			Plan.LabelByKey.Add(TEXT("n_alpha"), TEXT("Alpha Node"));
-		}
-		else
-		{
-			Plan.Refusals      = { TEXT("refusal one"), TEXT("refusal two") };
-			Plan.Warnings      = { TEXT("warning one"), TEXT("warning two") };
-			Plan.AmbiguousKeys = { TEXT("k_one"), TEXT("k_two") };
-			Plan.LabelByKey.Add(TEXT("n_alpha"), TEXT("Alpha Node"));
-			Plan.LabelByKey.Add(TEXT("n_beta"),  TEXT("Beta Node"));
-		}
-
-		// A SECOND plan, so the run-level sort is exercised too. Discovery walks a directory, and directory enumeration
-		// order is not something a committed artifact may inherit.
-		FQuestInPlacePlan Other = Plan;
-		Other.TargetAssetPath = TEXT("/Game/Q/QL_Other.QL_Other");
-
-		FQuestPlanRunItem ItemA;
-		ItemA.Questline = Plan.TargetAssetPath;
-		ItemA.bPlanned  = true;
-		ItemA.Plan = Plan;
-		ItemA.Source.Folder   = TEXT("thing");
-		ItemA.Source.Format   = TEXT("TSV");
-		ItemA.Source.RowCount = 7;
-
-		FQuestPlanRunItem ItemB;
-		ItemB.Questline = Other.TargetAssetPath;
-		ItemB.bPlanned  = true;
-		ItemB.Plan = Other;
-		ItemB.Source.Folder   = TEXT("other");
-		ItemB.Source.Format   = TEXT("TSV");
-		ItemB.Source.RowCount = 3;
-
-		// A corpus whose asset does not exist yet: validated, never compared, and carrying NO plan. It goes in the fixture
-		// because a status that is never rendered is a status whose ordering was never exercised - and because its empty
-		// plan is exactly the shape that would read as "clean" if the status derivation ever lost its middle branch.
-		FQuestPlanRunItem ItemC;
-		ItemC.Questline = TEXT("/Game/Q/QL_Uncreated.QL_Uncreated");
-		ItemC.bPlanned  = false;
-		ItemC.Source.Folder   = TEXT("uncreated");
-		ItemC.Source.Format   = TEXT("TSV");
-		ItemC.Source.RowCount = 11;
-
-		TArray<FQuestPlanRunItem> Items;
-		if (bReversed) { Items = { ItemA, ItemC, ItemB }; } else { Items = { ItemB, ItemA, ItemC }; }
-		return Items;
-	};
-
-	const FString Forward = BuildQuestPlanRunJson(MakeItems(/*bReversed*/ false), TEXT("Data/Quests"), TEXT("refusals"));
-	const FString Reverse = BuildQuestPlanRunJson(MakeItems(/*bReversed*/ true),  TEXT("Data/Quests"), TEXT("refusals"));
-
-	// Guard against the DEGENERATE PASS: two empty strings are equal, and so are two renders that dropped everything they
-	// were given. An equality test with nothing on either side of it is the easiest green in the world to write by accident.
-	TestTrue(TEXT("The render is non-trivial"),        Forward.Len() > 200);
-	TestTrue(TEXT("...and states its schema version"), Forward.Contains(TEXT("\"schemaVersion\"")));
-	TestTrue(TEXT("...and carries both entries"),      Forward.Contains(TEXT("n_alpha")) && Forward.Contains(TEXT("n_beta")));
-	TestTrue(TEXT("...and quarantines its labels"),    Forward.Contains(TEXT("labelByKey")));
-	TestTrue(TEXT("...and all three plans"),           Forward.Contains(TEXT("QL_Thing")) && Forward.Contains(TEXT("QL_Other"))
-													   && Forward.Contains(TEXT("QL_Uncreated")));
-
-	// The status the empty plan must NOT get. An uncreated corpus and a perfectly-matching asset both render zero entries
-	// and zero counts, so this is the one assertion standing between them.
-	TestTrue(TEXT("An uncreated corpus reports validated"), Forward.Contains(TEXT("\"status\": \"validated\"")));
-	TestTrue(TEXT("...and its row count survives"),         Forward.Contains(TEXT("\"rowCount\": 11")));
-
-	if (Forward != Reverse)
-	{
-		// Inequality between two multi-KB strings is unreadable, and the one thing worth knowing is WHICH field moved.
-		int32 At = 0;
-		while (At < Forward.Len() && At < Reverse.Len() && Forward[At] == Reverse[At]) { ++At; }
-		const int32 From = FMath::Max(0, At - 80);
-		AddInfo(FString::Printf(TEXT("first difference at offset %d"), At));
-		AddInfo(FString::Printf(TEXT("  forward: %s"), *Forward.Mid(From, 200)));
-		AddInfo(FString::Printf(TEXT("  reverse: %s"), *Reverse.Mid(From, 200)));
-	}
-	TestEqual(TEXT("Both renders are the same length"),       Forward.Len(), Reverse.Len());
-	TestTrue(TEXT("Insertion order never reaches the file"),  Forward == Reverse);
-
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_EnumeratedColumnsUseAuthoredNames,
-	"SimpleQuest.Resolver.EnumeratedColumnsUseAuthoredNames", TestFlags)
-bool FQuestResolver_EnumeratedColumnsUseAuthoredNames::RunTest(const FString& Parameters)
-{
-	// The PLANNER matching authored names is covered next door. This covers the other end of the same fact: what the
-	// column ENUMERATOR offers a designer to pick from. The two must agree, because a picker that offers a name the
-	// planner cannot resolve produces a recipe that refuses every row of the struct it was built against.
-	const auto Fixture = MakeResolverStringField(*this, TEXT("S_ResolverEnumeratedNameProbe"));
-	if (!Fixture.Field) return false;
-	auto* Struct = Fixture.Struct.Get();
-	const FString Internal = Fixture.Field->GetName();
-	const FString Authored = Fixture.Authored;
-	UDataTable* Table = NewObject<UDataTable>(GetTransientPackage(), TEXT("DT_EnumeratedNameProbe"), RF_Transactional);
-	Table->RowStruct = Struct;
-	Table->AddToRoot();
-
-	const FQuestSourceColumns Columns = EnumerateDataTableColumns(TSoftObjectPtr<UDataTable>(Table));
-
-	TestTrue(TEXT("The table reads"), Columns.bReadable);
-	TestTrue(TEXT("The enumerator offers the AUTHORED name"), Columns.Columns.Contains(FName(*Authored)));
-	// The half that would still pass on the old behaviour if only the line above were checked, since a picker could
-	// legitimately offer both.
-	TestFalse(TEXT("...and not the internal one"), Columns.Columns.Contains(FName(*Internal)));
-
-	Table->RemoveFromRoot();
-	return true;
-}
-
-
-// HQ-PLAN. Applying a typed reset must satisfy the same comparison that planned it.
 namespace QuestTestFixtures
 {
 bool ReadRow(const FString& Field, const FString& Value, FQuestDataBundle& Bundle, bool Tsv = false)
@@ -5648,6 +5749,144 @@ bool FQuestTypedPreviewContract::RunTest(const FString&)
 	}
 	TestTrue(TEXT("No property changes proposed"), Entry.Changes.IsEmpty());
 	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_StructColumnIsStructural, "SimpleQuest.Resolver.Plan.StructColumnIsStructural", TestFlags)
+bool FQuestResolver_StructColumnIsStructural::RunTest(const FString& Parameters)
+{
+	// A decomposed struct's row names its type in a "struct" cell, the way an object's row names its class in "class".
+	// Both describe the row, not a property on it, so comparing the row against a live struct must not report the cell
+	// as a column that matches nothing. Writing a row always skipped it; comparing one did not, and warned once per
+	// struct row on every in-place plan. Any layout shows it, so the test uses this file's own row struct.
+	FQuestResolverTestRow Live;
+	FQuestDataRow Row;
+	Row.Key = TEXT("Owner/Rewards[0]/Payload");
+	Row.Cells.Add(TEXT("struct"), FQuestDataValue::MakeString(TEXT("QuestResolverTestRow")));
+
+	FQuestNodePlanEntry Entry;
+	FQuestInPlacePlan Plan;
+	DiffQuestContainerAgainstRow(FQuestResolverTestRow::StaticStruct(), &Live, Row, FString(), Entry, Plan);
+
+	TestEqual(TEXT("Unmatched-column warnings for a struct row's type cell"), Plan.Warnings.Num(), 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_UnregisteredTagKeepsItsName, "SimpleQuest.Resolver.Restore.UnregisteredTagKeepsItsName", TestFlags)
+bool FQuestResolver_UnregisteredTagKeepsItsName::RunTest(const FString& Parameters)
+{
+	// Loading an asset keeps a tag the project doesn't register, so the questline still names the tag its author picked.
+	// An import has to keep it too, whichever format wrote it: TSV writes a tag as (TagName="..."), JSON as the bare name
+	// and a container as an array of bare names. Only the TSV form kept the name; the JSON forms came back without it.
+	const FName Unregistered(TEXT("SimpleQuest.Test.NeverRegistered"));
+	if (!TestFalse(TEXT("The fixture's tag is registered"), FGameplayTag::RequestGameplayTag(Unregistered, false).IsValid()))
+	{
+		return false;
+	}
+	const FProperty* TagProp = FQuestResolverTestRow::StaticStruct()->FindPropertyByName(TEXT("outcome"));
+	// Any reflected FGameplayTagContainer will do. This one is exported from the runtime module and has no other duties.
+	const FProperty* ContainerProp = FGiveAvailabilityChange::StaticStruct()->FindPropertyByName(TEXT("NewlyEnabled"));
+	if (!TestNotNull(TEXT("The test row's tag field"), TagProp) || !TestNotNull(TEXT("FGiveAvailabilityChange's tag container"), ContainerProp))
+	{
+		return false;
+	}
+
+	FQuestResolverTestRow FromJson;
+	TestTrue(TEXT("The bare name is written"),
+		RestoreQuestCell(TagProp, TagProp->ContainerPtrToValuePtr<void>(&FromJson), FQuestDataValue::MakeString(Unregistered.ToString())));
+	TestEqual(TEXT("The tag a bare name writes"), FromJson.outcome.GetTagName(), Unregistered);
+
+	FQuestResolverTestRow FromTsv;
+	const FString TsvForm = FString::Printf(TEXT("(TagName=\"%s\")"), *Unregistered.ToString());
+	RestoreQuestCell(TagProp, TagProp->ContainerPtrToValuePtr<void>(&FromTsv), FQuestDataValue::MakeString(TsvForm));
+	TestEqual(TEXT("The tag the (TagName=...) form writes"), FromTsv.outcome.GetTagName(), Unregistered);
+
+	// A registered tag beside the unregistered one, so a count of one shows the name dropped rather than the array skipped.
+	FQuestDataValue JsonContainer;
+	JsonContainer.Kind = EQuestDataValueKind::Array;
+	JsonContainer.Elements.Add(FQuestDataValue::MakeString(TAG_Outcome_AnyOutcome.GetTag().ToString()));
+	JsonContainer.Elements.Add(FQuestDataValue::MakeString(Unregistered.ToString()));
+	FGiveAvailabilityChange Change;
+	RestoreQuestCell(ContainerProp, ContainerProp->ContainerPtrToValuePtr<void>(&Change), JsonContainer);
+	TestEqual(TEXT("Tags a JSON array of one registered and one unregistered name writes"), Change.NewlyEnabled.Num(), 2);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_PlanSaysWhatItSkipsOrKeeps, "SimpleQuest.Resolver.Plan.SaysWhatItSkipsOrKeeps", TestFlags)
+bool FQuestResolver_PlanSaysWhatItSkipsOrKeeps::RunTest(const FString& Parameters)
+{
+	// A re-import plan compares each cell by writing it into a scratch copy of the live value. A cell that didn't read left
+	// the copy as it was, so the plan showed no change and said nothing. It has to name a value it can't read and a tag the
+	// project doesn't register, and plan the kept tag as the change it is. The first test checks the tag is unregistered.
+	const FString Unregistered = TEXT("SimpleQuest.Test.NeverRegistered");
+	FQuestResolverTestRow Live;
+	FQuestDataRow Row;
+	Row.Key = TEXT("NodeA");
+	Row.Cells.Add(TEXT("outcome"), FQuestDataValue::MakeString(Unregistered));
+	Row.Cells.Add(TEXT("amount"), FQuestDataValue::MakeString(TEXT("not a number")));
+
+	FQuestNodePlanEntry Entry;
+	FQuestInPlacePlan Plan;
+	DiffQuestContainerAgainstRow(FQuestResolverTestRow::StaticStruct(), &Live, Row, FString(), Entry, Plan);
+
+	TestEqual(TEXT("Changes planned for an unregistered tag and an unreadable number"), Entry.Changes.Num(), 1);
+	TestEqual(TEXT("Warnings for an unregistered tag and an unreadable number"), Plan.Warnings.Num(), 2);
+	TestTrue(TEXT("A warning names the unregistered tag"),
+		Plan.Warnings.ContainsByPredicate([&Unregistered](const FString& Warning) { return Warning.Contains(Unregistered); }));
+	TestTrue(TEXT("A warning names the unreadable column"),
+		Plan.Warnings.ContainsByPredicate([](const FString& Warning) { return Warning.Contains(TEXT("'amount'")); }));
+
+	// The control: a registered tag plans its change without a word, so the warning above isn't one every tag draws.
+	FQuestDataRow RegisteredRow;
+	RegisteredRow.Key = TEXT("NodeB");
+	RegisteredRow.Cells.Add(TEXT("outcome"), FQuestDataValue::MakeString(TAG_Outcome_AnyOutcome.GetTag().ToString()));
+	FQuestNodePlanEntry RegisteredEntry;
+	FQuestInPlacePlan RegisteredPlan;
+	DiffQuestContainerAgainstRow(FQuestResolverTestRow::StaticStruct(), &Live, RegisteredRow, FString(), RegisteredEntry, RegisteredPlan);
+	TestEqual(TEXT("Changes planned for a registered tag"), RegisteredEntry.Changes.Num(), 1);
+	TestEqual(TEXT("Warnings for a registered tag"), RegisteredPlan.Warnings.Num(), 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestResolver_RestoreSaysWhatItSkipsOrKeeps, "SimpleQuest.Resolver.Restore.SaysWhatItSkipsOrKeeps", TestFlags)
+bool FQuestResolver_RestoreSaysWhatItSkipsOrKeeps::RunTest(const FString& Parameters)
+{
+	// Creating a questline writes every row through RestoreQuestRowProperties, which used to ignore whether each cell
+	// landed, so a round trip could report "0 warning(s)" over tags it had dropped. The row the plan test reads has to draw
+	// the same two warnings here, while a plain string beside them lands without one.
+	const FString Unregistered = TEXT("SimpleQuest.Test.NeverRegistered");
+	FQuestResolverTestRow Live;
+	FQuestDataRow Row;
+	Row.Key = TEXT("NodeA");
+	Row.Cells.Add(TEXT("outcome"), FQuestDataValue::MakeString(Unregistered));
+	Row.Cells.Add(TEXT("amount"), FQuestDataValue::MakeString(TEXT("not a number")));
+	Row.Cells.Add(TEXT("label"), FQuestDataValue::MakeString(TEXT("plain")));
+
+	TArray<FString> Warnings;
+	RestoreQuestRowProperties(FQuestResolverTestRow::StaticStruct(), &Live, Row, Warnings);
+
+	TestEqual(TEXT("Warnings for an unregistered tag and an unreadable number"), Warnings.Num(), 2);
+	TestTrue(TEXT("A warning names the unregistered tag"),
+		Warnings.ContainsByPredicate([&Unregistered](const FString& Warning) { return Warning.Contains(Unregistered); }));
+	TestTrue(TEXT("A warning names the unreadable column"),
+		Warnings.ContainsByPredicate([](const FString& Warning) { return Warning.Contains(TEXT("'amount'")); }));
+	TestEqual(TEXT("The plain string's value"), Live.label, FString(TEXT("plain")));
+
+	// A tag container reports each unregistered tag it kept, and not the registered one beside it.
+	const FProperty* ContainerProp = FGiveAvailabilityChange::StaticStruct()->FindPropertyByName(TEXT("NewlyEnabled"));
+	if (!TestNotNull(TEXT("FGiveAvailabilityChange's tag container"), ContainerProp))
+	{
+		return false;
+	}
+	FQuestDataValue JsonContainer;
+	JsonContainer.Kind = EQuestDataValueKind::Array;
+	JsonContainer.Elements.Add(FQuestDataValue::MakeString(TAG_Outcome_AnyOutcome.GetTag().ToString()));
+	JsonContainer.Elements.Add(FQuestDataValue::MakeString(Unregistered));
+	FGiveAvailabilityChange Change;
+	TArray<FString> ContainerWarnings;
+	RestoreQuestCellForImport(ContainerProp, ContainerProp->ContainerPtrToValuePtr<void>(&Change), JsonContainer, TEXT("NodeC"),
+		TEXT("NewlyEnabled"), ContainerWarnings);
+	TestEqual(TEXT("Warnings for a container of one registered and one unregistered tag"), ContainerWarnings.Num(), 1);
+	return true;
 }
 
 #endif // WITH_DEV_AUTOMATION_TESTS

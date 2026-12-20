@@ -22,3 +22,9 @@ class UDataTable;
  */
 void ApplyQuestRowPlan(UDataTable& Destination, const FQuestInPlacePlan& Plan, FQuestApplyResult& OutResult);
 
+// The reviewed plan now owns its input. Keep callers of the original helper source-compatible.
+inline void ApplyQuestRowPlan(UDataTable& Destination, const FQuestInPlacePlan& Plan,
+	const TMap<FString, const FQuestDataRow*>&, FQuestApplyResult& OutResult)
+{
+	ApplyQuestRowPlan(Destination, Plan, OutResult);
+}

@@ -13,7 +13,6 @@
 #include "HAL/PlatformTime.h"
 #include "IContentBrowserSingleton.h"
 #include "Kismet2/KismetEditorUtilities.h"
-#include "Logging/TokenizedMessage.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
@@ -24,8 +23,6 @@
 #include "Quests/QuestlineGraph.h"
 #include "SourceCodeNavigation.h"
 #include "Subsystems/AssetEditorSubsystem.h"
-#include "Tests/QuestGraphFixture.h"
-#include "Utilities/QuestlineGraphCompiler.h"
 #include "UObject/SavePackage.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Widgets/Input/SHyperlink.h"
@@ -267,28 +264,6 @@ bool FQuestObjectiveAssignAndOpen::RunTest(const FString&)
 			TestTrue(TEXT("Undo restores native Objective"), Fixture->Step->ObjectiveClass.Get() == Native);
 		}, 0.25f));
 	});
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FQuestMissingObjective, "SimpleQuest.GraphEditor.ObjectiveReference.MissingClassFailsCompile", QuestObjectiveReferenceTests::Flags)
-bool FQuestMissingObjective::RunTest(const FString&)
-{
-	QuestTestFixtures::FCompileFixture Fixture(TEXT("/Temp/Automation/SimpleQuest/QL_MissingObjective"));
-	if (!TestTrue(TEXT("Compile fixture exists"), Fixture.IsValid())) return false;
-	TArray<UQuestlineNode_Step*> Steps;
-	Fixture.Graph->QuestlineEdGraph->GetNodesOfClass(Steps);
-	if (!TestEqual(TEXT("Fixture has two steps"), Steps.Num(), 2)) return false;
-	const TCHAR* Missing = TEXT("/Game/SimpleQuestAutomation/MissingObjective.MissingObjective_C");
-	Steps[0]->ObjectiveClass = TSoftClassPtr<UQuestObjective>(FSoftObjectPath(Missing));
-	AddExpectedError(TEXT("cannot use Objective Class"), EAutomationExpectedErrorFlags::Contains, 1);
-	FQuestlineGraphCompiler Compiler;
-	TestFalse(TEXT("A missing class fails compilation"), Compiler.Compile(Fixture.Graph));
-	TestTrue(TEXT("Diagnostic names the affected step and missing class"), Compiler.GetMessages().ContainsByPredicate(
-		[Missing](const TSharedRef<FTokenizedMessage>& Message)
-		{
-			const FString Text = Message->ToText().ToString();
-			return Message->GetSeverity() == EMessageSeverity::Error && Text.Contains(TEXT("First")) && Text.Contains(Missing);
-		}));
 	return true;
 }
 

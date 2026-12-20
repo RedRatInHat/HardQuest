@@ -225,7 +225,61 @@ bool UQuestObjective::WarnIfReleased(const TCHAR* EntryPoint) const
 	return true;
 }
 
+void UQuestObjective::BindStepSignals()
+{
+	OnQuestObjectiveComplete.AddDynamic(this, &UQuestObjective::ForwardComplete);
+	OnQuestObjectiveProgress.AddDynamic(this, &UQuestObjective::ForwardProgress);
+	OnQuestObjectiveRefused.AddDynamic(this, &UQuestObjective::ForwardRefused);
+	OnQuestObjectiveTriggerDeactivation.AddDynamic(this, &UQuestObjective::ForwardTriggerDeactivation);
+	OnQuestObjectiveTriggerSatisfied.AddDynamic(this, &UQuestObjective::ForwardTriggerSatisfied);
+}
+
+void UQuestObjective::ForwardComplete(FGameplayTag OutcomeTag, FName PathIdentity)
+{
+	if (bHasCompleted || !LiveOwner()) return;
+	FinishObjective(OutcomeTag, PathIdentity, {}, {}, NAME_None);
+}
+
+void UQuestObjective::ForwardProgress(FQuestObjectiveTriggerContext Context)
+{
+	if (!LiveOwner()) return;
+	const auto Updating = GuardQuestStateChange();
+	PublishObservation(TEXT("OnQuestObjectiveProgress"), &UQuestStep::OnObjectiveProgress,
+		NAME_None, OnQuestObjectiveProgress, Context);
+}
+
+void UQuestObjective::ForwardRefused(FGameplayTag Reason, FQuestObjectiveTriggerContext Context)
+{
+	if (!LiveOwner()) return;
+	const auto Updating = GuardQuestStateChange();
+	PublishObservation(TEXT("OnQuestObjectiveRefused"), &UQuestStep::OnObjectiveRefused,
+		NAME_None, OnQuestObjectiveRefused, Reason, Context);
+}
+
+void UQuestObjective::ForwardTriggerDeactivation(FGameplayTag OutcomeTag, FQuestObjectiveTriggerContext Context)
+{
+	if (!LiveOwner()) return;
+	const auto Updating = GuardQuestStateChange();
+	PublishObservation(TEXT("OnQuestObjectiveTriggerDeactivation"), &UQuestStep::OnObjectiveTriggerDeactivation,
+		NAME_None, OnQuestObjectiveTriggerDeactivation, OutcomeTag, Context);
+}
+
+void UQuestObjective::ForwardTriggerSatisfied(FQuestObjectiveTriggerContext Context)
+{
+	if (!LiveOwner()) return;
+	const auto Updating = GuardQuestStateChange();
+	PublishObservation(TEXT("OnQuestObjectiveTriggerSatisfied"), &UQuestStep::OnObjectiveTriggerSatisfied,
+		NAME_None, OnQuestObjectiveTriggerSatisfied, Context);
+}
+
 void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FName PathIdentity, const FQuestObjectiveTriggerContext& InCompletionContext, const FQuestObjectiveActivationParams& InForwardParams)
+{
+	FinishObjective(OutcomeTag, PathIdentity, InCompletionContext, InForwardParams,
+		GET_FUNCTION_NAME_CHECKED(UQuestObjective, ForwardComplete));
+}
+
+void UQuestObjective::FinishObjective(FGameplayTag OutcomeTag, FName PathIdentity, const FQuestObjectiveTriggerContext& InCompletionContext,
+	const FQuestObjectiveActivationParams& InForwardParams, FName Forwarder)
 {
 	// *** ONE COMPLETION PER ACTIVATION. *** Set before the broadcast, not after, so a re-entrant call from inside
 	// the cascade is refused too. This is the same rule RefuseOverlappingExitAttribution enforces at compile time
@@ -280,9 +334,10 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 	// placements supply NAME_None and depend on this fallback for back-compat; dynamic K2 placements supply an
 	// explicit PathIdentity from the node's authored PathName.
 	const FName ResolvedPath = PathIdentity.IsNone() ? OutcomeTag.GetTagName() : PathIdentity;
-	if (auto* Owner = LiveOwner()) Owner->OnObjectiveComplete(OutcomeTag, ResolvedPath);
-	if (!Activation().CanMutate()) return;
-	OnQuestObjectiveComplete.Broadcast(OutcomeTag, ResolvedPath);
+	// Acceptance above is final. A synchronous stop can revoke subsequent
+	// commands, but it cannot cancel the direct notification already owed.
+	PublishObservation(TEXT("CompleteObjectiveWithOutcome"), &UQuestStep::OnObjectiveComplete,
+		Forwarder, OnQuestObjectiveComplete, OutcomeTag, ResolvedPath);
 
 	// No forced teardown. The Step releases its reference at the end of THIS frame (UQuestStep::ScheduleCompletedObjectiveRelease) -
 	// which is what keeps the rest of this execution chain working - and garbage collection takes the objective once
@@ -290,20 +345,33 @@ void UQuestObjective::CompleteObjectiveWithOutcome(FGameplayTag OutcomeTag, FNam
 }
 
 template <typename TOwnerHandler, typename TDelegate, typename... TArgs>
-void UQuestObjective::PublishObservation(const TCHAR* EntryPoint, TOwnerHandler Handler, TDelegate& Direct, const TArgs&... Args)
+void UQuestObjective::PublishObservation(const TCHAR* EntryPoint, TOwnerHandler Handler, FName Forwarder, TDelegate& Direct, const TArgs&... Args)
 {
 	// The step may stop the run, replace it and collect garbage inside its handler.
 	const TStrongObjectPtr<UQuestObjective> KeepAlive(this);
 	const FActivation Source = Activation();
 	if (Source.Access == EAccess::ReadOnly) return;
-	if (Source.RootStep) (Source.RootStep->*Handler)(Args...);
+	// Pin the owner as well. An Ended listener can replace the registry and
+	// collect garbage before the owner's original delegate call unwinds.
+	const TStrongObjectPtr<UQuestStep> Owner(Source.RootStep);
+	const auto* State = ObjectiveState(*this);
+	const auto Domain = State ? State->Delivery : nullptr;
+	if (Owner.IsValid()) (Owner.Get()->*Handler)(Args...);
 	else if (Source.Access == EAccess::Retired) WarnIfReleased(EntryPoint);
+
+	// A native Broadcast is already delivering to the other subscribers.
+	if (Forwarder.IsNone()) return;
+
+	// Helpers deliver to the owner even if the delegate was cleared. Omit
+	// only our forwarding binding from the observer snapshot. Keep the live
+	// delegate intact in case a listener publishes again synchronously.
+	TDelegate Observers = Direct;
+	Observers.Remove(this, Forwarder);
 
 	// A retired sender still owes its observers the notification. It cannot
 	// lend them permission to issue commands against a replacement activation.
-	const auto* State = Activation().CanMutate() ? nullptr : ObjectiveState(*this);
-	const FObjectiveCleanupScope LocalOnly(State ? State->Delivery : nullptr);
-	Direct.Broadcast(Args...);
+	const FObjectiveCleanupScope LocalOnly(Activation().CanMutate() ? nullptr : Domain);
+	Observers.Broadcast(Args...);
 }
 
 void UQuestObjective::ReportProgress(const FQuestObjectiveTriggerContext& ProgressContext)
@@ -312,7 +380,7 @@ void UQuestObjective::ReportProgress(const FQuestObjectiveTriggerContext& Progre
 	const FQuestObjectiveTriggerContext Effective = ResolveTriggerContext(ProgressContext);
 	UE_LOG(LogSimpleQuestActivation, Verbose, TEXT("ReportProgress: %d/%d - %s"), Effective.CurrentCount, Effective.RequiredCount, *GetFullName());
 	PublishObservation(TEXT("ReportProgress"), &UQuestStep::OnObjectiveProgress,
-		OnQuestObjectiveProgress, Effective);
+		GET_FUNCTION_NAME_CHECKED(UQuestObjective, ForwardProgress), OnQuestObjectiveProgress, Effective);
 }
 
 void UQuestObjective::RefuseTrigger(FGameplayTag RefusalReason, const FQuestObjectiveTriggerContext& TriggerContext)
@@ -323,7 +391,7 @@ void UQuestObjective::RefuseTrigger(FGameplayTag RefusalReason, const FQuestObje
 		Effective.TriggeredActor ? *Effective.TriggeredActor->GetName() : TEXT("(none)"),
 		*GetFullName());
 	PublishObservation(TEXT("RefuseTrigger"), &UQuestStep::OnObjectiveRefused,
-		OnQuestObjectiveRefused, RefusalReason, Effective);
+		GET_FUNCTION_NAME_CHECKED(UQuestObjective, ForwardRefused), OnQuestObjectiveRefused, RefusalReason, Effective);
 }
 
 void UQuestObjective::PublishTriggerDeactivation(FGameplayTag OutcomeTag, const FQuestObjectiveTriggerContext& FinalContext)
@@ -333,7 +401,7 @@ void UQuestObjective::PublishTriggerDeactivation(FGameplayTag OutcomeTag, const 
 		*OutcomeTag.ToString(),
 		*GetFullName());
 	PublishObservation(TEXT("PublishTriggerDeactivation"), &UQuestStep::OnObjectiveTriggerDeactivation,
-		OnQuestObjectiveTriggerDeactivation, OutcomeTag, Effective);
+		GET_FUNCTION_NAME_CHECKED(UQuestObjective, ForwardTriggerDeactivation), OnQuestObjectiveTriggerDeactivation, OutcomeTag, Effective);
 }
 
 void UQuestObjective::PublishTriggerSatisfied(const FQuestObjectiveTriggerContext& TriggerContext)
@@ -343,7 +411,7 @@ void UQuestObjective::PublishTriggerSatisfied(const FQuestObjectiveTriggerContex
 		Effective.TriggeredActor ? *Effective.TriggeredActor->GetName() : TEXT("null"),
 		*GetFullName());
 	PublishObservation(TEXT("PublishTriggerSatisfied"), &UQuestStep::OnObjectiveTriggerSatisfied,
-		OnQuestObjectiveTriggerSatisfied, Effective);
+		GET_FUNCTION_NAME_CHECKED(UQuestObjective, ForwardTriggerSatisfied), OnQuestObjectiveTriggerSatisfied, Effective);
 }
 
 void UQuestObjective::MarkReleased()

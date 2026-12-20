@@ -100,7 +100,6 @@ private:
 	void EndPublicationTest(class FAutomationTestBase* Test);
 	TUniqueFunction<void()> RestorePublication;
 #endif
-	FDelegateHandle AssetDuplicateHandle;
 	TSharedPtr<FQuestlineGraphAssetTypeActions> QuestlineGraphAssetTypeActions;
 
 	/** Renames from an in-memory compile whose package has yet to save successfully. */
@@ -147,6 +146,7 @@ private:
 	 * lists cannot fall out of step.
 	 */
 	TArray<TSharedRef<class IAssetTypeActions>> QuestAssetTypeActions;
+	FDelegateHandle AssetDuplicateHandle;
 	TSharedPtr<FQuestlineGraphNodeFactory> QuestlineGraphNodeFactory;
 	TSharedPtr<FGraphPanelPinConnectionFactory> QuestlineConnectionFactory;
 	

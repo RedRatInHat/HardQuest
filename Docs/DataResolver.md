@@ -108,3 +108,7 @@ UnrealEditor-Cmd.exe <project>.uproject -run=QuestPlanScan -Root=<dir> [-OutputJ
 The JSON is a **stable artifact rather than a formatted log**: field names and collection ordering are fixed, so two runs over unchanged data produce byte-identical files and diffing this commit's run against the last is signal rather than churn. Each plan names both ends - the questline, and the corpus folder it came from relative to `-Root` - alongside its status, counts, refusals, warnings and per-node property changes.
 
 A corpus whose questline doesn't exist yet reports `validated` rather than failing: the source is read and checked on its own terms, which is a different answer from "the asset already matches it". Wrapper scripts are at `Scripts/RunQuestPlanScan.bat` and `Scripts/RunQuestPlanScan.sh`.
+
+### Reconnecting custom nodes
+
+When an in-place edit creates or changes a custom node and connects a new wire to it, the planner needs the future pins at both ends. If the node can safely build pins on a temporary object without side effects, opt in with `UCLASS(meta=(QuestPreviewPins))`. Otherwise apply the property changes separately, then preview the connections with the updated pins. Editing an existing node without adding a wire does not require this opt-in.

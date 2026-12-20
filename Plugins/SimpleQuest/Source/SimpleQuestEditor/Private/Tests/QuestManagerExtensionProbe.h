@@ -45,8 +45,11 @@ class UQuestManagerExtensionProbe : public UQuestManagerSubsystem
 {
 	GENERATED_BODY()
 public:
+	using UQuestManagerSubsystem::GetNodeSaveKey;
 	mutable TArray<FName> Calls;
 	bool bAdjustPolicy = false;
+	TOptional<EQuestActivationProvenance> OverrideProvenance;
+	FName RedirectReceiver, RedirectFrom, RedirectTo;
 	mutable TSet<FSoftObjectPath> Filtered;
 	FSoftObjectPath Extra, Exclude;
 	const TSet<FSoftObjectPath>& GetKnownLoadedGraphPaths() const override
@@ -61,6 +64,8 @@ public:
 	TFunction<void()> BeforeStash;
 	TFunction<void()> AfterStash;
 	mutable TFunction<void()> AfterDeferred;
+	TFunction<TMap<FGuid, FQuestObjectiveRuntimeContext>()> DeferredOverride;
+	TFunction<TMap<FGuid, FSimpleQuestObjectiveSaveState>()> ProgressOverride;
 protected:
 	void Initialize(FSubsystemCollectionBase& Collection) override { Super::Initialize(Collection); }
 	void Deinitialize() override { Super::Deinitialize(); }
@@ -100,7 +105,13 @@ protected:
 	{
 		Calls.Add(TEXT("ActivateNodeByTag"));
 		if (BeforeActivate) { auto Callback = MoveTemp(BeforeActivate); Callback(); }
-		Super::ActivateNodeByTag(NodeTagName, Provenance, IncomingOutcomeTag, IncomingSourceTag, bBypassGiverGate, bAdjustPolicy ? !bBypassPrerequisites : bBypassPrerequisites);
+		if (!RedirectFrom.IsNone() && (RedirectReceiver.IsNone() || NodeTagName == RedirectReceiver) &&
+		    IncomingSourceTag == RedirectFrom)
+		{
+			IncomingSourceTag = RedirectTo;
+			RedirectFrom = NAME_None; // Only the first hop is overridden. Forward must carry the result itself.
+		}
+		Super::ActivateNodeByTag(NodeTagName, OverrideProvenance.Get(Provenance), IncomingOutcomeTag, IncomingSourceTag, bBypassGiverGate, bAdjustPolicy ? !bBypassPrerequisites : bBypassPrerequisites);
 	}
 	FQuestAdvancementHold HoldQuestAdvancement(FGameplayTag QuestTag, FName Reason, bool bHoldDeactivation) override
 	{
@@ -135,18 +146,21 @@ protected:
 		Super::StashPendingRestore(Graphs, Deferred, ObjectiveStates);
 		if (AfterStash) { auto Callback = MoveTemp(AfterStash); Callback(); }
 	}
+public:
+	// Custom adapters may inspect these two views independently of a full save.
 	TMap<FGuid, FQuestObjectiveRuntimeContext> CaptureDeferredActivations() const override
 	{
 		Calls.Add(TEXT("CaptureDeferredActivations"));
-		auto Pending = Super::CaptureDeferredActivations();
+		auto Pending = DeferredOverride ? DeferredOverride() : Super::CaptureDeferredActivations();
 		if (AfterDeferred) { auto Callback = MoveTemp(AfterDeferred); Callback(); }
 		return Pending;
 	}
 	TMap<FGuid, FSimpleQuestObjectiveSaveState> CaptureObjectiveStates() const override
 	{
 		Calls.Add(TEXT("CaptureObjectiveStates"));
-		return Super::CaptureObjectiveStates();
+		return ProgressOverride ? ProgressOverride() : Super::CaptureObjectiveStates();
 	}
+protected:
 	void ResetQuestRunState(FGameplayTag QuestTag) override
 	{
 		Calls.Add(TEXT("ResetQuestRunState"));

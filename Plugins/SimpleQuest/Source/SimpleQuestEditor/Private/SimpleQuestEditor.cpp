@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Greg Bussell
+﻿// Copyright (c) 2026 Greg Bussell
 // SPDX-License-Identifier: MIT
 
 #include "SimpleQuestEditor.h"
@@ -8,6 +8,7 @@
 #include "Misc/ITransaction.h"
 #include "AssetTypes/QuestlineGraphAssetTypeActions.h"
 #include "AssetToolsModule.h"
+#include "Toolkit/QuestGraphEditing.h"
 #include "Modules/ModuleManager.h"
 #include "EdGraphUtilities.h"
 #include "GameplayTagRedirectors.h"
@@ -26,7 +27,6 @@
 #include "Nodes/QuestlineNode_Knot.h"
 #include "Settings/SimpleQuestSettings.h"
 #include "Toolkit/QuestlineGraphEditorCommands.h"
-#include "Toolkit/QuestGraphEditing.h"
 #include "Utilities/QuestTagComposer.h"
 #include "Engine/Blueprint.h"
 #include "Quests/QuestNodeBase.h"
@@ -314,11 +314,11 @@ void FSimpleQuestEditor::StartupModule()
 	FAssetRegistryModule& ARModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry");
 	IAssetRegistry& AR = ARModule.Get();
 	
+	AssetDuplicateHandle = UQuestlineGraph::OnAuthoredGraphDuplicated.AddStatic(&FQuestGraphEditing::RemapDuplicatedAsset);
 	// Always subscribe - OnFilesLoaded fires when async loading finishes, whenever that is. If the AR is already done loading
 	// when we subscribe, the delegate will not fire, so we also call immediately as a fallback for that case.
 	AR.OnFilesLoaded().AddRaw(this, &FSimpleQuestEditor::RegisterTagsFromAssetRegistry);
 	AR.OnAssetRemoved().AddRaw(this, &FSimpleQuestEditor::OnAssetRemoved);
-	AssetDuplicateHandle = UQuestlineGraph::OnAuthoredGraphDuplicated.AddStatic(&FQuestGraphEditing::RemapDuplicatedAsset);
 	FEditorDelegates::PostUndoRedo.AddRaw(this, &FSimpleQuestEditor::OnQuestUndoRedo);
 	TagReferencePreSaveHandle = FCoreUObjectDelegates::OnObjectPreSave.AddRaw(this, &FSimpleQuestEditor::BeforeAssetSave);
 	TagReferenceAssetLoadedHandle = FCoreUObjectDelegates::OnAssetLoaded.AddStatic(&FSimpleQuestEditorUtilities::RememberLoadedTagReferenceAsset);
@@ -713,7 +713,6 @@ void FSimpleQuestEditor::ShutdownModule()
 	FAutomationTestFramework::Get().OnTestEndEvent.RemoveAll(this);
 	EndPublicationTest(nullptr);
 #endif
-	UQuestlineGraph::OnAuthoredGraphDuplicated.Remove(AssetDuplicateHandle);
 	FEditorDelegates::PostUndoRedo.RemoveAll(this);
 	UPackage::PackageSavedWithContextEvent.RemoveAll(this);
 	FCoreUObjectDelegates::OnObjectPreSave.Remove(TagReferencePreSaveHandle);
@@ -722,6 +721,7 @@ void FSimpleQuestEditor::ShutdownModule()
 	FTSTicker::RemoveTicker(RenameRecoveryTicker);
 	FEditorDelegates::MapChange.RemoveAll(this);
 
+	UQuestlineGraph::OnAuthoredGraphDuplicated.Remove(AssetDuplicateHandle);
 	FQuestDataFormatRegistry::Get().Reset();
 
 	if (PIEDebugChannel.IsValid())

@@ -206,8 +206,17 @@ public:
      * facts in one shot and fires OnAnyFactChanged once; per-tag FWorldStateFactAdded/RemovedEvents are NOT
      * published, since restore is a bulk state swap, not a sequence of gameplay transitions (post-load
      * subscribers re-read via the late-registration catch-up).
+     * A protected mismatch or open batch rejects the entire request and logs a warning.
+     * Use TryRestoreFacts to handle rejection or RestoreSharedFacts for a partial import.
      */
     void RestoreFacts(const TMap<FGameplayTag, int32>& InFacts);
+
+    /** Full replacement. Reject pending writers and any change to their reserved counts.
+     *  On rejection the map, pending deliveries and subscriptions are unchanged. */
+    bool TryRestoreFacts(const TMap<FGameplayTag, int32>& InFacts, FString& OutReason);
+
+    /** Intentionally replace only unreserved facts, including during another writer's batch. */
+    void RestoreSharedFacts(const TMap<FGameplayTag, int32>& InFacts);
 
     /** 
      * Multicast fired after any mutation to WorldFacts (AddFact, RemoveFact, or ClearFact), regardless of the
@@ -222,6 +231,40 @@ public:
     void ReplayFacts(FGameplayTag Channel, ESignalRoutingMode Routing, FDelegateHandle Handle,
         TFunctionRef<void(FGameplayTag)> Deliver);
 
+    // ── Readiness holds ──────────────────────────────────────────────────────────────────────────────────────────
+    //
+    // Most stores are complete when play begins. One that is filled from elsewhere afterwards - a network client whose
+    // facts come from the server, a save loaded asynchronously - is not, and a surface that catches up against it too
+    // early replays nothing and then hears only what changes next. A hold says "not complete yet": surfaces that catch
+    // up when they register wait for the last hold to be released, then register against the complete store. Nothing
+    // in SimpleCore takes a hold, so a store nobody fills from elsewhere is ready from the start.
+
+    /**
+     * Marks the store as still being filled. Holder names who is filling it, for the log and for the release: one name
+     * per holder. Taking a name that is already held does nothing - it is one hold, released once.
+     */
+    void AddReadinessHold(FName Holder);
+
+    /**
+     * Releases Holder's hold. When it was the last one, every callback waiting in CallWhenStateReady runs now, in the
+     * order it asked. Releasing a name that isn't held does nothing.
+     */
+    void ReleaseReadinessHold(FName Holder);
+
+    /** True when no hold is in place. */
+    bool IsStateReady() const { return ReadinessHolds.IsEmpty(); }
+
+    /**
+     * Runs Callback once the store is ready: inside this call when no hold is in place, returning an invalid handle;
+     * otherwise when the last hold is released, returning a handle for CancelWhenStateReady. Owner is required and held
+     * weakly - a callback whose owner is gone by then is skipped. An owner that ends without being destroyed, such as a
+     * component in EndPlay, must cancel, or the callback still runs on it.
+     */
+    FDelegateHandle CallWhenStateReady(const UObject* Owner, TFunction<void()> Callback);
+
+    /** Drops a callback still waiting in CallWhenStateReady. An invalid handle, or one whose callback already ran, does nothing. */
+    void CancelWhenStateReady(FDelegateHandle Handle);
+
 private:
     /** 
      * Live game world state. Keys are gameplay tags; values are assertion counts. A fact is considered present when its
@@ -229,10 +272,32 @@ private:
      */
     UPROPERTY()
     TMap<FGameplayTag, int32> WorldFacts;
+
+    /** Who is still filling the store - see AddReadinessHold. Empty means ready. */
+    TSet<FName> ReadinessHolds;
+
+    /** A callback waiting in CallWhenStateReady: the handle that cancels it, and the owner whose loss skips it. */
+    struct FWaitingForReady
+    {
+        FDelegateHandle Handle;
+        TWeakObjectPtr<const UObject> Owner;
+        TFunction<void()> Callback;
+    };
+
+    /** In the order they asked. Run front to back, and emptied, when the last hold is released. */
+    TArray<FWaitingForReady> WaitingForReady;
+
+    /**
+     * The signal subsystem facts are published on and subscribed through, or null with no game instance. Defined in the .cpp
+     * so this header, which every fact subscriber includes, can leave UGameInstance forward-declared.
+     */
+    USignalSubsystem* GetSignalSubsystem() const;
+
 	TMap<FString, FGuid> Projections;
 	FGuid WriterFor(FGameplayTag Key) const;
 	void PublishFact(class USignalSubsystem& Signals, FGameplayTag Tag, bool Added);
-	void ReplaceFacts(FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot, bool bIncludeShared);
+	enum class EFactScope : uint8 { Full, Shared, Writer, WriterAndShared };
+    bool ReplaceFacts(EFactScope Scope, FGuid Writer, const TMap<FGameplayTag, int32>& Snapshot, FString* Reason = nullptr);
 	TMap<FGuid, uint64> ProjectionGenerations;
 	struct FPendingProjection
 	{
@@ -256,7 +321,7 @@ FDelegateHandle UWorldStateSubsystem::SubscribeToFactAdded(
     void(ListenerType::* Function)(FGameplayTag, const FWorldStateFactAddedEvent&), 
     const ESignalRoutingMode Routing)
 {
-    USignalSubsystem* Signals = GetGameInstance() ? GetGameInstance()->GetSubsystem<USignalSubsystem>() : nullptr;
+    USignalSubsystem* Signals = GetSignalSubsystem();
     if (!Signals || !Listener || !Channel.IsValid() || !Function) return FDelegateHandle();
 
     const FDelegateHandle Handle = Signals->SubscribeMessage<FWorldStateFactAddedEvent>(Channel, Listener, Function, Routing);
@@ -274,7 +339,7 @@ FDelegateHandle UWorldStateSubsystem::SubscribeToFactRemoved(
     void(ListenerType::* Function)(FGameplayTag, const FWorldStateFactRemovedEvent&),
     const ESignalRoutingMode Routing)
 {
-    USignalSubsystem* Signals = GetGameInstance() ? GetGameInstance()->GetSubsystem<USignalSubsystem>() : nullptr;
+    USignalSubsystem* Signals = GetSignalSubsystem();
     if (!Signals || !Listener || !Channel.IsValid() || !Function) return FDelegateHandle();
 
     // With no replay this is a plain subscribe, and it exists anyway: without it, anyone who found the Added

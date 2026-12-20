@@ -8,7 +8,7 @@
 #include "Misc/AutomationTest.h"
 #include "Nodes/QuestlineNode_Entry.h"
 #include "Nodes/QuestlineNode_LinkedQuestline.h"
-#include "Tests/QuestEditingTestNode.h"
+#include "Tests/QuestOperationTestObjects.h"
 #include "Tests/QuestGraphFixture.h"
 #include "Tests/QuestRuntimeFixture.h"
 #include "TimerManager.h"

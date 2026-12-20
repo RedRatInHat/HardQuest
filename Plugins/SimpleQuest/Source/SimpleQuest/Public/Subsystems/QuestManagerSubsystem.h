@@ -101,6 +101,30 @@ struct FQuestRegisteredRewards
 	TMap<FName, FQuestCompiledQuestlineRewards> ByIdentity;
 };
 
+// Snapshot addresses are stable for one restore. The live object path belongs
+// to the next capture. A linked graph can also run independently under its own tag.
+struct FQuestRestoreBindings
+{
+	TMap<FGameplayTag, int32> SavedFacts;
+	TMap<FGameplayTag, int32> StandaloneLive;
+
+	bool Bind(const FSoftObjectPath& Current, const FSoftObjectPath& Saved)
+	{
+		if (const auto* Previous = SavedByCurrentPath.Find(Current)) return *Previous == Saved;
+		SavedByCurrentPath.Add(Current, Saved);
+		return true;
+	}
+
+	FSoftObjectPath SourceFor(const FSoftObjectPath& Current) const
+	{
+		if (const auto* Saved = SavedByCurrentPath.Find(Current)) return *Saved;
+		return Current;
+	}
+
+private:
+	TMap<FSoftObjectPath, FSoftObjectPath> SavedByCurrentPath;
+};
+
 /** State of one applied snapshot. Both manual loads and the batch discharge obligations here.
  * Session generation fences callbacks. Only a new snapshot discards failures for other roots. */
 USTRUCT()
@@ -108,6 +132,7 @@ struct FQuestRestoreOperation
 {
 	GENERATED_BODY()
 
+	FQuestRestoreBindings Bindings;
 	TArray<FSoftObjectPath> Roots;
 	TArray<FSoftObjectPath> Pending;
 	TSet<FSoftObjectPath> Failed;
@@ -133,6 +158,7 @@ struct FQuestRestoreOperation
     bool bExactPlacements = false;
     TSet<FSoftObjectPath> Validated;
     TMap<FGameplayTag, int32> Contributions;
+    TSet<FGameplayTag> ExactContributions;
 	TSet<FGuid> BlockedPlacements;
 	TSet<FGuid> DeactivatedPlacements;
 	TMap<FGuid, FName> LegacySteps;
@@ -152,8 +178,9 @@ struct FQuestRestoreOperation
 	TMap<FGuid, FSimpleQuestObjectiveSaveState> Objectives;
 
 	bool IsBusy() const { return !Applying.IsEmpty() || bBatchInFlight || ManualInFlight > 0 || !Pending.IsEmpty(); }
-	bool Awaits(const FSoftObjectPath& Path) const
+	bool Awaits(const FSoftObjectPath& Current) const
 	{
+		const FSoftObjectPath Path = Bindings.SourceFor(Current);
 		return Pending.Contains(Path) || (bBatchInFlight && Roots.Contains(Path));
 	}
 };
@@ -238,6 +265,7 @@ public:
 
     FQuestCommandTicket PrepareRestart(TSoftObjectPtr<UQuestlineGraph> Root);
     FQuestCommandTicket PrepareCancellation(FGameplayTag Address);
+    /** A busy snapshot refuses the reply without consuming it. Retry only while the original run is current. */
     UFUNCTION(BlueprintCallable, Category="Quest|Commands")
     bool SubmitReply(FQuestCommandTicket Ticket);
     void ForgetReply(FQuestCommandTicket Ticket);
@@ -506,10 +534,14 @@ protected:
 		Destination.Objectives = ObjectiveStates;
 	}
 
-	/** The prereq-deferred activations currently armed on loaded nodes, keyed by contextual tag. Read by snapshot capture. */
+	/** Use the registered node's scoped key in capture overrides. A legacy QuestGuid is accepted
+	 * during capture only when it identifies a unique placement in the snapshot. */
+	FGuid GetNodeSaveKey(const UQuestNodeBase& Node) const;
+
+	/** Armed prerequisite waits, keyed by GetNodeSaveKey. */
 	virtual TMap<FGuid, FQuestObjectiveRuntimeContext> CaptureDeferredActivations() const;
 
-	/** Per-instance objective progress on live objectives, keyed by owning-Step QuestContentGuid. Read by snapshot capture. */
+	/** Progress on live objectives, keyed by GetNodeSaveKey of the owning step. */
 	virtual TMap<FGuid, FSimpleQuestObjectiveSaveState> CaptureObjectiveStates() const;
 
 	/**
@@ -565,18 +597,32 @@ protected:
 
 public:
 	virtual void ResetQuestState();
+
+	/** Keep shared gameplay facts when restarting only the quest system. */
+	void ResetQuestsOnly();
 private:
+	void ResetState(bool bClearSharedFacts);
 	// Visible only while a legacy override is populating the current stack frame.
 	FQuestRestoreOperation* RestoreDraft = nullptr;
-	bool StageRestore(const FSimpleQuestSaveSnapshot& Snapshot);
+	bool StageRestore(const FSimpleQuestSaveSnapshot& Snapshot, FQuestRestoreBindings Bindings = {});
 	void CaptureDeferredQuestState(FSimpleQuestSaveSnapshot& Snapshot) const;
 	friend class FQuestStateChange;
-	EQuestSnapshotCaptureResult SnapshotReadiness() const;
+	EQuestSnapshotCaptureResult SnapshotReadiness(bool bAllowHeld = true) const;
+	EQuestSnapshotCaptureResult ReadForSave(bool bAdvanceHeld, TFunctionRef<bool(FSimpleQuestSaveSnapshot&&)> Prepare);
 
 public:
+	bool IsPreparingSave() const { return bReadingSave; }
 	EQuestSnapshotCaptureResult TryCaptureState(FSimpleQuestSaveSnapshot& OutSnapshot, bool bAdvanceHeld = true);
+
+	/**
+	 * Prepare a synchronous save without advancing held work. Prepare may run game code and
+	 * serialize into memory, but must not write to disk. Only commit the prepared bytes on
+	 * Captured, immediately on return. Discard them on Busy or Unavailable.
+	 */
+	EQuestSnapshotCaptureResult TryPrepareSave(TFunctionRef<bool(FSimpleQuestSaveSnapshot&&)> Prepare);
 private:
-	bool CaptureObligations(FSimpleQuestSaveSnapshot& Out) const;
+	struct FCounterRead;
+	bool CaptureObligations(FSimpleQuestSaveSnapshot& Out, TArray<FCounterRead>& Counters) const;
 	bool ValidateObligations(const UQuestlineGraph& Definition, const FSoftObjectPath& Path);
 
 public:
@@ -596,6 +642,7 @@ private:
 	double QuestNow() const;
 	FOriginatingEventID MakeOriginatingEventID(const UQuestNodeBase* Node) const;
 
+	bool IsCurrentTriggerRecipient(FGameplayTag Tag) const;
 	void CheckQuestObjectives(FGameplayTag Channel, const FInstancedStruct& RawEvent);
 	void CheckQuestObjective(FGameplayTag Channel, const struct FQuestTriggerFiredEvent& Event);
 
@@ -677,6 +724,7 @@ private:
 	bool bDrainingAdvancementHoldsForCapture = false;
 	int32 OperationDepth = 0;
 	uint64 StateRevision = 0;
+	bool bReadingSave = false;
 
 	/** Releases pacing before a save, including requests from callbacks during the drain. */
 	int32 DrainAdvancementHoldsForCapture();
@@ -761,6 +809,7 @@ private:
 	const FRewardPublication* PublishingReward = nullptr;
     FQuestCommandTicket Issue(FIssuedAction Action);
     bool ConsumeReply(FQuestCommandTicket Ticket, const FQuestDeactivateRequestEvent* Request);
+    FGameplayTag ResolveDeactivationTarget(const FQuestDeactivateRequestEvent& Request) const;
     bool AllowsGameplayCommand(const FQuestEventPayload* Origin = nullptr) const;
     bool AllowsReplacement() const;
     FString RejectedSnapshot;
@@ -780,12 +829,12 @@ private:
 	};
 
 	TMap<TWeakObjectPtr<const UQuestNodeBase>, FRegisteredNodeOwner> RegisteredNodeOwners;
-	FGuid GetNodeSaveKey(const UQuestNodeBase& Node) const;
 
 	// The existing virtual capture hooks share the same work set during a snapshot.
 	using FCaptureWork = TMap<FGuid, FQuestSavedPlacement>;
 	const FCaptureWork* ActiveCaptureWork = nullptr;
-	const FCaptureWork& CaptureWorkOrBuild(FSimpleQuestSaveSnapshot& Standalone) const;
+	bool CollectPlacementWork(FCaptureWork& WorkSet) const;
+	const FCaptureWork& CaptureWorkOrBuild(FCaptureWork& Standalone) const;
 	uint64 GetRunGeneration(UQuestlineGraph* Root) const;
 	enum class ETargetScope : uint8 { Run, LiveObjective, PendingOffer };
 	FQuestDispatchTargets CaptureActivationTargets(TConstArrayView<FGameplayTag> CanonicalTags,
@@ -1175,7 +1224,6 @@ private:
 	};
 	TMap<FSoftObjectPath, FPendingQuestlineStart> PendingQuestlineStarts;
 	uint64 NextStartGeneration = 0;
-	const FSoftObjectPath* RestoringSaveRoot = nullptr;
 	bool HasLegacyState(FGuid PlacementGuid) const;
 	void IndexLegacySaveOwners(const UQuestlineGraph& Graph, const FSoftObjectPath& Path,
 		TMap<FGuid, FSoftObjectPath>& Owners) const;
