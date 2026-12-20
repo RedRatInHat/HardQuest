@@ -546,6 +546,13 @@ namespace
         return Definition && Definition == Saved.TryLoadClass<UObject>();
     }
 
+    // A replacement may reuse a label with a different GUID. Use the saved address only
+    // for diagnostics, never to accept a different placement as the owner of the saved work.
+    FString DescribeSavedFailure(const TCHAR* Reason, FName Route)
+    {
+        return Route.IsNone() ? FString(Reason) : FString::Printf(TEXT("%s '%s'"), Reason, *Route.ToString());
+    }
+
     // One definition check, used before replacing any state and again at attachment
     // (the loaded asset may have changed during travel). No subscriptions or writes.
     struct FQuestDefinitionIndex
@@ -572,7 +579,10 @@ namespace
         {
             auto Error = [&](const FGuid& Key, const TCHAR* Reason)
             {
-                return FString::Printf(TEXT("%s in %s, placement %s"), Reason, *Path.ToString(), *Key.ToString());
+                const auto* Work = Required.Find(Key);
+                const FName Route = Work ? Work->Route : Legacy.FindRef(Key);
+                return FString::Printf(TEXT("%s in %s, placement %s"), *DescribeSavedFailure(Reason, Route),
+                    *Path.ToString(), *Key.ToString());
             };
             for (const auto& Pair : Definition.GetCompiledNodes())
             {
@@ -599,7 +609,7 @@ namespace
                 {
                     const auto Type = Step->GetQuestObjective();
                     if (Work.bLive && !Work.bCompleting && Type.IsNull())
-                        return Error(Key, *FString::Printf(TEXT("Cannot restore live objective '%s'"), *Work.Route.ToString()));
+                        return Error(Key, TEXT("Cannot restore live objective"));
                     if (!SameSavedClass(Work.ObjectiveClass, FSoftClassPath(Type.ToSoftObjectPath().ToString())))
                         return Error(Key, TEXT("Incompatible objective type"));
                 }
@@ -763,7 +773,12 @@ namespace
             if (!Current.IsNull() && !Bindings.Bind(Current, Path))
                 return TEXT("Multiple saved roots resolve to ") + Current.ToString();
         }
-        if (!Missing.IsEmpty()) return TEXT("Missing legacy placement ") + Missing.CreateConstIterator()->ToString();
+        if (!Missing.IsEmpty())
+        {
+            const FGuid Key = *Missing.CreateConstIterator();
+            return DescribeSavedFailure(TEXT("Missing legacy placement"), Data.RequiredSteps.FindRef(Key))
+                + TEXT(" ") + Key.ToString();
+        }
         Containers.Reconcile(Bindings);
         return Contributions.Check(Data, Facts);
     }
@@ -788,7 +803,8 @@ FString UQuestManagerSubsystem::CheckEnvelope(const FSimpleQuestSaveSnapshot& Ca
         const auto& Work = Pair.Value;
         const auto Missing = [&](const TCHAR* Kind)
         {
-            return FString::Printf(TEXT("%s in %s, placement %s"), Kind, *Work.Root.ToString(), *Pair.Key.ToString());
+            return FString::Printf(TEXT("%s in %s, placement %s"), *DescribeSavedFailure(Kind, Work.Route),
+                *Work.Root.ToString(), *Pair.Key.ToString());
         };
         if (!Work.Placement.IsValid() || !Candidate.ActiveGraphs.Contains(Work.Root) ||
             Pair.Key != MakeNodeSaveKey(Work.Root, Work.Placement)) return Missing(TEXT("Invalid placement identity"));
